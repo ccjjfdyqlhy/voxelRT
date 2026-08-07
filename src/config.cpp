@@ -37,7 +37,10 @@ const PresetDef PRESETS[RP_CUSTOM] = {
 void setDefaults() {
     g_cfg.fov = 70.f;
     g_cfg.brightness = 1.0f;
+    g_cfg.contrast = 1.0f;
     g_cfg.renderScale = 1.0f;
+    g_cfg.renderDistChunks = 32.f;
+    g_cfg.traceDist = 256.f;
     g_cfg.cursorThickness = 2.0f;
     g_cfg.timeSpeed = 4.0f;
     renderPresetApply(RP_HIGH); // sets all render options to the default preset
@@ -58,7 +61,10 @@ void setDefaults() {
 void applyPair(const char* k, double v) {
     if (!strcmp(k, "fov"))               g_cfg.fov = (float)v;
     else if (!strcmp(k, "brightness"))   g_cfg.brightness = (float)v;
+    else if (!strcmp(k, "contrast"))     g_cfg.contrast = (float)v;
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
+    else if (!strcmp(k, "render_distance")) g_cfg.renderDistChunks = (float)v;
+    else if (!strcmp(k, "trace_distance"))  g_cfg.traceDist = (float)v;
     else if (!strcmp(k, "cursor_thickness")) g_cfg.cursorThickness = (float)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
     else if (!strcmp(k, "render_samples")) g_cfg.renderSamples = (int)v;
@@ -97,7 +103,10 @@ void config_save() {
     if (!f) return;
     fprintf(f, "fov %.2f\n", g_cfg.fov);
     fprintf(f, "brightness %.3f\n", g_cfg.brightness);
+    fprintf(f, "contrast %.3f\n", g_cfg.contrast);
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
+    fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
+    fprintf(f, "trace_distance %.1f\n", g_cfg.traceDist);
     fprintf(f, "cursor_thickness %.2f\n", g_cfg.cursorThickness);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
     fprintf(f, "render_preset %d\n", g_cfg.renderPreset);

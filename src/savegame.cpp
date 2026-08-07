@@ -1,23 +1,32 @@
 #include "savegame.h"
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <vector>
 #include <sys/stat.h>
 
 namespace {
 
-const char* SAVE_DIR    = "saves";
-const char* STATE_FILE  = "saves/state.bin";
-const char* JOURNAL_FILE= "saves/journal.bin";
+const char* SAVE_ROOT = "saves";
 
-const uint32_t STATE_MAGIC = 0x32535756; // 'VWS2'
+const uint32_t STATE_MAGIC = 0x33535756; // 'VWS3' (adds winCY)
 const uint32_t SET_MAGIC   = 0x32535856; // 'VXS2'
 const uint32_t JRN_MAGIC   = 0x324A5756; // 'VWJ2'
+const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3 };
 
 const long JOURNAL_COMPACT_BYTES = 8L * 1024 * 1024;
+
+// active scene directory; before any scene is opened this points at an
+// empty scratch dir so the menu background world never reads save data
+char g_sceneDir[256] = "saves/.menu";
+char g_sceneName[64] = "";
 
 std::vector<uint8_t> g_journal;
 
@@ -27,9 +36,17 @@ void jput(const T& v) {
     g_journal.insert(g_journal.end(), p, p + sizeof(T));
 }
 
+void scenePath(char* out, size_t n, const char* file) {
+    snprintf(out, n, "%s/%s", g_sceneDir, file);
+}
+
 void setPath(char* out, size_t n, int64_t sx, int64_t sy, int64_t sz) {
-    snprintf(out, n, "%s/set_%lld_%lld_%lld.bin", SAVE_DIR,
+    snprintf(out, n, "%s/set_%lld_%lld_%lld.bin", g_sceneDir,
              (long long)sx, (long long)sy, (long long)sz);
+}
+
+void sceneDirPath(char* out, size_t n, const char* name) {
+    snprintf(out, n, "%s/%s", SAVE_ROOT, name);
 }
 
 long fileSize(const char* path) {
@@ -39,6 +56,37 @@ long fileSize(const char* path) {
 
 inline int64_t floorDivS(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
+}
+
+// ------------------------------------------------------------- scene meta
+bool writeMetaFile(const char* dir, const SceneMeta& m) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/meta.bin", dir);
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    fwrite(&META_MAGIC, 4, 1, f);
+    fwrite(m.name, 1, sizeof(m.name), f);
+    fwrite(&m.created, 8, 1, f);
+    fwrite(&m.lastOpened, 8, 1, f);
+    fwrite(&m.playSeconds, 8, 1, f);
+    fclose(f);
+    return true;
+}
+
+bool readMetaFile(const char* dir, SceneMeta& m) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/meta.bin", dir);
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t magic = 0;
+    bool ok = fread(&magic, 4, 1, f) == 1 && magic == META_MAGIC &&
+              fread(m.name, 1, sizeof(m.name), f) == sizeof(m.name) &&
+              fread(&m.created, 8, 1, f) == 1 &&
+              fread(&m.lastOpened, 8, 1, f) == 1 &&
+              fread(&m.playSeconds, 8, 1, f) == 1;
+    fclose(f);
+    m.name[sizeof(m.name) - 1] = 0;
+    return ok;
 }
 
 // ------------------------------------------------------------- chunk codec
@@ -86,7 +134,7 @@ struct SetData {
 };
 
 bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out) {
-    char path[192];
+    char path[256];
     setPath(path, sizeof(path), sx, sy, sz);
     FILE* f = fopen(path, "rb");
     if (!f) return false;
@@ -155,7 +203,7 @@ void writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
             s.y < y0 + SET_LARGE && s.z >= z0 && s.z < z0 + SET_LARGE)
             data.spheres.push_back(s);
 
-    char path[192];
+    char path[256];
     setPath(path, sizeof(path), sx, sy, sz);
     FILE* f = fopen(path, "wb");
     if (!f) return;
@@ -188,14 +236,18 @@ void writeAllCachedSets(World& w) {
 }
 
 void truncateJournal() {
-    FILE* f = fopen(JOURNAL_FILE, "wb");
+    char path[320];
+    scenePath(path, sizeof(path), "journal.bin");
+    FILE* f = fopen(path, "wb");
     if (!f) return;
     fwrite(&JRN_MAGIC, 4, 1, f);
     fclose(f);
 }
 
 void replayJournal(World& w) {
-    FILE* f = fopen(JOURNAL_FILE, "rb");
+    char path[320];
+    scenePath(path, sizeof(path), "journal.bin");
+    FILE* f = fopen(path, "rb");
     if (!f) return;
     uint32_t magic = 0;
     if (fread(&magic, 4, 1, f) != 1 || magic != JRN_MAGIC) { fclose(f); return; }
@@ -222,9 +274,128 @@ void replayJournal(World& w) {
 
 } // namespace
 
-// ------------------------------------------------------------- public API
+// ------------------------------------------------------------- scenes
+void save_set_scene(const char* name) {
+    snprintf(g_sceneName, sizeof(g_sceneName), "%s", name ? name : "");
+    sceneDirPath(g_sceneDir, sizeof(g_sceneDir), g_sceneName);
+    mkdir(SAVE_ROOT, 0755);
+    mkdir(g_sceneDir, 0755);
+    g_journal.clear();
+    // refresh lastOpened in the meta
+    SceneMeta m;
+    if (readMetaFile(g_sceneDir, m)) {
+        m.lastOpened = (int64_t)time(nullptr);
+        writeMetaFile(g_sceneDir, m);
+    }
+}
+
+const char* save_current_scene() { return g_sceneName; }
+
+bool save_scene_name_valid(const char* name) {
+    if (!name || !*name) return false;
+    size_t n = strlen(name);
+    if (n > 40) return false;
+    for (size_t i = 0; i < n; ++i) {
+        unsigned char c = (unsigned char)name[i];
+        if (!(isalnum(c) || c == ' ' || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+bool save_scene_exists(const char* name) {
+    char dir[320];
+    sceneDirPath(dir, sizeof(dir), name);
+    SceneMeta m;
+    return readMetaFile(dir, m);
+}
+
+bool save_scene_list(std::vector<SceneMeta>& out) {
+    out.clear();
+    DIR* d = opendir(SAVE_ROOT);
+    if (!d) return false;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char dir[320];
+        sceneDirPath(dir, sizeof(dir), e->d_name);
+        SceneMeta m;
+        if (readMetaFile(dir, m)) out.push_back(m);
+    }
+    closedir(d);
+    std::sort(out.begin(), out.end(), [](const SceneMeta& a, const SceneMeta& b) {
+        return a.lastOpened > b.lastOpened;
+    });
+    return true;
+}
+
+bool save_scene_create(const char* name) {
+    if (!save_scene_name_valid(name) || save_scene_exists(name)) return false;
+    char dir[320];
+    sceneDirPath(dir, sizeof(dir), name);
+    mkdir(SAVE_ROOT, 0755);
+    if (mkdir(dir, 0755) != 0) return false;
+    SceneMeta m;
+    snprintf(m.name, sizeof(m.name), "%s", name);
+    m.created = m.lastOpened = (int64_t)time(nullptr);
+    m.playSeconds = 0.0;
+    return writeMetaFile(dir, m);
+}
+
+bool save_scene_delete(const char* name) {
+    char dir[320];
+    sceneDirPath(dir, sizeof(dir), name);
+    DIR* d = opendir(dir);
+    if (!d) return false;
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        char path[384];
+        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
+        remove(path);
+    }
+    closedir(d);
+    return rmdir(dir) == 0;
+}
+
+bool save_scene_rename(const char* oldName, const char* newName) {
+    if (!save_scene_name_valid(newName) || save_scene_exists(newName)) return false;
+    char oldDir[320], newDir[320];
+    sceneDirPath(oldDir, sizeof(oldDir), oldName);
+    sceneDirPath(newDir, sizeof(newDir), newName);
+    SceneMeta m;
+    if (!readMetaFile(oldDir, m)) return false;
+    if (rename(oldDir, newDir) != 0) return false;
+    snprintf(m.name, sizeof(m.name), "%s", newName);
+    return writeMetaFile(newDir, m);
+}
+
+bool save_last_scene(char* out, size_t n) {
+    char path[320];
+    snprintf(path, sizeof(path), "%s/last.txt", SAVE_ROOT);
+    FILE* f = fopen(path, "r");
+    if (!f) return false;
+    bool ok = fgets(out, (int)n, f) != nullptr;
+    fclose(f);
+    if (ok) {
+        size_t l = strlen(out);
+        while (l > 0 && (out[l - 1] == '\n' || out[l - 1] == '\r')) out[--l] = 0;
+    }
+    return ok && out[0] && save_scene_exists(out);
+}
+
+void save_set_last_scene(const char* name) {
+    mkdir(SAVE_ROOT, 0755);
+    char path[320];
+    snprintf(path, sizeof(path), "%s/last.txt", SAVE_ROOT);
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%s\n", name);
+    fclose(f);
+}
+
+// ------------------------------------------------------------- active scene io
 bool save_state_load(WorldState& s) {
-    FILE* f = fopen(STATE_FILE, "rb");
+    char path[320];
+    scenePath(path, sizeof(path), "state.bin");
+    FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t magic = 0;
     bool ok = fread(&magic, 4, 1, f) == 1 && magic == STATE_MAGIC &&
@@ -234,8 +405,9 @@ bool save_state_load(WorldState& s) {
 }
 
 static void writeState(const WorldState& s) {
-    mkdir(SAVE_DIR, 0755);
-    FILE* f = fopen(STATE_FILE, "wb");
+    char path[320];
+    scenePath(path, sizeof(path), "state.bin");
+    FILE* f = fopen(path, "wb");
     if (!f) return;
     fwrite(&STATE_MAGIC, 4, 1, f);
     fwrite(&s, sizeof(WorldState), 1, f);
@@ -243,7 +415,9 @@ static void writeState(const WorldState& s) {
 }
 
 bool save_world_exists() {
-    FILE* f = fopen(STATE_FILE, "rb");
+    char path[320];
+    scenePath(path, sizeof(path), "state.bin");
+    FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t magic = 0;
     bool ok = fread(&magic, 4, 1, f) == 1 && magic == STATE_MAGIC;
@@ -277,9 +451,17 @@ bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz) {
 }
 
 void save_flush(World& w, const WorldState& s) {
-    mkdir(SAVE_DIR, 0755);
     writeState(s);
-    if (fileSize(JOURNAL_FILE) > JOURNAL_COMPACT_BYTES) {
+    // refresh scene metadata (last opened + total play time)
+    SceneMeta m;
+    if (readMetaFile(g_sceneDir, m)) {
+        m.lastOpened = (int64_t)time(nullptr);
+        m.playSeconds = s.playSeconds;
+        writeMetaFile(g_sceneDir, m);
+    }
+    char jpath[320];
+    scenePath(jpath, sizeof(jpath), "journal.bin");
+    if (fileSize(jpath) > JOURNAL_COMPACT_BYTES) {
         writeAllCachedSets(w); // snapshots include journaled edits already
         truncateJournal();
         g_journal.clear();
@@ -289,7 +471,7 @@ void save_flush(World& w, const WorldState& s) {
     for (const I64Key& k : w.touchedSets) writeSetMerged(w, k.x, k.y, k.z);
     w.touchedSets.clear();
     if (g_journal.empty()) return;
-    FILE* f = fopen(JOURNAL_FILE, "ab");
+    FILE* f = fopen(jpath, "ab");
     if (!f) return;
     fwrite(g_journal.data(), 1, g_journal.size(), f);
     fclose(f);

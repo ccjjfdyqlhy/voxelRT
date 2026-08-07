@@ -1,9 +1,11 @@
 #pragma once
 // Screen-space UI: 9-slot hotbar, item catalog (E), pause menu (ESC),
-// and an options screen (graphics sliders + key bindings).
+// main menu + scene-select screens, and an options screen (graphics
+// sliders with tooltips + renderer tab + key bindings).
 // Drawn with legacy OpenGL on top of the ray-traced frame.
 
 #include "renderer.h"
+#include <cstddef>
 
 enum BlockShape { SHAPE_LARGE = 0, SHAPE_SMALL = 1, SHAPE_SPHERE = 2 };
 
@@ -35,10 +37,25 @@ bool uiPauseOpen();        // pause screen visible
 bool uiOptionsOpen();      // options screen visible
 void uiOpenPause();        // show pause screen
 void uiResume();           // back to the game
-void uiShowOptions();      // pause -> options
-void uiBackToPause();      // options -> pause
-bool uiAnyOverlayOpen();   // catalog || pause || options (pointer should be free)
-bool uiTakeQuitRequest();  // true once after SAVE + QUIT is pressed
+void uiShowOptions();      // pause/main -> options
+void uiBackToPause();      // options -> where it was opened from
+bool uiAnyOverlayOpen();   // any screen != game (pointer should be free)
+
+// ------------------------------------------------------------- main menu / scenes
+bool uiMenuMode();         // main menu, scene select or options-from-menu shown
+bool uiMainOpen();         // main menu screen visible
+bool uiScenesOpen();       // scene-select screen visible
+void uiEnterMenu();        // show the main menu (main saves before calling)
+
+// one-shot events polled by the main loop:
+bool uiTakeOpenScene(char* out, size_t n); // CONTINUE / OPEN / CREATE & PLAY
+bool uiTakeQuitApp();                      // QUIT on the main menu
+bool uiTakeBackToMenu();                   // "Save & Menu" on the pause screen
+
+// ------------------------------------------------------------- text input
+// Feed key presses here (XLookupString output). Returns true when consumed
+// by an active text field (scene names on the scenes screen).
+bool uiTextKey(int keysym, const char* text);
 
 // ------------------------------------------------------------- key binding
 bool uiWaitingForKey();    // options screen is capturing the next key press

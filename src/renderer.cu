@@ -111,22 +111,24 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
     return false;
 }
 
-// chunk-linear cell index (must match World::index on the CPU side)
-__device__ inline int cellIndex(int x, int y, int z) {
-    int chunk = (((z >> 3) * CHUNKS_Y) + (y >> 3)) * CHUNKS_X + (x >> 3);
+// chunk-linear cell index (must match the CPU-side window packing)
+__device__ inline int cellIndex(int x, int y, int z, int cX, int cY) {
+    int chunk = (((z >> 3) * cY) + (y >> 3)) * cX + (x >> 3);
     return chunk * CHUNK_CELLS + (((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7));
 }
 
 // ------------------------------------------------------------- voxel DDA
 __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
+    const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
     float t0, t1;
-    if (!rayBox(ray, f3(0, 0, 0), f3((float)WORLD_W, (float)WORLD_H, (float)WORLD_D), t0, t1))
+    if (!rayBox(ray, f3(0, 0, 0), f3((float)dimX, (float)dimY, (float)dimZ), t0, t1))
         return false;
     t0 = fmaxf(t0, 0.f);
+    t1 = fminf(t1, w.traceDist); // GPU ray budget
     float3 p = ray.o + ray.d * (t0 + 1e-5f);
-    int cx = (int)clampf(floorf(p.x), 0.f, (float)WORLD_W - 1);
-    int cy = (int)clampf(floorf(p.y), 0.f, (float)WORLD_H - 1);
-    int cz = (int)clampf(floorf(p.z), 0.f, (float)WORLD_D - 1);
+    int cx = (int)clampf(floorf(p.x), 0.f, (float)dimX - 1);
+    int cy = (int)clampf(floorf(p.y), 0.f, (float)dimY - 1);
+    int cz = (int)clampf(floorf(p.z), 0.f, (float)dimZ - 1);
     int stepx = ray.d.x > 0 ? 1 : -1;
     int stepy = ray.d.y > 0 ? 1 : -1;
     int stepz = ray.d.z > 0 ? 1 : -1;
@@ -136,9 +138,9 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
     float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - ray.o.z) / ray.d.z;
     float t = t0;
     int lastAxis = -1;
-    for (int i = 0; i < 768; ++i) {
+    for (int i = 0; i < 1024; ++i) {
         if (t > t1) return false;
-        int idx = cellIndex(cx, cy, cz);
+        int idx = cellIndex(cx, cy, cz, w.cX, w.cY);
         uint8_t m = w.large[idx];
         if (m == MAT_SUBDIV) {
             int slot = w.subdivIdx[idx];
@@ -162,8 +164,8 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
         if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
         else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
         else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
-        if ((unsigned)cx >= (unsigned)WORLD_W || (unsigned)cy >= (unsigned)WORLD_H ||
-            (unsigned)cz >= (unsigned)WORLD_D)
+        if ((unsigned)cx >= (unsigned)dimX || (unsigned)cy >= (unsigned)dimY ||
+            (unsigned)cz >= (unsigned)dimZ)
             return false;
     }
     return false;
@@ -175,7 +177,7 @@ __device__ bool traceScene(const WorldGPU& w, const Ray& ray, Hit& hit) {
     for (int i = 0; i < w.numSpheres; ++i) {
         SphereObj s = w.spheres[i];
         float t = sphereIntersect(ray, f3(s.x, s.y, s.z), s.r);
-        if (t > 0.f && t < hit.t) {
+        if (t > 0.f && t < hit.t && t <= w.traceDist) {
             hit.t   = t;
             hit.pos = ray.o + ray.d * t;
             hit.n   = norm3(hit.pos - f3(s.x, s.y, s.z));
@@ -245,9 +247,10 @@ __device__ float fbm2(float2 p, int oct) {
 struct SkyParams {
     float3 sunDir, sunCol;
     float  sunI, daylight, time;
-    float  originX, originZ; // absolute XZ of the window corner: cloud noise
-                             // is sampled in absolute space so the sky does
-                             // not jump when the render window re-centers
+    float  originX, originY, originZ; // absolute window corner: cloud noise
+                             // and the cloud layer altitude are evaluated in
+                             // absolute space so the sky does not jump when
+                             // the render window re-centers
 };
 
 __device__ SkyParams makeSky(float t) {
@@ -401,18 +404,20 @@ __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
     return od * rayLen * 0.04f;
 }
 
-// volumetric march through the slab
+// volumetric march through the slab (cloud altitude is ABSOLUTE: ro.y is
+// converted with the window Y origin)
 __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
                             float3 base, uint32_t& seed) {
     float tA, tB;
     CloudProps cp = cloudProps();
     float hi = cp.altitude + cp.thickness;
+    float roy = ro.y + s.originY; // absolute ray height
     if (fabsf(rd.y) < 1e-4f) {
-        if (ro.y < cp.altitude || ro.y > hi) return base;
+        if (roy < cp.altitude || roy > hi) return base;
         tA = 0.f; tB = 350.f;
     } else {
-        tA = (cp.altitude - ro.y) / rd.y;
-        tB = (hi - ro.y) / rd.y;
+        tA = (cp.altitude - roy) / rd.y;
+        tB = (hi - roy) / rd.y;
         if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
         tA = fmaxf(tA, 0.f);
         tB = fminf(tB, 350.f);
@@ -433,8 +438,8 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
     float3 L = f3(0, 0, 0);
     for (int i = 0; i < STEPS; ++i) {
         float3 pos = ro + rd * (tA + ((float)i + jitter) * stepLen);
-        // density is sampled in ABSOLUTE world xz (window origin added back)
-        pos.x += s.originX; pos.z += s.originZ;
+        // density is sampled in ABSOLUTE world coords (window origin added)
+        pos.x += s.originX; pos.y += s.originY; pos.z += s.originZ;
         float den = cloudVolDens(cp, pos, wind, 4, detail);
         if (den <= 1e-4f) continue;
         float sunOD = cloudSunOD(cp, pos, s.sunDir, wind, lightNoise);
@@ -453,10 +458,10 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
     return base * T + L;
 }
 
-// planar cirrus layer at y = 56 (their PlanarSample0, golden-angle FBM)
+// planar cirrus layer at absolute y = 56 (their PlanarSample0, golden FBM)
 __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d, float3 base) {
     if (fabsf(d.y) < 0.015f) return base;
-    float t = (56.f - ro.y) / d.y;
+    float t = (56.f - (ro.y + s.originY)) / d.y;
     if (t < 0.f || t > 800.f) return base;
     // sample the noise in ABSOLUTE world xz (window origin added back)
     float2 wp = f2(ro.x + d.x * t + s.originX, ro.z + d.z * t + s.originZ);
@@ -634,11 +639,13 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     return L;
 }
 
-__device__ inline float3 tonemap(float3 c, float exposure) {
+__device__ inline float3 tonemap(float3 c, float exposure, float contrast) {
     c = fmin3(c, f3(48.f, 48.f, 48.f));
-    return f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
-              powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
-              powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
+    float3 t = f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
+                  powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
+                  powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
+    // contrast > 1 deepens shadows (shadow strength), < 1 lifts them
+    return f3(powf(t.x, contrast), powf(t.y, contrast), powf(t.z, contrast));
 }
 
 // ------------------------------------------------------------- kernel
@@ -651,6 +658,7 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
     int spp = max(cam.spp, 1);
     SkyParams sky = makeSky(cam.dayTime);
     sky.originX = cam.originX;
+    sky.originY = cam.originY;
     sky.originZ = cam.originZ;
 
     uint32_t base = (uint32_t)(py * cam.width + px) * 747796405u +
@@ -722,7 +730,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
     }
     float3 out = sum / wt;
     if (fb) {
-        float3 tc = tonemap(out, cam.exposure);
+        float3 tc = tonemap(out, cam.exposure, cam.contrast);
         fb[idx] = make_uchar4((unsigned char)(clampf(tc.x, 0, 1) * 255.f),
                               (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
                               (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
@@ -745,6 +753,8 @@ int32_t*  g_subdiv = nullptr;
 uint8_t*  g_subpool= nullptr;
 SphereObj* g_spheres = nullptr;
 int       g_numSpheres = 0;
+int       g_cX = 32, g_cZ = 32;   // window size in chunks (runtime)
+float     g_traceDist = 256.f;    // GPU ray budget (blocks)
 
 #define CUDA_CHECK(x)                                                          \
     do { cudaError_t e = (x);                                                  \
@@ -765,12 +775,12 @@ bool rt_init(int w, int h) {
     CUDA_CHECK(cudaMalloc(&g_scrA,   (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMalloc(&g_scrB,   (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMalloc(&g_large,  LARGE_CELLS));
-    CUDA_CHECK(cudaMalloc(&g_subdiv, LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&g_large,  MAX_LARGE_CELLS));
+    CUDA_CHECK(cudaMalloc(&g_subdiv, MAX_LARGE_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&g_subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
     CUDA_CHECK(cudaMalloc(&g_spheres, MAX_SPHERES * sizeof(SphereObj)));
-    CUDA_CHECK(cudaMemset(g_large,  0, LARGE_CELLS));
-    CUDA_CHECK(cudaMemset(g_subdiv, 0xFF, LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(g_large,  0, MAX_LARGE_CELLS));
+    CUDA_CHECK(cudaMemset(g_subdiv, 0xFF, MAX_LARGE_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(g_subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
     CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMemset(g_albedo, 0, (size_t)w * h * sizeof(float3)));
@@ -809,11 +819,18 @@ void rt_shutdown() {
 }
 
 void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                     const uint8_t* subpool) {
-    cudaMemcpy(g_large, large, LARGE_CELLS, cudaMemcpyHostToDevice);
-    cudaMemcpy(g_subdiv, subdivIdx, LARGE_CELLS * sizeof(int32_t), cudaMemcpyHostToDevice);
-    cudaMemcpy(g_subpool, subpool, (size_t)MAX_SUBDIV * SUB_CELLS, cudaMemcpyHostToDevice);
+                     const uint8_t* subpool, int chunksX, int chunksZ,
+                     int poolSlots) {
+    g_cX = chunksX; g_cZ = chunksZ;
+    size_t cells = (size_t)chunksX * CHUNKS_Y * chunksZ * CHUNK_CELLS;
+    cudaMemcpy(g_large, large, cells, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_subdiv, subdivIdx, cells * sizeof(int32_t), cudaMemcpyHostToDevice);
+    if (poolSlots > 0)
+        cudaMemcpy(g_subpool, subpool, (size_t)poolSlots * SUB_CELLS,
+                   cudaMemcpyHostToDevice);
 }
+
+void rt_set_trace_dist(float d) { g_traceDist = d; }
 
 void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                      const int32_t* subdivIdx) {
@@ -841,6 +858,8 @@ void rt_render(const CamParams& cam) {
     w.subpool    = g_subpool;
     w.spheres    = g_spheres;
     w.numSpheres = g_numSpheres;
+    w.cX = g_cX; w.cY = CHUNKS_Y; w.cZ = g_cZ;
+    w.traceDist  = g_traceDist;
     dim3 block(16, 16);
     dim3 grid((g_w + 15) / 16, (g_h + 15) / 16);
     renderKernel<<<grid, block>>>(cam, w, g_accum, g_albedo, g_normal);

@@ -1,23 +1,30 @@
 // VoxelRT2 - voxel engine with CUDA path tracing.
 // Window/display: X11 + GLX (legacy GL blit of the ray-traced frame).
 //
-// Infinite world: the world extends without bounds along X/Z. The player
+// Infinite world: the world extends without bounds along all three axes
+// (terrain generates for Y in [-128, 8192], horizon at Y = 1). The player
 // position is kept in window-local float coordinates (see world.h), so
 // rendering/physics precision never degrades; the ABSOLUTE position is
 // reconstructed exactly with GMP arbitrary-precision arithmetic
-// (window origin int64 + local offset) and shown in the top-left HUD,
-// together with the info that used to live in the window title.
+// (window origin int64 + local offset) and shown in the HUD (F3 toggles,
+// off by default).
+//
+// The app starts in a main menu (ray-traced demo world as the animated
+// background): Continue / Scenes (create, rename, delete, open) / Options /
+// Quit. ESC in game: pause menu (resume / options / save & menu).
 //
 // Controls (defaults; rebindable in ESC -> OPTIONS -> KEYBIND):
-//   WASD move, Space jump, Shift sprint, F fly, E item catalog, X clear slot
-//   1..9 / wheel select hotbar slot, LMB break, RMB place
-//   ESC: pause menu (resume / options / save & quit)
+//   WASD move, Space jump, double-tap Space toggle fly, Shift sprint,
+//   E item catalog, X clear slot, F3 HUD, 1..9 / wheel select hotbar slot,
+//   LMB break, RMB place
 //
 // Persistence:
-//   config.cfg        - graphics options + keybinds (saved on every change)
-//   saves/set_*       - per-set chunk snapshots (grow linearly with exploration)
-//   saves/journal.bin - incremental edit journal
-//   saves/state.bin   - world/player state
+//   config.cfg             - graphics options + keybinds (saved on change)
+//   saves/<scene>/set_*    - per-set chunk snapshots (grow with exploration)
+//   saves/<scene>/journal.bin - incremental edit journal
+//   saves/<scene>/state.bin   - world/player state
+//   saves/<scene>/meta.bin    - scene metadata (name, dates, play time)
+//   saves/last.txt            - last opened scene (Continue button)
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -58,7 +65,14 @@ bool       g_running = true;
 bool       g_grabbed = true;
 std::array<bool, 65536> g_keys{};
 
+enum AppState { APP_MENU = 0, APP_GAME };
+AppState g_app = APP_MENU;
+
 World  g_world;
+World  g_menuWorld;      // static demo background behind the main menu
+bool   g_menuReady = false;
+double g_menuDayTime = 210.0;
+unsigned g_menuAccum = 1;
 Player g_player;
 
 unsigned g_accumFrame = 1;
@@ -66,6 +80,7 @@ unsigned g_accumSamples = 0; // effective path samples since last camera reset
 bool     g_frozen = false;   // converged + time paused: stop re-rendering
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
+float    g_appliedTrace = -1.f;
 float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
 float    g_zoomLevel = 0.22f; // zoom depth, wheel-adjustable while zooming
 float    g_prevEffFov = -1.f;
@@ -74,15 +89,22 @@ double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
 float3   g_prevEye { 0, 0, 0 }, g_prevFwd { 0, 0, 0 };
 float    g_prevExposure = -1.f; // frozen-frame invalidation
+float    g_prevContrast = -1.f;
 bool     g_prevTimeFlowing = true;
 int      g_prevSpp = -1, g_prevDenoise = -1, g_prevTemporal = -1;
 int      g_prevBurst = -1, g_prevFreeze = -1;
+bool     g_showHud = false;    // F3 toggles the info overlay
+double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
+
+inline int64_t floorDivM(int64_t v, int64_t d) {
+    return v >= 0 ? v / d : -(((-v) + d - 1) / d);
+}
 
 WorldState collectState() {
     WorldState ws{};
     ws.playSeconds = g_playSeconds;
     ws.dayTime = g_dayTime;
-    ws.winCX = g_world.winCX; ws.winCZ = g_world.winCZ;
+    ws.winCX = g_world.winCX; ws.winCY = g_world.winCY; ws.winCZ = g_world.winCZ;
     ws.px = g_player.pos.x; ws.py = g_player.pos.y; ws.pz = g_player.pos.z;
     ws.vx = g_player.vel.x; ws.vy = g_player.vel.y; ws.vz = g_player.vel.z;
     ws.yaw = g_player.yaw; ws.pitch = g_player.pitch;
@@ -103,7 +125,7 @@ WorldState collectState() {
 void applyState(const WorldState& ws) {
     g_playSeconds = ws.playSeconds;
     g_dayTime = ws.dayTime;
-    g_world.winCX = ws.winCX; g_world.winCZ = ws.winCZ;
+    g_world.winCX = ws.winCX; g_world.winCY = ws.winCY; g_world.winCZ = ws.winCZ;
     g_player.pos = f3(ws.px, ws.py, ws.pz);
     g_player.vel = f3(ws.vx, ws.vy, ws.vz);
     g_player.yaw = ws.yaw;
@@ -119,6 +141,58 @@ void applyState(const WorldState& ws) {
     uiSelectSlot(ws.selected < 9 ? ws.selected : 0);
     if (ws.sphereRadius >= 0.1f) g_sphereRadius = ws.sphereRadius;
     if (ws.zoomLevel > 0.01f) g_zoomLevel = ws.zoomLevel;
+}
+
+// ------------------------------------------------------------------ app flow
+// main-menu background: a static demo world rendered behind the menu,
+// built once at startup (before any scene dir is active)
+void ensureMenuWorld() {
+    if (g_menuReady) return;
+    g_menuWorld.init();
+    g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
+    g_menuWorld.winCX = 0; g_menuWorld.winCY = 0; g_menuWorld.winCZ = 0;
+    g_menuWorld.buildDemo();
+    g_menuWorld.windowDirty = true;
+    g_menuWorld.syncGPU();
+    g_menuReady = true;
+    g_menuAccum = 1;
+}
+
+void enterGame(const char* scene) {
+    save_set_scene(scene);
+    save_set_last_scene(scene);
+    g_world.init();
+    g_world.setWindowChunks((int)g_cfg.renderDistChunks);
+    if (!save_load_world(g_world)) g_world.buildDemo();
+    g_player = Player{};
+    g_player.pos = f3(64.f, 1.0f, 90.0f); // fresh world: window origin == 0
+    g_player.yaw = 0.f; g_player.pitch = -0.05f;
+    {
+        WorldState ws;
+        if (save_state_load(ws)) applyState(ws);
+    }
+    g_world.windowDirty = true;
+    g_world.syncGPU();
+    g_accumFrame = 1;
+    g_accumSamples = 0;
+    g_frozen = false;
+    g_needReset = true;
+    g_zoom = 1.f;
+    g_prevExposure = -1.f; // force invalidation-state refresh
+    g_lastSpaceTap = -1.0;
+    g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
+    uiResume();
+    g_app = APP_GAME;
+}
+
+void backToMenu() {
+    save_flush(g_world, collectState());
+    config_save();
+    g_app = APP_MENU;
+    uiEnterMenu();
+    g_menuWorld.windowDirty = true;
+    g_menuWorld.syncGPU();
+    g_menuAccum = 1;
 }
 
 // ------------------------------------------------------------------ window
@@ -199,31 +273,45 @@ void ensureGrabState() {
 
 // ------------------------------------------------------------------ streaming
 // Re-center the render window when the player strays too far from its
-// center. All coordinates shift by whole chunks, which is exact in float.
+// center (all three axes). All coordinates shift by whole chunks, which is
+// exact in float.
 void maybeRecenter() {
     int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+    int64_t absBY = g_world.originBlockY() + (int64_t)floorf(g_player.pos.y);
     int64_t absBZ = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
-    int64_t pcx = absBX >= 0 ? absBX / CHUNK : -(((-absBX) + CHUNK - 1) / CHUNK);
-    int64_t pcz = absBZ >= 0 ? absBZ / CHUNK : -(((-absBZ) + CHUNK - 1) / CHUNK);
-    if (pcx >= g_world.winCX + 8 && pcx < g_world.winCX + CHUNKS_X - 8 &&
-        pcz >= g_world.winCZ + 8 && pcz < g_world.winCZ + CHUNKS_Z - 8)
+    int64_t pcx = floorDivM(absBX, CHUNK);
+    int64_t pcy = floorDivM(absBY, CHUNK);
+    int64_t pcz = floorDivM(absBZ, CHUNK);
+    int mx = g_world.winChunksX / 4; if (mx < 2) mx = 2; if (mx > 8) mx = 8;
+    int mz = g_world.winChunksZ / 4; if (mz < 2) mz = 2; if (mz > 8) mz = 8;
+    if (pcx >= g_world.winCX + mx &&
+        pcx <  g_world.winCX + g_world.winChunksX - mx &&
+        pcy >= g_world.winCY + 2 && pcy < g_world.winCY + CHUNKS_Y - 2 &&
+        pcz >= g_world.winCZ + mz &&
+        pcz <  g_world.winCZ + g_world.winChunksZ - mz)
         return; // still comfortably inside
-    int64_t ncx = pcx - CHUNKS_X / 2, ncz = pcz - CHUNKS_Z / 2;
+    int64_t ncx = pcx - g_world.winChunksX / 2;
+    int64_t ncy = pcy - CHUNKS_Y / 2;
+    int64_t ncz = pcz - g_world.winChunksZ / 2;
     float sx = (float)((ncx - g_world.winCX) * CHUNK);
+    float sy = (float)((ncy - g_world.winCY) * CHUNK);
     float sz = (float)((ncz - g_world.winCZ) * CHUNK);
     g_player.pos.x -= sx;
+    g_player.pos.y -= sy;
     g_player.pos.z -= sz;
     g_prevEye.x -= sx;
+    g_prevEye.y -= sy;
     g_prevEye.z -= sz; // no accumulation reset: the scene is identical
     g_world.winCX = ncx;
+    g_world.winCY = ncy;
     g_world.winCZ = ncz;
     g_world.windowDirty = true;
     g_world.syncGPU();
 }
 
 // ------------------------------------------------------------------ HUD
-// Top-left overlay: absolute coordinates (GMP infinite precision) plus all
-// the info that used to be in the window title.
+// Top-left overlay (F3): absolute coordinates (GMP infinite precision) plus
+// all the info that used to be in the window title.
 void drawHud(int fps) {
     // absolute position: window origin (int64, exact) + local offset (float,
     // exactly representable in mpf) -> the sum is exact at ANY distance
@@ -232,7 +320,8 @@ void drawHud(int fps) {
     if ((tick++ & 7) == 0) { // refresh text ~8x/s, draw every frame
         mpf_class ax = mpf_class((long)g_world.originBlockX()) +
                        mpf_class(g_player.pos.x);
-        mpf_class ay = mpf_class(g_player.pos.y);
+        mpf_class ay = mpf_class((long)g_world.originBlockY()) +
+                       mpf_class(g_player.pos.y);
         mpf_class az = mpf_class((long)g_world.originBlockZ()) +
                        mpf_class(g_player.pos.z);
         char sx[80], sy[80], sz[80];
@@ -242,15 +331,16 @@ void drawHud(int fps) {
         snprintf(l1, sizeof(l1), "XYZ %s / %s / %s", sx, sy, sz);
 
         int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+        int64_t absBY = g_world.originBlockY() + (int64_t)floorf(g_player.pos.y);
         int64_t absBZ = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
-        int64_t pcx = absBX >= 0 ? absBX / CHUNK : -(((-absBX) + CHUNK - 1) / CHUNK);
-        int64_t pcz = absBZ >= 0 ? absBZ / CHUNK : -(((-absBZ) + CHUNK - 1) / CHUNK);
-        int64_t psy = (int64_t)floorf(g_player.pos.y) / CHUNK;
-        int64_t sx8 = pcx >= 0 ? pcx / SET_CHUNKS : -(((-pcx) + SET_CHUNKS - 1) / SET_CHUNKS);
-        int64_t sz8 = pcz >= 0 ? pcz / SET_CHUNKS : -(((-pcz) + SET_CHUNKS - 1) / SET_CHUNKS);
-        int64_t sy8 = psy >= 0 ? psy / SET_CHUNKS : -(((-psy) + SET_CHUNKS - 1) / SET_CHUNKS);
+        int64_t pcx = floorDivM(absBX, CHUNK);
+        int64_t pcy = floorDivM(absBY, CHUNK);
+        int64_t pcz = floorDivM(absBZ, CHUNK);
+        int64_t sx8 = floorDivM(pcx, SET_CHUNKS);
+        int64_t sy8 = floorDivM(pcy, SET_CHUNKS);
+        int64_t sz8 = floorDivM(pcz, SET_CHUNKS);
         snprintf(l2, sizeof(l2), "Chunk %lld %lld %lld   Set %lld %lld %lld",
-                 (long long)pcx, (long long)psy, (long long)pcz,
+                 (long long)pcx, (long long)pcy, (long long)pcz,
                  (long long)sx8, (long long)sy8, (long long)sz8);
         snprintf(l3, sizeof(l3), "%d fps   samples %u%s   chunks %zu",
                  fps, g_accumSamples, g_frozen ? "  FROZEN" : "",
@@ -313,13 +403,14 @@ void doBreak() {
                                         pk.cz * 8 + pk.sz, MAT_EMPTY);
         if (changed)
             save_journal_small(g_world.originBlockX() * 8 + pk.cx * 8 + pk.sx,
-                               pk.cy * 8 + pk.sy,
+                               g_world.originBlockY() * 8 + pk.cy * 8 + pk.sy,
                                g_world.originBlockZ() * 8 + pk.cz * 8 + pk.sz,
                                MAT_EMPTY);
     } else {
         changed = g_world.setLargeLocal(pk.cx, pk.cy, pk.cz, MAT_EMPTY);
         if (changed)
-            save_journal_large(g_world.originBlockX() + pk.cx, pk.cy,
+            save_journal_large(g_world.originBlockX() + pk.cx,
+                               g_world.originBlockY() + pk.cy,
                                g_world.originBlockZ() + pk.cz, MAT_EMPTY);
     }
     if (changed) worldEdited();
@@ -340,8 +431,9 @@ void doPlace() {
         float r = g_sphereRadius;
         float3 c = f3(pk.px, pk.py, pk.pz) + n * (r + 0.05f);
         double ax = g_world.originX() + c.x;
+        double ay = g_world.originY() + c.y;
         double az = g_world.originZ() + c.z;
-        SphereD s{ ax, (double)c.y, az, r, item->mat };
+        SphereD s{ ax, ay, az, r, item->mat };
         changed = g_world.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
         if (changed) save_journal_sphere_add(s);
     } else if (item->shape == SHAPE_LARGE) {
@@ -354,27 +446,27 @@ void doPlace() {
             ty = pk.cy + (int)lrintf(n.y);
             tz = pk.cz + (int)lrintf(n.z);
         }
-        if (ty >= 0 && ty < WORLD_H &&
-            g_world.largeAtLocal(tx, ty, tz) == MAT_EMPTY &&
+        if (g_world.largeAtLocal(tx, ty, tz) == MAT_EMPTY &&
             !blockOverlapsPlayer(g_player, (float)tx, (float)ty, (float)tz,
                                  tx + 1.f, ty + 1.f, tz + 1.f)) {
             changed = g_world.setLargeLocal(tx, ty, tz, item->mat);
             if (changed)
-                save_journal_large(g_world.originBlockX() + tx, ty,
+                save_journal_large(g_world.originBlockX() + tx,
+                                   g_world.originBlockY() + ty,
                                    g_world.originBlockZ() + tz, item->mat);
         }
     } else { // small block
         float3 p = f3(pk.px, pk.py, pk.pz) + n * (SMALL_SIZE * 0.5f + 1e-3f);
         int sx = (int)floorf(p.x * 8.f), sy = (int)floorf(p.y * 8.f),
             sz = (int)floorf(p.z * 8.f);
-        if (sy >= 0 && sy < WORLD_H * 8 &&
-            g_world.voxelAtSmall(sx, sy, sz) == MAT_EMPTY &&
+        if (g_world.voxelAtSmall(sx, sy, sz) == MAT_EMPTY &&
             !blockOverlapsPlayer(g_player, sx * SMALL_SIZE, sy * SMALL_SIZE,
                                  sz * SMALL_SIZE, (sx + 1) * SMALL_SIZE,
                                  (sy + 1) * SMALL_SIZE, (sz + 1) * SMALL_SIZE)) {
             changed = g_world.setSmallLocal(sx, sy, sz, item->mat);
             if (changed)
-                save_journal_small(g_world.originBlockX() * 8 + sx, sy,
+                save_journal_small(g_world.originBlockX() * 8 + sx,
+                                   g_world.originBlockY() * 8 + sy,
                                    g_world.originBlockZ() * 8 + sz, item->mat);
         }
     }
@@ -385,6 +477,11 @@ void doPlace() {
 // ------------------------------------------------------------------ input
 bool keyDown(KeySym ks) { return ks < (KeySym)g_keys.size() && g_keys[ks]; }
 
+double nowSeconds() {
+    return std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 void handleKey(KeySym ks, bool down) {
     if (ks < (KeySym)g_keys.size()) g_keys[ks] = down;
     if (!down) return;
@@ -392,25 +489,38 @@ void handleKey(KeySym ks, bool down) {
     // keybind capture has top priority
     if (uiWaitingForKey()) { uiBindKeySym((int)ks); return; }
 
-    // ESC hierarchy: catalog -> options -> pause -> resume -> open pause
+    // ESC hierarchy: catalog -> options -> scenes -> pause -> open pause
     if (ks == XK_Escape) {
         if (uiMenuOpen())         uiSetMenuOpen(false);
         else if (uiOptionsOpen()) uiBackToPause();
+        else if (uiScenesOpen())  uiEnterMenu();
+        else if (uiMainOpen())    { /* stay on the main menu */ }
         else if (uiPauseOpen())   uiResume();
         else                      uiOpenPause();
         return;
     }
 
+    // menu screens are mouse-driven; no game keys there
+    if (uiMenuMode()) return;
+
     // while suspended (pause/options), ignore game keys
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
+    if (ks == XK_F3) { g_showHud = !g_showHud; return; }
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
-    if (ks == (KeySym)g_cfg.bind[ACT_FLY]) {
-        g_player.fly = !g_player.fly;
-        g_player.vel = f3(0, 0, 0);
-        return;
+
+    // double-tap JUMP (Space by default) toggles fly mode
+    if (ks == (KeySym)g_cfg.bind[ACT_JUMP]) {
+        double now = nowSeconds();
+        if (now - g_lastSpaceTap < 0.30) {
+            g_player.fly = !g_player.fly;
+            g_player.vel = f3(0, 0, 0);
+            g_lastSpaceTap = -1.0;
+        } else {
+            g_lastSpaceTap = now;
+        }
     }
 }
 
@@ -421,6 +531,14 @@ void processEvents() {
         switch (ev.type) {
             case KeyPress: {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                // text fields (scene names) get shift-aware ASCII
+                char tbuf[32];
+                KeySym ks2;
+                int tlen = XLookupString(&ev.xkey, tbuf, (int)sizeof(tbuf) - 1,
+                                         &ks2, nullptr);
+                if (tlen <= 0) tbuf[0] = 0;
+                else           tbuf[tlen] = 0;
+                if (uiTextKey((int)ks, tlen > 0 ? tbuf : nullptr)) break;
                 handleKey(ks, true);
                 break;
             }
@@ -441,25 +559,26 @@ void processEvents() {
             }
             case ButtonPress: {
                 if (ev.xbutton.button == Button1) uiClick(ev.xbutton.x, ev.xbutton.y);
-                bool zoomB = keyDown((KeySym)g_cfg.bind[ACT_ZOOM]) &&
-                             !uiPauseOpen() && !uiOptionsOpen();
+                bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
+                                !uiOptionsOpen() && !uiMenuMode();
+                bool zoomB = gameKeys && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
                 bool shiftB = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
                 const Item* selItem = uiSelectedItem();
                 bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
                 // wheel priority: Shift+wheel = sphere size (when a sphere item
                 // is selected) > zoom-wheel > hotbar cycle
                 if (ev.xbutton.button == Button4) {
-                    if (shiftB && sphereSel)
+                    if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fminf(2.0f, g_sphereRadius * 1.1f);
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
-                    else if (!uiPauseOpen() && !uiOptionsOpen()) uiCycleSlot(-1);
+                    else if (gameKeys) uiCycleSlot(-1);
                     break;
                 }
                 if (ev.xbutton.button == Button5) {
-                    if (shiftB && sphereSel)
+                    if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
-                    else if (!uiPauseOpen() && !uiOptionsOpen()) uiCycleSlot(1);
+                    else if (gameKeys) uiCycleSlot(1);
                     break;
                 }
                 if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
@@ -475,7 +594,7 @@ void processEvents() {
                 break;
             case ClientMessage:
                 if ((Atom)ev.xclient.data.l[0] == g_wmDelete) {
-                    save_flush(g_world, collectState());
+                    if (g_app == APP_GAME) save_flush(g_world, collectState());
                     config_save();
                     g_running = false;
                 }
@@ -566,7 +685,8 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
     if (pk.sphereIdx >= 0 && pk.sphereIdx < (int)g_world.spheres.size()) {
         const SphereD& sd = g_world.spheres[pk.sphereIdx];
         // sphere center in window-local coordinates
-        float3 sc = f3((float)(sd.x - g_world.originX()), (float)sd.y,
+        float3 sc = f3((float)(sd.x - g_world.originX()),
+                       (float)(sd.y - g_world.originY()),
                        (float)(sd.z - g_world.originZ()));
         float rad = sd.r + 0.012f;
         // single camera-facing circle through the sphere center (silhouette);
@@ -612,8 +732,8 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
         if (xp || zp) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz); }
         if (xm || ym) { glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz); }
         if (xm || yp) { glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz); }
-        if (xp || ym) { glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz); }
-        if (xp || yp) { glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz); }
+        if (xp || ym) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,miny,maxz); }
+        if (xp || yp) { glVertex3f(maxx,maxy,maxz); glVertex3f(maxx,maxy,maxz); }
         glEnd();
     }
     glLineWidth(1.f);
@@ -642,6 +762,38 @@ void drawCrosshair() {
     glEnable(GL_BLEND);
 }
 
+// menu background: static camera over the demo world, time flowing
+void renderMenuFrame() {
+    int rd = (int)g_cfg.renderDistChunks;
+    if (g_menuWorld.winChunksX != rd) {
+        g_menuWorld.setWindowChunks(rd);
+        g_menuWorld.syncGPU();
+        g_menuAccum = 1;
+    }
+    CamParams cam{};
+    float3 mf = norm3(f3(58.f, 3.f, 46.f) - f3(24.f, 9.f, 92.f));
+    float3 mr = norm3(cross3(mf, f3(0, 1, 0)));
+    cam.pos = f3(24.f, 9.f, 92.f);
+    cam.fwd = mf;
+    cam.right = mr;
+    cam.up = norm3(cross3(mr, mf));
+    cam.tanHalfFov = tanf(g_cfg.fov * 0.5f * 3.14159265f / 180.f);
+    cam.aspect = (float)rt_width() / (float)rt_height();
+    cam.exposure = 1.15f * g_cfg.brightness;
+    cam.contrast = g_cfg.contrast;
+    cam.dayTime = (float)g_menuDayTime;
+    cam.blend = 0.12f; // EMA: tracks the moving sun
+    cam.originX = (float)g_menuWorld.originX();
+    cam.originY = (float)g_menuWorld.originY();
+    cam.originZ = (float)g_menuWorld.originZ();
+    cam.width = rt_width(); cam.height = rt_height();
+    cam.spp = 1;
+    cam.denoise = g_cfg.renderDenoise;
+    cam.frame = g_menuAccum;
+    if (g_menuAccum < 4000) g_menuAccum++;
+    rt_render(cam);
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ main
@@ -656,19 +808,10 @@ int main() {
     initGL(rw, rh);
     uiInit(WIN_W, WIN_H);
 
-    g_world.init();
-    if (!save_load_world(g_world)) g_world.buildDemo();
+    // start in the main menu over the demo background
+    ensureMenuWorld();
+    uiEnterMenu();
 
-    g_player.pos = f3(64.f, 1.0f, 90.0f); // window (0,0) == world origin here
-    g_player.yaw = 0.f; g_player.pitch = -0.05f;
-    {
-        WorldState ws;
-        if (save_state_load(ws)) applyState(ws);
-    }
-    g_world.windowDirty = true;
-    g_world.syncGPU();
-
-    g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
     auto tPrev = std::chrono::steady_clock::now();
     double fpsAccum = 0, saveAccum = 0;
     int fpsCount = 0, fpsShown = 0;
@@ -681,28 +824,64 @@ int main() {
         fpsAccum += dt; fpsCount++;
         if (fpsAccum >= 0.5) { fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
 
-        // advance the day/night clock
-        g_dayTime += dt * g_cfg.timeSpeed;
-        if (g_dayTime >= 600.0) g_dayTime -= 600.0;
+        if (g_app == APP_GAME) {
+            // advance the day/night clock + total open time
+            g_dayTime += dt * g_cfg.timeSpeed;
+            if (g_dayTime >= 600.0) g_dayTime -= 600.0;
+            g_playSeconds += dt;
 
-        // world clock + total open time
-        g_playSeconds += dt;
-
-        // incremental autosave every 3 s
-        saveAccum += dt;
-        if (saveAccum >= 3.0) { saveAccum = 0; save_flush(g_world, collectState()); }
+            // incremental autosave every 3 s
+            saveAccum += dt;
+            if (saveAccum >= 3.0) { saveAccum = 0; save_flush(g_world, collectState()); }
+        } else {
+            // menu background clock (always alive, at least 4X)
+            g_menuDayTime += dt * (g_cfg.timeSpeed > 0.01f ? g_cfg.timeSpeed : 4.0f);
+            if (g_menuDayTime >= 600.0) g_menuDayTime -= 600.0;
+        }
 
         processEvents();
         ensureGrabState();
 
-        // SAVE & QUIT requested from the pause menu
-        if (uiTakeQuitRequest()) {
-            save_flush(g_world, collectState());
-            config_save();
-            g_running = false;
-            break;
+        // one-shot UI events
+        if (uiTakeQuitApp()) { config_save(); break; }
+        {
+            char sceneName[64];
+            if (uiTakeOpenScene(sceneName, sizeof(sceneName)))
+                enterGame(sceneName);
+        }
+        if (uiTakeBackToMenu()) backToMenu();
+
+        // apply render-scale changes live (both modes)
+        if (g_cfg.renderScale != g_appliedScale) {
+            g_appliedScale = g_cfg.renderScale;
+            int nrw = (int)(WIN_W * g_appliedScale);
+            int nrh = (int)(WIN_H * g_appliedScale);
+            if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
+                rt_resize(nrw, nrh);
+                ensureTexture(nrw, nrh);
+            }
+            g_needReset = true;
+            g_menuAccum = 1;
         }
 
+        // apply GPU trace distance live (both modes)
+        if (g_cfg.traceDist != g_appliedTrace) {
+            g_appliedTrace = g_cfg.traceDist;
+            rt_set_trace_dist(g_appliedTrace);
+            g_needReset = true;
+            g_menuAccum = 1;
+        }
+
+        // ============================== main menu frame
+        if (g_app == APP_MENU) {
+            renderMenuFrame();
+            blitFrame(rt_pixels());
+            uiDraw();
+            glXSwapBuffers(g_dpy, g_win);
+            continue;
+        }
+
+        // ============================== game frame
         bool suspended = uiPauseOpen() || uiOptionsOpen();
 
         // zoom (hold the bound key, V by default): smooth telescope effect;
@@ -754,19 +933,17 @@ int main() {
             playerStep(g_player, g_world, dt);
         }
 
-        // stream the render window along with the player
+        // stream the render window along with the player (all three axes)
         maybeRecenter();
 
-        // apply render-scale changes live
-        if (g_cfg.renderScale != g_appliedScale) {
-            g_appliedScale = g_cfg.renderScale;
-            int nrw = (int)(WIN_W * g_appliedScale);
-            int nrh = (int)(WIN_H * g_appliedScale);
-            if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
-                rt_resize(nrw, nrh);
-                ensureTexture(nrw, nrh);
+        // apply render-distance changes live
+        {
+            int rd = (int)g_cfg.renderDistChunks;
+            if (rd != g_world.winChunksX) {
+                g_world.setWindowChunks(rd);
+                g_needReset = true;
             }
-            g_needReset = true;
+            if (g_world.windowDirty) g_world.syncGPU();
         }
 
         // temporal filtering (policy from the Renderer tab):
@@ -786,12 +963,13 @@ int main() {
         const int spp = g_cfg.renderSamples > 0 ? g_cfg.renderSamples : 1;
         float3 eye = g_player.pos + f3(0, Player::EYE, 0);
         float3 cfwd = playerForward(g_player);
-        // exposure / time-flow / renderer-option changes also invalidate a
-        // frozen frame and reset the accumulation
+        // exposure / contrast / time-flow / renderer-option changes also
+        // invalidate a frozen frame and reset the accumulation
         float exposure = 1.15f * g_cfg.brightness;
         bool timeFlowing = g_cfg.timeSpeed > 0.01f;
         if (g_prevExposure >= 0.f &&
             (fabsf(exposure - g_prevExposure) > 1e-4f ||
+             fabsf(g_cfg.contrast - g_prevContrast) > 1e-4f ||
              timeFlowing != g_prevTimeFlowing ||
              spp != g_prevSpp ||
              g_cfg.renderDenoise != g_prevDenoise ||
@@ -803,6 +981,7 @@ int main() {
             g_needReset = true;
         }
         g_prevExposure = exposure;
+        g_prevContrast = g_cfg.contrast;
         g_prevTimeFlowing = timeFlowing;
         g_prevSpp = spp;
         g_prevDenoise = g_cfg.renderDenoise;
@@ -854,9 +1033,11 @@ int main() {
         cam.tanHalfFov = tanf(effFov * 0.5f * 3.14159265f / 180.f);
         cam.aspect = (float)rt_width() / (float)rt_height();
         cam.exposure = exposure;
+        cam.contrast = g_cfg.contrast;
         cam.dayTime = (float)g_dayTime;
         cam.blend = blend;
         cam.originX = (float)g_world.originX();
+        cam.originY = (float)g_world.originY();
         cam.originZ = (float)g_world.originZ();
         cam.width = rt_width(); cam.height = rt_height();
         cam.spp = spp;
@@ -872,7 +1053,7 @@ int main() {
                 drawVoxelOutline(cam, pk);
             drawCrosshair();
         }
-        drawHud(fpsShown);
+        if (g_showHud) drawHud(fpsShown);
         uiDraw();
         glXSwapBuffers(g_dpy, g_win);
     }

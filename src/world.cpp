@@ -117,7 +117,9 @@ bool Chunk::setLargeCell(int lx, int ly, int lz, uint8_t m) {
 // ------------------------------------------------------------------ world
 namespace {
 
-// procedural chunk generation (deterministic in absolute chunk coords)
+// procedural chunk generation (deterministic in absolute chunk coords).
+// Content only exists for Y in [GEN_MIN_Y, GEN_MAX_Y] with the horizon at
+// Y = 1; everything outside that range generates as air/void.
 void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
@@ -126,6 +128,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
             bool flat = flatZone(ax, az);
             for (int ly = 0; ly < CHUNK; ++ly) {
                 int64_t ay = cy * CHUNK + ly;
+                if (ay < GEN_MIN_Y || ay > GEN_MAX_Y) continue; // void / sky
                 uint8_t m = MAT_EMPTY;
                 if (ay < h - 1)          m = MAT_STONE;
                 else if (ay == h - 1)    m = flat ? MAT_QUARTZ : MAT_DIRT;
@@ -138,6 +141,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
             // small plant blocks on the surface (outside the flat zone)
             int64_t topY = h; // first empty large-block layer
             if (!flat && topY >= cy * CHUNK && topY < cy * CHUNK + CHUNK &&
+                topY <= GEN_MAX_Y &&
                 hashf2(ax * 3 + 1, az * 3 + 7) < 0.10f) {
                 int sly = (int)(topY - cy * CHUNK) * SUB_SCALE;
                 int n = 1 + (int)(hashf2(ax + 99, az + 17) * 2.99f);
@@ -154,8 +158,8 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 } // namespace
 
 void World::init() {
-    winLarge.assign(LARGE_CELLS, MAT_EMPTY);
-    winSubdiv.assign(LARGE_CELLS, -1);
+    winLarge.assign(MAX_LARGE_CELLS, MAT_EMPTY);
+    winSubdiv.assign(MAX_LARGE_CELLS, -1);
     winPool.assign((size_t)MAX_SUBDIV * SUB_CELLS, MAT_EMPTY);
     winPoolFree.clear();
     winPoolNum = 0;
@@ -169,7 +173,15 @@ void World::init() {
     m_loadedSets.clear();
     touchedSets.clear();
     m_lastChunk = nullptr;
-    winCX = winCZ = 0;
+    winCX = winCY = winCZ = 0;
+}
+
+void World::setWindowChunks(int c) {
+    if (c < 8) c = 8;
+    if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
+    if (c == winChunksX && c == winChunksZ) return;
+    winChunksX = winChunksZ = c;
+    windowDirty = true;
 }
 
 // ------------------------------------------------------------------ cache
@@ -203,33 +215,37 @@ Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
 }
 
 // ------------------------------------------------------------------ reads
+// (Y is unbounded like X/Z: local coords are converted through the window
+// origin and chunks generate on demand)
 uint8_t World::largeAtLocal(int x, int y, int z) {
-    if ((unsigned)y >= (unsigned)WORLD_H) return MAT_EMPTY;
-    int64_t ax = originBlockX() + x, az = originBlockZ() + z;
-    int64_t cx = floorDiv(ax, CHUNK), cy = y / CHUNK, cz = floorDiv(az, CHUNK);
+    int64_t ax = originBlockX() + x, ay = originBlockY() + y,
+            az = originBlockZ() + z;
+    int64_t cx = floorDiv(ax, CHUNK), cy = floorDiv(ay, CHUNK),
+            cz = floorDiv(az, CHUNK);
     const Chunk* c = ensureChunk(cx, cy, cz);
-    return c->cells[((int)floorMod(az, CHUNK) * CHUNK + (y & (CHUNK - 1))) * CHUNK +
+    return c->cells[((int)floorMod(az, CHUNK) * CHUNK +
+                     (int)floorMod(ay, CHUNK)) * CHUNK +
                     (int)floorMod(ax, CHUNK)];
 }
 
 const uint8_t* World::subGridAtLocal(int x, int y, int z) {
-    if ((unsigned)y >= (unsigned)WORLD_H) return nullptr;
-    int64_t ax = originBlockX() + x, az = originBlockZ() + z;
-    int64_t cx = floorDiv(ax, CHUNK), cy = y / CHUNK, cz = floorDiv(az, CHUNK);
+    int64_t ax = originBlockX() + x, ay = originBlockY() + y,
+            az = originBlockZ() + z;
+    int64_t cx = floorDiv(ax, CHUNK), cy = floorDiv(ay, CHUNK),
+            cz = floorDiv(az, CHUNK);
     const Chunk* c = ensureChunk(cx, cy, cz);
-    int ci = ((int)floorMod(az, CHUNK) * CHUNK + (y & (CHUNK - 1))) * CHUNK +
-             (int)floorMod(ax, CHUNK);
+    int ci = ((int)floorMod(az, CHUNK) * CHUNK + (int)floorMod(ay, CHUNK)) *
+             CHUNK + (int)floorMod(ax, CHUNK);
     if (c->cells[ci] != MAT_SUBDIV || c->subdiv[ci] < 0) return nullptr;
     return &c->sub[(size_t)c->subdiv[ci] * SUB_CELLS];
 }
 
 uint8_t World::voxelAtSmall(int sx, int sy, int sz) {
-    if (sy < 0) return MAT_STONE; // safety floor below the world
-    if (sy >= WORLD_H * SUB_SCALE) return MAT_EMPTY;
     int64_t asx = originBlockX() * SUB_SCALE + sx;
+    int64_t asy = originBlockY() * SUB_SCALE + sy;
     int64_t asz = originBlockZ() * SUB_SCALE + sz;
     int64_t cx = floorDiv(asx, CHUNK * SUB_SCALE);
-    int64_t cy = sy / (CHUNK * SUB_SCALE);
+    int64_t cy = floorDiv(asy, CHUNK * SUB_SCALE);
     int64_t cz = floorDiv(asz, CHUNK * SUB_SCALE);
     const Chunk* c;
     if (m_lastChunk && cx == m_lastCX && cy == m_lastCY && cz == m_lastCZ) {
@@ -239,31 +255,31 @@ uint8_t World::voxelAtSmall(int sx, int sy, int sz) {
         m_lastChunk = c; m_lastCX = cx; m_lastCY = cy; m_lastCZ = cz;
     }
     return c->smallAt((int)floorMod(asx, CHUNK * SUB_SCALE),
-                      (int)floorMod((int64_t)sy, CHUNK * SUB_SCALE),
+                      (int)floorMod(asy, CHUNK * SUB_SCALE),
                       (int)floorMod(asz, CHUNK * SUB_SCALE));
 }
 
 // ------------------------------------------------------------------ edits
 bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
-    if (y < 0 || y >= WORLD_H) return false;
-    int64_t cx = floorDiv(x, CHUNK), cy = y / CHUNK, cz = floorDiv(z, CHUNK);
+    int64_t cx = floorDiv(x, CHUNK), cy = floorDiv(y, CHUNK),
+            cz = floorDiv(z, CHUNK);
     Chunk* c = ensureChunk(cx, cy, cz);
-    c->setLargeCell((int)floorMod(x, CHUNK), (int)(y & (CHUNK - 1)),
+    c->setLargeCell((int)floorMod(x, CHUNK), (int)floorMod(y, CHUNK),
                     (int)floorMod(z, CHUNK), m);
     c->dirty = true;
     touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                               floorDiv(cz, SET_CHUNKS)});
     // refresh the GPU window if this chunk is currently visible
-    int64_t wx = cx - winCX, wz = cz - winCZ;
-    if (wx >= 0 && wx < CHUNKS_X && wz >= 0 && wz < CHUNKS_Z && !windowDirty)
-        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + cy) * CHUNKS_X + wx));
+    int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
+    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < CHUNKS_Y &&
+        wz >= 0 && wz < winChunksZ && !windowDirty)
+        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + wy) * winChunksX + wx));
     return true;
 }
 
 bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
-    if (sy < 0 || sy >= WORLD_H * SUB_SCALE) return false;
     int64_t cx = floorDiv(sx, CHUNK * SUB_SCALE);
-    int64_t cy = sy / (CHUNK * SUB_SCALE);
+    int64_t cy = floorDiv(sy, CHUNK * SUB_SCALE);
     int64_t cz = floorDiv(sz, CHUNK * SUB_SCALE);
     Chunk* c = ensureChunk(cx, cy, cz);
     bool ok = c->setSmall((int)floorMod(sx, CHUNK * SUB_SCALE),
@@ -273,18 +289,21 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
     c->dirty = true;
     touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                               floorDiv(cz, SET_CHUNKS)});
-    int64_t wx = cx - winCX, wz = cz - winCZ;
-    if (wx >= 0 && wx < CHUNKS_X && wz >= 0 && wz < CHUNKS_Z && !windowDirty)
-        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + cy) * CHUNKS_X + wx));
+    int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
+    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < CHUNKS_Y &&
+        wz >= 0 && wz < winChunksZ && !windowDirty)
+        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + wy) * winChunksX + wx));
     return true;
 }
 
 bool World::setLargeLocal(int x, int y, int z, uint8_t m) {
-    return setLargeAbs(originBlockX() + x, y, originBlockZ() + z, m);
+    return setLargeAbs(originBlockX() + x, originBlockY() + y,
+                       originBlockZ() + z, m);
 }
 
 bool World::setSmallLocal(int sx, int sy, int sz, uint8_t m) {
-    return setSmallAbs(originBlockX() * SUB_SCALE + sx, sy,
+    return setSmallAbs(originBlockX() * SUB_SCALE + sx,
+                       originBlockY() * SUB_SCALE + sy,
                        originBlockZ() * SUB_SCALE + sz, m);
 }
 
@@ -338,14 +357,17 @@ bool World::removeSphereNear(const SphereD& s) {
 
 void World::rebuildWindowSpheres() {
     winSpheres.clear();
-    double ox = originX(), oz = originZ();
+    double ox = originX(), oy = originY(), oz = originZ();
+    float wx1 = (float)(winChunksX * CHUNK) + 32.f;
+    float wz1 = (float)(winChunksZ * CHUNK) + 32.f;
     for (const SphereD& s : spheres) {
-        float lx = (float)(s.x - ox), lz = (float)(s.z - oz);
-        if (lx < -32.f || lx > WORLD_W + 32.f || lz < -32.f ||
-            lz > WORLD_D + 32.f || s.y < -32.f || s.y > WORLD_H + 32.f)
+        float lx = (float)(s.x - ox), ly = (float)(s.y - oy),
+              lz = (float)(s.z - oz);
+        if (lx < -32.f || lx > wx1 || lz < -32.f || lz > wz1 ||
+            ly < -32.f || ly > WORLD_H + 32.f)
             continue;
         if ((int)winSpheres.size() >= MAX_SPHERES) break;
-        winSpheres.push_back(SphereObj{lx, (float)s.y, lz, s.r, s.mat});
+        winSpheres.push_back(SphereObj{lx, ly, lz, s.r, s.mat});
     }
 }
 
@@ -362,10 +384,10 @@ int World::winPoolAlloc() {
 
 // copy one cache chunk into the window arrays, (re)assigning pool slots
 void World::rebuildWindowChunk(int wci) {
-    int wx = wci % CHUNKS_X;
-    int wy = (wci / CHUNKS_X) % CHUNKS_Y;
-    int wz = wci / (CHUNKS_X * CHUNKS_Y);
-    Chunk* c = ensureChunk(winCX + wx, wy, winCZ + wz);
+    int wx = wci % winChunksX;
+    int wy = (wci / winChunksX) % CHUNKS_Y;
+    int wz = wci / (winChunksX * CHUNKS_Y);
+    Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
 
     uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
     int32_t* dstSub   = &winSubdiv[(size_t)wci * CHUNK_CELLS];
@@ -398,11 +420,11 @@ void World::rebuildWindow() {
     winPoolFree.clear();
     m_pendingChunks.clear();
     m_pendingSlots.clear();
-    for (int wz = 0; wz < CHUNKS_Z; ++wz)
+    for (int wz = 0; wz < winChunksZ; ++wz)
         for (int wy = 0; wy < CHUNKS_Y; ++wy)
-            for (int wx = 0; wx < CHUNKS_X; ++wx) {
-                int wci = (wz * CHUNKS_Y + wy) * CHUNKS_X + wx;
-                Chunk* c = ensureChunk(winCX + wx, wy, winCZ + wz);
+            for (int wx = 0; wx < winChunksX; ++wx) {
+                int wci = (wz * CHUNKS_Y + wy) * winChunksX + wx;
+                Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
                 uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
                 int32_t* dstSub   = &winSubdiv[(size_t)wci * CHUNK_CELLS];
                 std::memcpy(dstCells, c->cells, CHUNK_CELLS);
@@ -424,7 +446,8 @@ void World::rebuildWindow() {
 void World::syncGPU() {
     if (windowDirty) {
         rebuildWindow();
-        rt_upload_world(winLarge.data(), winSubdiv.data(), winPool.data());
+        rt_upload_world(winLarge.data(), winSubdiv.data(), winPool.data(),
+                        winChunksX, winChunksZ, winPoolNum);
         rt_upload_spheres(winSpheres.data(), (int)winSpheres.size());
         windowDirty = false;
         m_pendingChunks.clear();
@@ -510,19 +533,13 @@ bool worldRaycast(World& w, float3 o, float3 d, float maxDist, Pick& out) {
     if (fabsf(d.y) < 1e-9f) d.y = d.y < 0 ? -1e-9f : 1e-9f;
     if (fabsf(d.z) < 1e-9f) d.z = d.z < 0 ? -1e-9f : 1e-9f;
 
-    // X/Z are unbounded; clip only against the vertical slab [0, WORLD_H)
+    // all three axes are unbounded; the walk is limited by maxDist only
     float t0 = 0.f, t1 = maxDist;
-    {
-        float ta = (0.f - o.y) / d.y, tb = ((float)WORLD_H - o.y) / d.y;
-        float tmin = fminf(ta, tb), tmax = fmaxf(ta, tb);
-        t0 = fmaxf(t0, tmin);
-        t1 = fminf(t1, tmax);
-    }
     bool voxelHit = false;
     if (t0 < t1) {
         float3 p = o + d * (t0 + 1e-5f);
         int cx = (int)floorf(p.x);
-        int cy = (int)clampf(floorf(p.y), 0.f, (float)WORLD_H - 1);
+        int cy = (int)floorf(p.y);
         int cz = (int)floorf(p.z);
         int stepx = d.x > 0 ? 1 : -1, stepy = d.y > 0 ? 1 : -1,
             stepz = d.z > 0 ? 1 : -1;
@@ -566,17 +583,16 @@ bool worldRaycast(World& w, float3 o, float3 d, float maxDist, Pick& out) {
             if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
             else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
             else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
-            if (cy < 0 || cy >= WORLD_H) break; // left the build height for good
         }
     }
 
     // spheres win whenever they are closer than the voxel hit
-    double ox = w.originX(), oz = w.originZ();
+    double ox = w.originX(), oy = w.originY(), oz = w.originZ();
     float bestT = voxelHit ? out.t : maxDist;
     bool  found = voxelHit;
     for (int i = 0; i < (int)w.spheres.size(); ++i) {
         const SphereD& s = w.spheres[i];
-        float3 c = f3((float)(s.x - ox), (float)s.y, (float)(s.z - oz));
+        float3 c = f3((float)(s.x - ox), (float)(s.y - oy), (float)(s.z - oz));
         float3 oc = o - c;
         float b = dot3(oc, d);
         float cc = dot3(oc, oc) - s.r * s.r;
