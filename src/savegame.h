@@ -1,21 +1,23 @@
 #pragma once
-// Chunked incremental save system for the infinite world.
+// Chunked incremental save system for the infinite world, with multi-scene
+// management.
 //
-// The world is stored in cubic chunks (8x8x8 large blocks); 8x8x8 chunks
-// form a "set" (64x64x64 large blocks). Each set is one save file:
-//   saves/set_<sx>_<sy>_<sz>.bin  - snapshot of one set (self-contained:
-//                                   chunk presence bitmap + chunk cells with
-//                                   inline sub-grid data + spheres inside the
-//                                   set bounds). Only VISITED chunks are
-//                                   present, so the save grows linearly as
-//                                   the world is explored. Set files are
-//                                   merged on rewrite: chunks that were
-//                                   unloaded from the cache are preserved.
-//   saves/journal.bin            - appended incremental edit journal
-//                                  (absolute int64 coordinate records)
-//   saves/state.bin              - world state: total open time, world clock,
-//                                  window origin + local player position,
-//                                  view/hotbar, etc.
+// Each scene is a directory  saves/<sceneName>/  containing:
+//   meta.bin    - 'VWM1' scene metadata (name, created/lastOpened time,
+//                 total play seconds)
+//   state.bin   - 'VWS3' world state: total open time, world clock, window
+//                 origin (int64 chunk coords, incl. Y) + local player pos,
+//                 view/hotbar, etc.
+//   journal.bin - 'VWJ2' appended incremental edit journal (absolute int64
+//                 coordinate records)
+//   set_<sx>_<sy>_<sz>.bin - 'VXS2' snapshot of one 64x64x64-block set
+//                 (self-contained: chunk presence bitmap + chunk cells with
+//                 inline sub-grid data + spheres inside the set bounds).
+//                 Only VISITED chunks are present, so the save grows
+//                 linearly as the world is explored. Set files are merged
+//                 on rewrite: chunks unloaded from the cache are preserved.
+//
+// saves/last.txt stores the name of the last opened scene (Continue button).
 //
 // Sets stream into the cache lazily (save_set_load_into, called by
 // World::ensureChunk). save_flush() appends the journal and rewrites the
@@ -23,13 +25,14 @@
 // threshold every cached set is rewritten (compaction).
 
 #include "world.h"
+#include <vector>
 
 struct WorldState {
     double  playSeconds  = 0.0;    // total time the world has been open
     double  dayTime      = 210.0;  // world clock
     // window origin (absolute chunk coords) + window-local player position:
     // absolute position = origin*8 + local, exact at any distance
-    int64_t winCX = 0, winCZ = 0;
+    int64_t winCX = 0, winCY = 0, winCZ = 0;
     float   px = 64.f, py = 1.f, pz = 90.f;
     float   vx = 0, vy = 0, vz = 0;
     float   yaw = 0, pitch = 0;
@@ -40,10 +43,34 @@ struct WorldState {
     uint8_t slotShape[9] = {};
 };
 
+struct SceneMeta {
+    char     name[64]    = {};
+    int64_t  created     = 0;   // unix time
+    int64_t  lastOpened  = 0;
+    double   playSeconds = 0.0;
+};
+
+// ---- current scene (call save_set_scene before any load/save/journal op)
+void        save_set_scene(const char* name); // switches the active scene dir
+const char* save_current_scene();             // active scene name ("" if none)
+
+// ---- scene management (UI uses these directly)
+bool save_scene_list(std::vector<SceneMeta>& out);         // sorted by lastOpened desc
+bool save_scene_create(const char* name);                  // fails if invalid/existing
+bool save_scene_delete(const char* name);                  // removes the whole dir
+bool save_scene_rename(const char* oldName, const char* newName);
+bool save_scene_exists(const char* name);
+bool save_scene_name_valid(const char* name);              // [A-Za-z0-9 _-], 1..40
+
+// last-opened scene (saves/last.txt)
+bool save_last_scene(char* out, size_t n);
+void save_set_last_scene(const char* name);
+
+// ---- active scene io
 bool save_state_load(WorldState& s);
-bool save_world_exists();               // a V2 save exists
+bool save_world_exists();               // a state file exists in the scene
 bool save_load_world(World& w);         // journal replay (sets stream lazily)
-void save_flush(World& w, const WorldState& s);
+void save_flush(World& w, const WorldState& s); // also updates meta.bin
 
 // pull one set file into the world's chunk cache (no-op if missing);
 // used by World::ensureChunk

@@ -1,19 +1,21 @@
 #pragma once
 // Infinite chunked world (CPU side).
 //
-// The world extends infinitely along X/Z (int64 block coordinates; Y is
-// bounded to [0, WORLD_H)). Explored terrain is generated procedurally and
-// deterministically per chunk; chunks the player edits are marked dirty.
-// Everything is stored sparsely in a chunk cache keyed by int64 chunk
-// coordinates, so memory and save size grow linearly with exploration.
+// The world extends infinitely along all three axes (int64 block
+// coordinates). Terrain is generated procedurally and deterministically
+// per chunk for Y in [GEN_MIN_Y, GEN_MAX_Y] (horizon at Y = 1); chunks the
+// player edits are marked dirty. Everything is stored sparsely in a chunk
+// cache keyed by int64 chunk coordinates, so memory and save size grow
+// linearly with exploration.
 //
-// The GPU only sees a sliding WORLD_W x WORLD_H x WORLD_D window around the
-// player (window origin = int64 chunk coords winCX/winCZ). All gameplay
-// code (physics, picking, rendering) works in window-local float
-// coordinates, so floating point precision never degrades no matter how
-// far from the origin the player travels. The absolute position is
-// recovered exactly as origin (int64, exact) + local (float), and is
-// displayed/saved with GMP arbitrary-precision arithmetic (see main.cpp).
+// The GPU only sees a sliding window of winChunksX x CHUNKS_Y x winChunksZ
+// chunks around the player (window origin = int64 chunk coords
+// winCX/winCY/winCZ). All gameplay code (physics, picking, rendering)
+// works in window-local float coordinates, so floating point precision
+// never degrades no matter how far from the origin the player travels.
+// The absolute position is recovered exactly as origin (int64, exact) +
+// local (float), and is displayed/saved with GMP arbitrary-precision
+// arithmetic (see main.cpp).
 //
 // Chunks are cubic: CHUNK x CHUNK x CHUNK large blocks (height == width).
 
@@ -28,8 +30,8 @@ struct Pick {
     bool  hit = false;
     bool  isSmall = false;   // hit a small block inside a subdivided cell
     int   sphereIdx = -1;    // hit a sphere (>= 0)
-    // window-LOCAL large cell coords (x/z may fall slightly outside the
-    // window when picking near its edge; convert with World::originBlockX())
+    // window-LOCAL large cell coords (may fall slightly outside the window
+    // when picking near its edge; convert with World::originBlockX() etc.)
     int   cx = 0, cy = 0, cz = 0;
     int   sx = 0, sy = 0, sz = 0;          // sub cell coords (0..7) if isSmall
     float nx = 0, ny = 0, nz = 0;          // face normal
@@ -84,9 +86,10 @@ struct I64Hash {
 class World {
 public:
     // window state (origin in absolute chunk coordinates)
-    int64_t winCX = 0, winCZ = 0;
-    std::vector<uint8_t> winLarge;    // LARGE_CELLS (GPU mirror)
-    std::vector<int32_t> winSubdiv;   // LARGE_CELLS
+    int64_t winCX = 0, winCY = 0, winCZ = 0;
+    int     winChunksX = 32, winChunksZ = 32; // render distance (chunks)
+    std::vector<uint8_t> winLarge;    // MAX_LARGE_CELLS (GPU mirror)
+    std::vector<int32_t> winSubdiv;   // MAX_LARGE_CELLS
     std::vector<uint8_t> winPool;     // MAX_SUBDIV * SUB_CELLS
     std::vector<int32_t> winPoolFree;
     int                  winPoolNum = 0;
@@ -97,10 +100,16 @@ public:
 
     void init();
 
+    // render distance: set the square window size in chunks (clamped to
+    // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
+    void setWindowChunks(int c);
+
     // ---- coordinate helpers
-    double  originX() const { return (double)winCX * 8.0; } // abs block X of local 0
+    double  originX() const { return (double)winCX * 8.0; } // abs block of local 0
+    double  originY() const { return (double)winCY * 8.0; }
     double  originZ() const { return (double)winCZ * 8.0; }
     int64_t originBlockX() const { return winCX * 8; }
+    int64_t originBlockY() const { return winCY * 8; }
     int64_t originBlockZ() const { return winCZ * 8; }
 
     // ---- local-space voxel access (window-local block coords; x/z may be

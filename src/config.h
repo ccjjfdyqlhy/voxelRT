@@ -42,7 +42,10 @@ enum RenderTemporal {
 struct Config {
     float fov;              // degrees
     float brightness;       // exposure multiplier
+    float contrast;         // tonemap contrast (1 = neutral)
     float renderScale;      // internal render resolution scale
+    float renderDistChunks; // world window size in chunks (8 blocks each)
+    float traceDist;        // GPU ray trace distance (blocks)
     float cursorThickness;  // voxel outline line width (px)
     float timeSpeed;        // day/night cycle speed multiplier
     int   renderSamples;    // paths per pixel per frame

@@ -152,18 +152,24 @@ void playerStep(Player& p, World& w, float dt) {
 
     spherePushout(p, w);
 
-    // safety: fell out of the world -> respawn on top of the terrain in the
-    // current column (scan down from the build height)
-    if (p.pos.y < -30.f) {
-        int sx = (int)floorf(p.pos.x * SUB_SCALE);
-        int sz = (int)floorf(p.pos.z * SUB_SCALE);
-        for (int sy = WORLD_H * SUB_SCALE - 1; sy >= 0; --sy) {
-            if (w.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) {
-                p.pos = f3(p.pos.x, (sy + 1) * SMALL_SIZE, p.pos.z);
+    // safety: fell into the void below the generated world -> respawn on top
+    // of the terrain in the current column (scan down from above the clouds)
+    double absY = w.originY() + (double)p.pos.y;
+    if (absY < (double)GEN_MIN_Y - 16.0) {
+        int64_t asx = w.originBlockX() * SUB_SCALE + (int64_t)floorf(p.pos.x * SUB_SCALE);
+        int64_t asz = w.originBlockZ() * SUB_SCALE + (int64_t)floorf(p.pos.z * SUB_SCALE);
+        double oy = w.originY();
+        bool placed = false;
+        for (int64_t ay = 72LL * SUB_SCALE; ay >= (int64_t)GEN_MIN_Y * SUB_SCALE; --ay) {
+            int lsy = (int)(ay - w.originBlockY() * SUB_SCALE);
+            if (w.voxelAtSmall((int)(asx - w.originBlockX() * SUB_SCALE), lsy,
+                               (int)(asz - w.originBlockZ() * SUB_SCALE)) != MAT_EMPTY) {
+                p.pos.y = (float)((double)(ay + 1) * (double)SMALL_SIZE - oy);
+                placed = true;
                 break;
             }
         }
-        if (p.pos.y < -30.f) p.pos.y = 8.f; // empty column: hover above ground
+        if (!placed) p.pos.y = (float)(2.0 - oy); // empty column: at the horizon
         p.vel = f3(0, 0, 0);
     }
 }

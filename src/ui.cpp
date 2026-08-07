@@ -1,5 +1,6 @@
 #include "ui.h"
 #include "config.h"
+#include "savegame.h"
 #include "lanapixel_font.h"   // baked LanaPixel bitmap atlas (tools/bake_font.py)
 #include <GL/gl.h>
 #include <X11/Xlib.h>
@@ -139,6 +140,15 @@ bool button(float x, float y, float w, float h, const char* label,
     return hover;
 }
 
+// dimmed (non-clickable) button look
+void buttonDisabled(float x, float y, float w, float h, const char* label,
+                    float scale = 1.5f) {
+    rect(x, y, w, h, 0.08f, 0.08f, 0.10f, 0.7f);
+    borderRect(x, y, w, h, 1.5f, 0.4f, 0.4f, 0.45f, 0.8f);
+    glColor4f(0.45f, 0.45f, 0.50f, 1.f);
+    drawTextCentered(x + w * 0.5f, y + h * 0.5f, scale, label);
+}
+
 // ---------------------------------------------------------------- catalog
 struct CatEntry { uint8_t mat; int shape; const char* label; const char* name; };
 
@@ -170,21 +180,44 @@ const CatEntry CATALOG[] = {
 const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
 
 // ---------------------------------------------------------------- screens
-enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS };
+enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
 enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_KEYBIND };
 
 int  g_winW = 0, g_winH = 0;
 Item g_slots[9] = {};
 int  g_sel = 0;
 bool g_catalog = false;
-int  g_screen = SCR_GAME;
+int  g_screen = SCR_MAIN;
+int  g_optionsFrom = SCR_MAIN; // where options was opened from (pause or main)
 int  g_optTab = TAB_GRAPHICS;
 int  g_bindWait = -1;
 int  g_dragSlider = -1;
 int  g_ddOpen = -1;   // open renderer dropdown: 0 = preset, 1 = temporal
-bool g_quitReq = false;
+bool g_quitApp = false;
+bool g_backToMenu = false;
+bool g_openPending = false;
+char g_openScene[64] = "";
+char g_lastScene[64] = "";  // cached CONTINUE target
 int  g_mx = 0, g_my = 0;
 bool g_lmbDown = false;
+unsigned g_uiTick = 0;      // frame counter (text caret blink)
+
+// tooltip line (options footer): set by hovered controls while drawing
+char g_tooltip[160];
+
+void setTip(const char* s) {
+    snprintf(g_tooltip, sizeof(g_tooltip), "%s", s);
+}
+
+// scenes screen state
+std::vector<SceneMeta> g_sceneList;
+char g_newName[64]  = "";
+int  g_editField    = 0;   // 0 = none, 1 = new-name, 2 = rename
+int  g_renameIdx    = -1;
+char g_renameBuf[64] = "";
+int  g_delConfirm   = -1;
+
+void refreshScenes() { save_scene_list(g_sceneList); }
 
 // ---------------------------------------------------------------- layout
 constexpr int SLOT = 52, SGAP = 6;
@@ -208,21 +241,34 @@ bool inRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < x + w && py >= y && py < y + h;
 }
 
-// pause menu
+// pause / main menu buttons
 constexpr int PBTN_W = 320, PBTN_H = 46, PBTN_GAP = 60;
 int pauseBtnX() { return (g_winW - PBTN_W) / 2; }
 int pauseBtnY(int i) { return g_winH / 2 + 40 - i * PBTN_GAP; }
 
 // options
-constexpr int OP_W = 780, OP_H = 470, OP_SIDE = 180;
+constexpr int OP_W = 780, OP_H = 560, OP_SIDE = 180;
 int opX() { return (g_winW - OP_W) / 2; }
 int opY() { return (g_winH - OP_H) / 2; }
 int opContentX() { return opX() + OP_SIDE + 24; }
 int opContentW() { return OP_W - OP_SIDE - 48; }
 
+// scenes panel
+constexpr int SC_W = 780, SC_H = 560, SC_ROW_H = 38, SC_MAX_ROWS = 9;
+int scX() { return (g_winW - SC_W) / 2; }
+int scY() { return (g_winH - SC_H) / 2; }
+int scNewY()  { return scY() + SC_H - 108; }              // new-scene row
+int scRowY(int i) { return scY() + SC_H - 168 - i * SC_ROW_H; }
+void scFieldRect(int& x, int& y, int& w, int& h) {
+    x = scX() + 90; y = scNewY(); w = 360; h = 32;
+}
+void scCreateRect(int& x, int& y, int& w, int& h) {
+    x = scX() + 470; y = scNewY(); w = 140; h = 32;
+}
+
 // graphics sliders
-constexpr int SLIDERS = 5;
-constexpr int SL_W = 360, SL_H = 12, SL_ROW = 72;
+constexpr int SLIDERS = 8;
+constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
     y = opY() + OP_H - 64 - i * SL_ROW;
@@ -231,29 +277,41 @@ void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
     x = opContentX(); y = opY() + OP_H - 92 - i * SL_ROW; w = SL_W; h = SL_H;
 }
 
-// keybind rows
+// keybind rows (ACT_FLY is hidden: fly is toggled by double-tapping jump)
+int keybindRows(int* rows) {
+    int n = 0;
+    for (int i = 0; i < ACT_COUNT; ++i)
+        if (i != ACT_FLY) rows[n++] = i;
+    return n;
+}
 constexpr int KB_ROW = 32, KB_BTN_W = 170, KB_BTN_H = 24;
 void keybindRowRect(int i, int& x, int& y, int& w, int& h) {
     x = opContentX(); y = opY() + OP_H - 70 - i * KB_ROW; w = opContentW(); h = KB_ROW;
 }
 
 // ---------------------------------------------------------------- sliders
-struct SliderDef { const char* label; float lo, hi, step; };
+struct SliderDef { const char* label; float lo, hi, step; const char* tip; };
 
 const SliderDef SLIDER_DEFS[SLIDERS] = {
-    { "FOV",              40.f, 110.f, 1.f   },
-    { "BRIGHTNESS",       0.25f, 2.5f, 0.05f },
-    { "RENDER SCALE",     0.35f, 1.5f, 0.05f },
-    { "CURSOR THICKNESS", 0.5f,  6.f,  0.5f  },
-    { "TIME SPEED",       0.f,  64.f, 1.f    },
+    { "FOV",              40.f, 110.f, 1.f,   "Camera field of view (degrees)" },
+    { "BRIGHTNESS",       0.25f, 2.5f, 0.05f, "Tone mapper exposure multiplier" },
+    { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
+    { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
+    { "RENDER DISTANCE",  16.f,  40.f, 8.f,   "World window around the player (blocks)" },
+    { "GPU TRACE DIST",   64.f, 1024.f, 64.f, "Maximum ray travel distance (blocks)" },
+    { "CURSOR THICKNESS", 0.5f,  6.f,  0.5f,  "Voxel outline line width (pixels)" },
+    { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
 };
 
 float* sliderValuePtr(int i) {
     switch (i) {
         case 0: return &g_cfg.fov;
         case 1: return &g_cfg.brightness;
-        case 2: return &g_cfg.renderScale;
-        case 3: return &g_cfg.cursorThickness;
+        case 2: return &g_cfg.contrast;
+        case 3: return &g_cfg.renderScale;
+        case 4: return &g_cfg.renderDistChunks;
+        case 5: return &g_cfg.traceDist;
+        case 6: return &g_cfg.cursorThickness;
         default: return &g_cfg.timeSpeed;
     }
 }
@@ -278,11 +336,17 @@ void sliderDraw(int i) {
     int lx, ly, tx, ty, tw, th;
     sliderLabelPos(i, lx, ly);
     sliderTrackRect(i, tx, ty, tw, th);
+    if (inRect(g_mx, g_my, tx - 6, ty - 8, tw + 12, th + 16) ||
+        inRect(g_mx, g_my, lx, ly - 4, tw, 22))
+        setTip(d.tip);
     char val[32];
     if (i == 0)      snprintf(val, sizeof(val), "%d", (int)v);
     else if (i == 1) snprintf(val, sizeof(val), "%.2fX", v);
-    else if (i == 2) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 3) snprintf(val, sizeof(val), "%.1fPX", v);
+    else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
+    else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
+    else if (i == 4) snprintf(val, sizeof(val), "%d BLK", (int)(v * 8.f + 0.5f));
+    else if (i == 5) snprintf(val, sizeof(val), "%d BLK", (int)v);
+    else if (i == 6) snprintf(val, sizeof(val), "%.1fPX", v);
     else             snprintf(val, sizeof(val), "%dX", (int)v);
     glColor4f(0.95f, 0.95f, 0.95f, 1.f);
     drawText((float)lx, (float)ly, 1.0f, d.label);
@@ -367,11 +431,14 @@ void rnSliderApplyMouse(int i, int mouseX) {
     }
 }
 
-void ddDraw(int which, const char* cur) {
+// dropdown BOX only; the open option list is drawn separately (ddDrawList)
+// at the very end of the options screen so it paints on top of every row
+void ddDrawBox(int which, const char* cur, const char* tip) {
     int x, y, w, h;
     ddBoxRect(which, x, y, w, h);
     bool open = g_ddOpen == which;
     bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(tip);
     if (open)      rect((float)x, (float)y, (float)w, (float)h,
                         0.30f, 0.55f, 0.90f, 0.9f);
     else if (hover) rect((float)x, (float)y, (float)w, (float)h,
@@ -389,7 +456,10 @@ void ddDraw(int which, const char* cur) {
     glVertex2f((float)(x + w - 6),  (float)(ty + 3));
     glVertex2f((float)(x + w - 11), (float)(ty - 4));
     glEnd();
-    if (!open) return;
+}
+
+// the open option list (drawn last, above all other option rows)
+void ddDrawList(int which) {
     int n = (which == 0) ? (int)RP_CUSTOM : (int)TEMP_COUNT;
     for (int o = 0; o < n; ++o) {
         int ox, oy, ow, oh;
@@ -412,10 +482,11 @@ void ddDraw(int which, const char* cur) {
     }
 }
 
-void rnToggleDraw(int i, bool on) {
+void rnToggleDraw(int i, bool on, const char* tip) {
     int x, y, w, h;
     rnToggleRect(i, x, y, w, h);
     bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(tip);
     if (on)      rect((float)x, (float)y, (float)w, (float)h,
                       0.30f, 0.55f, 0.90f, 0.9f);
     else if (hover) rect((float)x, (float)y, (float)w, (float)h,
@@ -427,9 +498,11 @@ void rnToggleDraw(int i, bool on) {
     drawTextCentered(x + w * 0.5f, y + h * 0.5f, 1.0f, on ? "ON" : "OFF");
 }
 
-void rnSliderDraw(int i, int value, int lo, int hi, const char* suffix) {
+void rnSliderDraw(int i, int value, int lo, int hi, const char* suffix,
+                  const char* tip) {
     int x, y, w, h;
     rnSliderRect(i, x, y, w, h);
+    if (inRect(g_mx, g_my, x - 6, y - 8, w + 12, h + 16)) setTip(tip);
     char val[32];
     snprintf(val, sizeof(val), "%d%s", value, suffix);
     rnValueText(i, val);
@@ -444,25 +517,27 @@ void rnSliderDraw(int i, int value, int lo, int hi, const char* suffix) {
 void rendererTabDraw() {
     rnLabel(0, "PRESET");
     rnLabel(1, "SAMPLES");
-    rnSliderDraw(1, g_cfg.renderSamples, 1, 64, "");
+    rnSliderDraw(1, g_cfg.renderSamples, 1, 64, "",
+                 "Paths per pixel per frame");
 
     rnLabel(2, "TEMPORAL");
     rnLabel(3, "DENOISER");
-    rnToggleDraw(3, g_cfg.renderDenoise != 0);
+    rnToggleDraw(3, g_cfg.renderDenoise != 0,
+                 "Edge-aware A-Trous denoiser");
 
     rnLabel(4, "BURST SAMPLES");
-    rnSliderDraw(4, g_cfg.renderBurst, 0, 1024, "");
+    rnSliderDraw(4, g_cfg.renderBurst, 0, 1024, "",
+                 "True accumulation samples after a camera move (FAST mode)");
 
     rnLabel(5, "FREEZE");
-    rnToggleDraw(5, g_cfg.renderFreeze != 0);
+    rnToggleDraw(5, g_cfg.renderFreeze != 0,
+                 "Freeze the frame once converged (time paused)");
 
-    // dropdowns last so an open option list paints on top of everything
-    ddDraw(0, renderPresetName(g_cfg.renderPreset));
-    ddDraw(1, renderTemporalName(g_cfg.renderTemporal));
-
-    glColor4f(0.6f, 0.6f, 0.65f, 1.f);
-    drawText((float)opContentX(), opY() + 20.f, 1.0f,
-             "Preset switches to CUSTOM when you adjust options");
+    // dropdown boxes (the open list itself is drawn at the very end)
+    ddDrawBox(0, renderPresetName(g_cfg.renderPreset),
+              "Quality preset (manual changes switch to CUSTOM)");
+    ddDrawBox(1, renderTemporalName(g_cfg.renderTemporal),
+              "Temporal filtering strategy");
 }
 
 // ---------------------------------------------------------------- key names
@@ -472,6 +547,104 @@ void keyName(int ks, char* out, int outSize) {
     int i = 0;
     for (; s[i] && i < outSize - 1; ++i) out[i] = s[i]; // keep case now
     out[i] = 0;
+}
+
+// ---------------------------------------------------------------- text field
+void textFieldDraw(float x, float y, float w, float h, const char* buf,
+                   bool focused) {
+    rect(x, y, w, h, 0.06f, 0.06f, 0.09f, 0.95f);
+    if (focused) borderRect(x, y, w, h, 1.5f, 0.85f, 0.60f, 0.20f, 1.f);
+    else         borderRect(x, y, w, h, 1.5f, 0.5f, 0.5f, 0.55f, 0.9f);
+    char shown[80];
+    bool caret = focused && ((g_uiTick / 30) % 2 == 0);
+    snprintf(shown, sizeof(shown), "%s%s", buf, caret ? "_" : "");
+    glColor4f(1.f, 1.f, 1.f, 1.f);
+    drawText(x + 8.f, y + (h - LP_EM) * 0.5f, 1.0f, shown);
+}
+
+void confirmTextField() {
+    if (g_editField == 1) {
+        if (save_scene_name_valid(g_newName) && !save_scene_exists(g_newName) &&
+            save_scene_create(g_newName)) {
+            // create & play
+            snprintf(g_openScene, sizeof(g_openScene), "%s", g_newName);
+            g_openPending = true;
+            g_newName[0] = 0;
+        }
+    } else if (g_editField == 2 && g_renameIdx >= 0 &&
+               g_renameIdx < (int)g_sceneList.size()) {
+        const char* oldName = g_sceneList[g_renameIdx].name;
+        if (save_scene_name_valid(g_renameBuf) &&
+            strcmp(g_renameBuf, oldName) != 0 &&
+            !save_scene_exists(g_renameBuf))
+            save_scene_rename(oldName, g_renameBuf);
+        refreshScenes();
+    }
+    g_editField = 0;
+    g_renameIdx = -1;
+}
+
+// ---------------------------------------------------------------- scenes clicks
+void scenesClick(int x, int y) {
+    int prevConfirm = g_delConfirm; // any click other than the same DEL resets
+    g_delConfirm = -1;
+    // back button
+    if (inRect(x, y, scX() + 12, scY() + 12, 120, 34)) {
+        uiEnterMenu();
+        return;
+    }
+    // new-scene field + create button
+    int fx, fy, fw, fh;
+    scFieldRect(fx, fy, fw, fh);
+    if (inRect(x, y, fx, fy, fw, fh)) {
+        g_editField = 1; g_renameIdx = -1;
+        return;
+    }
+    int cx, cy, cw, ch;
+    scCreateRect(cx, cy, cw, ch);
+    if (inRect(x, y, cx, cy, cw, ch)) {
+        g_editField = 1;
+        confirmTextField();
+        return;
+    }
+    // scene rows
+    int n = (int)g_sceneList.size();
+    if (n > SC_MAX_ROWS) n = SC_MAX_ROWS;
+    for (int i = 0; i < n; ++i) {
+        int ry = scRowY(i);
+        if (!inRect(x, y, scX() + 12, ry, SC_W - 24, SC_ROW_H - 4)) continue;
+        // buttons: OPEN / REN / DEL (right-aligned)
+        int bx = scX() + SC_W - 12 - 70; // OPEN
+        if (inRect(x, y, bx, ry + 4, 70, 26)) {
+            snprintf(g_openScene, sizeof(g_openScene), "%s",
+                     g_sceneList[i].name);
+            g_openPending = true;
+            return;
+        }
+        bx -= 66; // REN
+        if (inRect(x, y, bx, ry + 4, 60, 26)) {
+            g_editField = 2;
+            g_renameIdx = i;
+            snprintf(g_renameBuf, sizeof(g_renameBuf), "%s",
+                     g_sceneList[i].name);
+            return;
+        }
+        bx -= 66; // DEL
+        if (inRect(x, y, bx, ry + 4, 60, 26)) {
+            if (prevConfirm == i) {
+                save_scene_delete(g_sceneList[i].name);
+                refreshScenes();
+            } else {
+                g_delConfirm = i; // second click confirms
+            }
+            return;
+        }
+        // row body click: cancel any rename edit
+        g_editField = 0; g_renameIdx = -1;
+        return;
+    }
+    // clicked empty space: unfocus
+    g_editField = 0; g_renameIdx = -1;
 }
 
 } // namespace
@@ -515,13 +688,35 @@ bool uiOptionsOpen() { return g_screen == SCR_OPTIONS; }
 void uiOpenPause()   { g_screen = SCR_PAUSE; }
 void uiResume()      { g_screen = SCR_GAME; g_bindWait = -1; g_dragSlider = -1; }
 void uiShowOptions() { g_screen = SCR_OPTIONS; }
-void uiBackToPause() { g_screen = SCR_PAUSE; g_bindWait = -1; g_dragSlider = -1; }
+void uiBackToPause() { g_screen = g_optionsFrom; g_bindWait = -1;
+                       g_dragSlider = -1; g_ddOpen = -1; }
 
 bool uiAnyOverlayOpen() { return g_catalog || g_screen != SCR_GAME; }
 
-bool uiTakeQuitRequest() {
-    bool q = g_quitReq; g_quitReq = false; return q;
+bool uiMenuMode() {
+    return g_screen == SCR_MAIN || g_screen == SCR_SCENES ||
+           (g_screen == SCR_OPTIONS && g_optionsFrom == SCR_MAIN);
 }
+bool uiMainOpen()   { return g_screen == SCR_MAIN; }
+bool uiScenesOpen() { return g_screen == SCR_SCENES; }
+
+void uiEnterMenu() {
+    g_screen = SCR_MAIN;
+    g_bindWait = -1; g_dragSlider = -1; g_ddOpen = -1;
+    g_editField = 0; g_renameIdx = -1; g_delConfirm = -1;
+    g_catalog = false;
+    if (!save_last_scene(g_lastScene, sizeof(g_lastScene))) g_lastScene[0] = 0;
+}
+
+bool uiTakeOpenScene(char* out, size_t n) {
+    if (!g_openPending) return false;
+    g_openPending = false;
+    snprintf(out, n, "%s", g_openScene);
+    return true;
+}
+
+bool uiTakeQuitApp()    { bool q = g_quitApp;    g_quitApp = false;    return q; }
+bool uiTakeBackToMenu() { bool q = g_backToMenu; g_backToMenu = false; return q; }
 
 bool uiWaitingForKey() { return g_bindWait >= 0; }
 
@@ -532,6 +727,36 @@ void uiBindKeySym(int ks) {
         config_save();               // dynamic save on change
     }
     g_bindWait = -1;
+}
+
+bool uiTextKey(int keysym, const char* text) {
+    if (g_screen != SCR_SCENES || g_editField == 0) return false;
+    if (keysym == XK_Escape) { g_editField = 0; g_renameIdx = -1; return true; }
+    if (keysym == XK_Return || keysym == XK_KP_Enter) {
+        confirmTextField();
+        return true;
+    }
+    char* buf = (g_editField == 1) ? g_newName : g_renameBuf;
+    size_t cap = 40;
+    size_t len = strlen(buf);
+    if (keysym == XK_BackSpace) {
+        if (len > 0) buf[len - 1] = 0;
+        return true;
+    }
+    if (text) {
+        for (const char* p = text; *p; ++p) {
+            unsigned char c = (unsigned char)*p;
+            if (c < 32 || c > 126) continue;
+            if (len >= cap) break;
+            // keep only scene-name characters
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == ' ' || c == '_' || c == '-'))
+                continue;
+            buf[len++] = (char)c;
+        }
+        buf[len] = 0;
+    }
+    return true; // while editing, swallow all keys
 }
 
 void uiSetMouse(int x, int yTop) {
@@ -549,12 +774,37 @@ void uiClick(int x, int yTop) {
     g_mx = x; g_my = y;
     g_lmbDown = true;
 
+    if (g_screen == SCR_MAIN) {
+        for (int i = 0; i < 4; ++i) {
+            if (!inRect(x, y, pauseBtnX(), pauseBtnY(i), PBTN_W, PBTN_H)) continue;
+            if (i == 0) { // CONTINUE
+                if (g_lastScene[0]) {
+                    snprintf(g_openScene, sizeof(g_openScene), "%s", g_lastScene);
+                    g_openPending = true;
+                }
+            } else if (i == 1) { // SCENES
+                g_screen = SCR_SCENES;
+                g_editField = 0; g_renameIdx = -1; g_delConfirm = -1;
+                refreshScenes();
+            } else if (i == 2) { // OPTIONS
+                g_optionsFrom = SCR_MAIN;
+                g_screen = SCR_OPTIONS;
+            } else {             // QUIT
+                g_quitApp = true;
+            }
+            return;
+        }
+        return;
+    }
+
+    if (g_screen == SCR_SCENES) { scenesClick(x, y); return; }
+
     if (g_screen == SCR_PAUSE) {
         for (int i = 0; i < 3; ++i) {
             if (!inRect(x, y, pauseBtnX(), pauseBtnY(i), PBTN_W, PBTN_H)) continue;
             if (i == 0)      uiResume();
-            else if (i == 1) uiShowOptions();
-            else             g_quitReq = true; // SAVE & QUIT
+            else if (i == 1) { g_optionsFrom = SCR_PAUSE; uiShowOptions(); }
+            else             g_backToMenu = true; // SAVE & MENU
             return;
         }
         return;
@@ -656,12 +906,14 @@ void uiClick(int x, int yTop) {
                 }
             }
         } else {
-            for (int i = 0; i < ACT_COUNT; ++i) {
+            int rows[ACT_COUNT];
+            int n = keybindRows(rows);
+            for (int r = 0; r < n; ++r) {
                 int rx, ry, rw, rh;
-                keybindRowRect(i, rx, ry, rw, rh);
+                keybindRowRect(r, rx, ry, rw, rh);
                 if (inRect(x, y, rx + rw - KB_BTN_W, ry + (rh - KB_BTN_H) / 2,
                            KB_BTN_W, KB_BTN_H)) {
-                    g_bindWait = i;
+                    g_bindWait = rows[r];
                     return;
                 }
             }
@@ -686,17 +938,111 @@ void uiClick(int x, int yTop) {
 
 // ---------------------------------------------------------------- draw
 void uiDraw() {
+    ++g_uiTick;
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_TEXTURE_2D);
+
+    // ================= main menu
+    if (g_screen == SCR_MAIN) {
+        rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.30f);
+        glColor4f(1.f, 1.f, 1.f, 1.f);
+        drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 60.f, 4.f,
+                         "VOXELRT2");
+        glColor4f(0.75f, 0.75f, 0.80f, 1.f);
+        drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 24.f, 1.0f,
+                         "infinite voxel path tracing");
+        const char* labels[4] = { "Continue", "Scenes", "Options", "Quit" };
+        for (int i = 0; i < 4; ++i) {
+            if (i == 0 && !g_lastScene[0])
+                buttonDisabled((float)pauseBtnX(), (float)pauseBtnY(i),
+                               PBTN_W, PBTN_H, labels[i]);
+            else
+                button((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W, PBTN_H,
+                       labels[i], g_mx, g_my);
+        }
+        glColor4f(0.55f, 0.55f, 0.60f, 1.f);
+        drawTextCentered(g_winW * 0.5f, 40.f, 1.0f,
+                         "WASD move   double-tap Space fly   E items   F3 HUD");
+        return;
+    }
+
+    // ================= scenes screen
+    if (g_screen == SCR_SCENES) {
+        rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.45f);
+        rect((float)scX(), (float)scY(), SC_W, SC_H, 0.05f, 0.05f, 0.08f, 0.94f);
+        borderRect((float)scX(), (float)scY(), SC_W, SC_H, 2.f,
+                   0.7f, 0.7f, 0.75f, 1.f);
+        glColor4f(1.f, 1.f, 1.f, 1.f);
+        drawText(scX() + 16.f, scY() + SC_H - 48.f, 1.5f, "Scenes");
+
+        // new-scene row
+        glColor4f(0.9f, 0.9f, 0.92f, 1.f);
+        drawText(scX() + 16.f, scNewY() + 11.f, 1.0f, "NEW:");
+        int fx, fy, fw, fh;
+        scFieldRect(fx, fy, fw, fh);
+        textFieldDraw((float)fx, (float)fy, (float)fw, (float)fh, g_newName,
+                      g_editField == 1);
+        bool nameOk = save_scene_name_valid(g_newName) &&
+                      !save_scene_exists(g_newName);
+        int cx, cy, cw, ch;
+        scCreateRect(cx, cy, cw, ch);
+        if (nameOk) button((float)cx, (float)cy, (float)cw, (float)ch,
+                           "CREATE & PLAY", g_mx, g_my, 1.0f);
+        else        buttonDisabled((float)cx, (float)cy, (float)cw, (float)ch,
+                                   "CREATE & PLAY", 1.0f);
+        glColor4f(0.55f, 0.55f, 0.60f, 1.f);
+        drawText(scX() + 16.f, scNewY() - 18.f, 1.0f,
+                 "letters, digits, space, _ -    (max 40)");
+
+        // scene rows
+        int n = (int)g_sceneList.size();
+        if (n > SC_MAX_ROWS) n = SC_MAX_ROWS;
+        for (int i = 0; i < n; ++i) {
+            const SceneMeta& m = g_sceneList[i];
+            int ry = scRowY(i);
+            bool hov = inRect(g_mx, g_my, scX() + 12, ry, SC_W - 24, SC_ROW_H - 4);
+            rect((float)(scX() + 12), (float)ry, (float)(SC_W - 24),
+                 (float)(SC_ROW_H - 4),
+                 0.08f, 0.08f, 0.11f, hov ? 0.95f : 0.75f);
+            borderRect((float)(scX() + 12), (float)ry, (float)(SC_W - 24),
+                       (float)(SC_ROW_H - 4), 1.f, 0.4f, 0.4f, 0.45f, 0.8f);
+            if (g_editField == 2 && g_renameIdx == i) {
+                textFieldDraw((float)(scX() + 20), (float)(ry + 2), 300.f, 30.f,
+                              g_renameBuf, true);
+            } else {
+                glColor4f(1.f, 1.f, 1.f, 1.f);
+                drawText(scX() + 24.f, ry + 12.f, 1.2f, m.name);
+            }
+            char info[96];
+            int pm = (int)(m.playSeconds / 60.0);
+            snprintf(info, sizeof(info), "played %dh%02dm", pm / 60, pm % 60);
+            glColor4f(0.70f, 0.70f, 0.75f, 1.f);
+            drawText(scX() + 340.f, ry + 13.f, 1.0f, info);
+            int bx = scX() + SC_W - 12 - 70;
+            button((float)bx, (float)(ry + 4), 70, 26, "OPEN", g_mx, g_my, 1.0f);
+            bx -= 66;
+            button((float)bx, (float)(ry + 4), 60, 26, "REN", g_mx, g_my, 1.0f);
+            bx -= 66;
+            button((float)bx, (float)(ry + 4), 60, 26,
+                   g_delConfirm == i ? "SURE?" : "DEL", g_mx, g_my, 1.0f);
+        }
+        if (g_sceneList.empty()) {
+            glColor4f(0.65f, 0.65f, 0.70f, 1.f);
+            drawText(scX() + 24.f, (float)scRowY(0) + 12.f, 1.0f,
+                     "no scenes yet - create one above");
+        }
+        button(scX() + 12.f, scY() + 12.f, 120, 34, "Back", g_mx, g_my, 1.0f);
+        return;
+    }
 
     // ================= pause screen
     if (g_screen == SCR_PAUSE) {
         rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 24.f, 3.f, "PAUSED");
-        const char* labels[3] = { "Resume", "Options", "Save & Quit" };
+        const char* labels[3] = { "Resume", "Options", "Save & Menu" };
         for (int i = 0; i < 3; ++i)
             button((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W, PBTN_H,
                    labels[i], g_mx, g_my);
@@ -705,6 +1051,7 @@ void uiDraw() {
 
     // ================= options screen
     if (g_screen == SCR_OPTIONS) {
+        g_tooltip[0] = 0; // rebuilt from hover every frame
         rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
         rect((float)opX(), (float)opY(), OP_W, OP_H, 0.05f, 0.05f, 0.08f, 0.92f);
         borderRect((float)opX(), (float)opY(), OP_W, OP_H, 2.f,
@@ -729,18 +1076,24 @@ void uiDraw() {
         }
         button(opX() + 12.f, opY() + 12.f, 120, 34, "Back", g_mx, g_my, 1.0f);
 
+        const char* defaultTip = "";
         if (g_optTab == TAB_GRAPHICS) {
             for (int i = 0; i < SLIDERS; ++i) sliderDraw(i);
-            glColor4f(0.6f, 0.6f, 0.65f, 1.f);
-            drawText((float)opContentX(), opY() + 20.f, 1.0f,
-                     "Changes are saved instantly");
+            defaultTip = "Changes are saved instantly";
         } else if (g_optTab == TAB_RENDERER) {
             rendererTabDraw();
+            defaultTip = "Preset switches to CUSTOM when you adjust options";
         } else {
+            defaultTip = "Click a binding, then press a key  (double-tap JUMP toggles fly)";
+            int rows[ACT_COUNT];
+            int n = keybindRows(rows);
             char btnLabel[32];
-            for (int i = 0; i < ACT_COUNT; ++i) {
+            for (int r = 0; r < n; ++r) {
+                int i = rows[r];
                 int rx, ry, rw, rh;
-                keybindRowRect(i, rx, ry, rw, rh);
+                keybindRowRect(r, rx, ry, rw, rh);
+                if (inRect(g_mx, g_my, rx, ry, rw, rh))
+                    setTip("Click, then press a key (Esc cancels)");
                 glColor4f(0.9f, 0.9f, 0.92f, 1.f);
                 drawText((float)rx, ry + (rh - LP_EM) * 0.5f, 1.0f, actionName(i));
                 if (g_bindWait == i) snprintf(btnLabel, sizeof(btnLabel), "...");
@@ -759,12 +1112,16 @@ void uiDraw() {
                 drawTextCentered(bx + KB_BTN_W * 0.5f, by + KB_BTN_H * 0.5f,
                                  1.0f, btnLabel);
             }
-            if (g_bindWait >= 0) {
-                glColor4f(0.85f, 0.85f, 0.60f, 1.f);
-                drawText((float)opContentX(), opY() + 20.f, 1.0f,
-                         "Press a key  (Esc cancel)");
-            }
+            if (g_bindWait >= 0) defaultTip = "Press a key  (Esc cancel)";
         }
+
+        // tooltip / hint line (replaces the old per-tab footers)
+        glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+        drawText((float)opContentX(), opY() + 20.f, 1.0f,
+                 g_tooltip[0] ? g_tooltip : defaultTip);
+
+        // open dropdown list last: it must paint over every other row
+        if (g_optTab == TAB_RENDERER && g_ddOpen >= 0) ddDrawList(g_ddOpen);
         return;
     }
 

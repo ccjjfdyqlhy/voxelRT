@@ -13,29 +13,33 @@
 #endif
 
 // ---------------------------------------------------------------- dimensions
-// The world is INFINITE along X/Z (int64 block coordinates, exact at any
-// distance thanks to window-relative rendering; the absolute position is
-// kept with GMP arbitrary precision on the CPU side). Y is bounded to
-// [0, WORLD_H). The GPU only ever sees a sliding window of
-// WORLD_W x WORLD_H x WORLD_D blocks centered (with hysteresis) on the
-// player; everything inside the engine works in window-local coordinates.
+// The world is INFINITE along all three axes (int64 block coordinates,
+// exact at any distance thanks to window-relative rendering; the absolute
+// position is kept with GMP arbitrary precision on the CPU side). Terrain
+// is generated for Y in [GEN_MIN_Y, GEN_MAX_Y] with the horizon (ground
+// surface) at Y = 1; outside that range chunks simply generate as air/void.
+// The GPU only ever sees a sliding window of chunks centered (with
+// hysteresis) on the player; everything inside the engine works in
+// window-local coordinates. The window is winChunksX x CHUNKS_Y x
+// winChunksZ chunks (runtime adjustable = "render distance"), bounded by
+// MAX_CHUNKS_XZ which GPU buffers are pre-allocated for.
 //
 // Cubic chunks: a chunk is 8x8x8 large blocks (height == length == width);
 // a "set" is 8x8x8 chunks (= 64x64x64 large blocks) and is stored as
 // one save file per set. Voxel data uses chunk-linear layout: each
 // chunk's 512 large cells are contiguous in memory.
-static constexpr int   WORLD_W    = 256;  // window: large blocks along X
-static constexpr int   WORLD_H    = 64;   // world height (bounded)
-static constexpr int   WORLD_D    = 256;  // window: large blocks along Z
+static constexpr int   GEN_MIN_Y  = -128; // lowest generated block layer
+static constexpr int   GEN_MAX_Y  = 8192; // highest generated block layer
+static constexpr int   WORLD_H    = 64;   // window height in blocks (Y)
 static constexpr int   SUB_SCALE  = 8;    // small blocks per large-block edge
 static constexpr int   CHUNK      = 8;    // large blocks per chunk edge (cubic)
-static constexpr int   CHUNKS_X   = WORLD_W / CHUNK;  // 32
-static constexpr int   CHUNKS_Y   = WORLD_H / CHUNK;  // 8
-static constexpr int   CHUNKS_Z   = WORLD_D / CHUNK;  // 32
+static constexpr int   CHUNKS_Y   = WORLD_H / CHUNK;  // 8 (Y window chunks)
+static constexpr int   MAX_CHUNKS_XZ = 40; // max window chunks along X/Z
 static constexpr int   CHUNK_CELLS= CHUNK * CHUNK * CHUNK; // 512
 static constexpr int   SET_CHUNKS = 8;    // chunks per set edge
 static constexpr int   SET_LARGE  = CHUNK * SET_CHUNKS;    // 64 large blocks
-static constexpr int   LARGE_CELLS= WORLD_W * WORLD_H * WORLD_D;
+static constexpr int   MAX_WIN_W  = MAX_CHUNKS_XZ * CHUNK; // 320
+static constexpr int   MAX_LARGE_CELLS = MAX_WIN_W * WORLD_H * MAX_WIN_W;
 static constexpr int   SUB_CELLS  = SUB_SCALE * SUB_SCALE * SUB_SCALE; // 512
 static constexpr int   MAX_SUBDIV = 32768; // max subdivided large cells in window
 static constexpr int   MAX_SPHERES= 1024;
@@ -109,9 +113,10 @@ struct CamParams {
     float  dayTime;   // seconds; drives sun position, sky, clouds
     float  blend;     // temporal blend factor (1 = replace, 1/N = accumulate,
                       // small const = EMA for smoothly changing scenes)
-    float  originX, originZ; // absolute block coords of the window corner
-                             // (only used to keep cloud noise continuous
-                             // across window re-centers)
+    float  originX, originY, originZ; // absolute block coords of the window
+                      // corner (keep cloud noise + cloud altitude continuous
+                      // across window re-centers)
+    float  contrast = 1.f; // tonemap contrast (shadow strength)
     int    width, height;
     int    spp = 1;   // paths per pixel per frame (averaged before blending)
     int    denoise = 1; // 0/1 ATrous edge-aware denoise before tonemap
@@ -119,18 +124,22 @@ struct CamParams {
 };
 
 struct WorldGPU {
-    const uint8_t*   large;      // LARGE_CELLS bytes (material or MAT_SUBDIV)
-    const int32_t*   subdivIdx;  // LARGE_CELLS ints, -1 = none
+    const uint8_t*   large;      // cX*cY*cZ*CHUNK_CELLS bytes
+    const int32_t*   subdivIdx;  // same count, -1 = none
     const uint8_t*   subpool;    // MAX_SUBDIV * SUB_CELLS bytes
     const SphereObj* spheres;
     int              numSpheres;
+    int              cX, cY, cZ; // window size in chunks
+    float            traceDist;  // max GPU ray travel distance (blocks)
 };
 
 bool               rt_init(int w, int h);
 bool               rt_resize(int w, int h); // reallocate frame buffers (render scale)
 void               rt_shutdown();
 void               rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                                   const uint8_t* subpool);
+                                   const uint8_t* subpool,
+                                   int chunksX, int chunksZ, int poolSlots);
+void               rt_set_trace_dist(float d); // GPU ray budget (blocks)
 // incremental uploads (one window chunk = 512 cells / 512 subdiv ints)
 void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                                    const int32_t* subdivIdx);
