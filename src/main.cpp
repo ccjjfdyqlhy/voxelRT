@@ -44,6 +44,9 @@ namespace {
 constexpr int WIN_W = 1280;
 constexpr int WIN_H = 720;
 constexpr float PICK_DIST = 7.f;
+// burst phase: true accumulation over the first samples after a camera reset
+// (the burst length is configurable; see config render_burst)
+constexpr unsigned CONVERGED_SAMPLES = 2048;
 
 // ------------------------------------------------------------------ globals
 Display*   g_dpy = nullptr;
@@ -59,6 +62,8 @@ World  g_world;
 Player g_player;
 
 unsigned g_accumFrame = 1;
+unsigned g_accumSamples = 0; // effective path samples since last camera reset
+bool     g_frozen = false;   // converged + time paused: stop re-rendering
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
 float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
@@ -68,6 +73,10 @@ double   g_dayTime = 210.0;   // world clock (s); 600 s per full day at 1X
 double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
 float3   g_prevEye { 0, 0, 0 }, g_prevFwd { 0, 0, 0 };
+float    g_prevExposure = -1.f; // frozen-frame invalidation
+bool     g_prevTimeFlowing = true;
+int      g_prevSpp = -1, g_prevDenoise = -1, g_prevTemporal = -1;
+int      g_prevBurst = -1, g_prevFreeze = -1;
 
 WorldState collectState() {
     WorldState ws{};
@@ -243,8 +252,9 @@ void drawHud(int fps) {
         snprintf(l2, sizeof(l2), "Chunk %lld %lld %lld   Set %lld %lld %lld",
                  (long long)pcx, (long long)psy, (long long)pcz,
                  (long long)sx8, (long long)sy8, (long long)sz8);
-        snprintf(l3, sizeof(l3), "%d fps   accum %u   chunks %zu",
-                 fps, g_accumFrame, g_world.cache().size());
+        snprintf(l3, sizeof(l3), "%d fps   samples %u%s   chunks %zu",
+                 fps, g_accumSamples, g_frozen ? "  FROZEN" : "",
+                 g_world.cache().size());
 
         int mins = (int)(g_dayTime / 600.0 * 24.0 * 60.0) % (24 * 60);
         int ph = (int)(g_playSeconds / 3600.0);
@@ -759,27 +769,81 @@ int main() {
             g_needReset = true;
         }
 
-        // temporal filtering:
-        //  - camera/world change          -> hard replace (blend = 1)
-        //  - static + time flowing        -> EMA (blend = 0.12): light changes
-        //    are tracked smoothly, noise keeps decaying, no hard-reset flicker
-        //  - static + time paused         -> true accumulation (blend = 1/N)
+        // temporal filtering (policy from the Renderer tab):
+        //  TEMP_CLASSIC - the original scheme:
+        //      camera/world change -> hard replace (blend = 1)
+        //      static + time flowing -> EMA (blend = 0.12)
+        //      static + time paused  -> true accumulation (blend = 1/N)
+        //  TEMP_FAST - the new scheme:
+        //      camera/world change   -> hard replace (blend = 1)
+        //      static, burst phase   -> true accumulation (blend = spp/N)
+        //        over the first `render_burst` samples, so the image
+        //        converges in a few frames instead of hundreds
+        //      static, time flowing  -> small EMA after the burst to keep
+        //        tracking the sun (residual noise removed by the denoiser)
+        //      static, time paused   -> keep accumulating and FREEZE the
+        //        frame once converged (zero noise, zero GPU cost)
+        const int spp = g_cfg.renderSamples > 0 ? g_cfg.renderSamples : 1;
         float3 eye = g_player.pos + f3(0, Player::EYE, 0);
         float3 cfwd = playerForward(g_player);
+        // exposure / time-flow / renderer-option changes also invalidate a
+        // frozen frame and reset the accumulation
+        float exposure = 1.15f * g_cfg.brightness;
+        bool timeFlowing = g_cfg.timeSpeed > 0.01f;
+        if (g_prevExposure >= 0.f &&
+            (fabsf(exposure - g_prevExposure) > 1e-4f ||
+             timeFlowing != g_prevTimeFlowing ||
+             spp != g_prevSpp ||
+             g_cfg.renderDenoise != g_prevDenoise ||
+             g_cfg.renderTemporal != g_prevTemporal ||
+             g_cfg.renderBurst != g_prevBurst ||
+             g_cfg.renderFreeze != g_prevFreeze)) {
+            g_accumSamples = 0;
+            g_frozen = false;
+            g_needReset = true;
+        }
+        g_prevExposure = exposure;
+        g_prevTimeFlowing = timeFlowing;
+        g_prevSpp = spp;
+        g_prevDenoise = g_cfg.renderDenoise;
+        g_prevTemporal = g_cfg.renderTemporal;
+        g_prevBurst = g_cfg.renderBurst;
+        g_prevFreeze = g_cfg.renderFreeze;
+        bool moved = g_needReset || len3(eye - g_prevEye) > 1e-5f ||
+                     len3(cfwd - g_prevFwd) > 1e-5f;
+        g_prevEye = eye; g_prevFwd = cfwd;
+        if (moved) { g_accumSamples = 0; g_frozen = false; }
+
         float blend;
-        if (g_needReset || len3(eye - g_prevEye) > 1e-5f ||
-            len3(cfwd - g_prevFwd) > 1e-5f) {
+        if (moved) {
             g_accumFrame = 1;
             g_needReset = false;
+            g_accumSamples += spp;
             blend = 1.f;
-        } else if (g_cfg.timeSpeed > 0.01f) {
-            blend = 0.12f;
+        } else if (g_cfg.renderTemporal == TEMP_CLASSIC) {
+            // original behaviour: EMA while time flows, 1/N when paused
             if (g_accumFrame < 4000) g_accumFrame++;
+            g_accumSamples += spp;
+            if (g_cfg.timeSpeed > 0.01f) blend = 0.12f;
+            else blend = 1.f / (float)g_accumFrame;
         } else {
             if (g_accumFrame < 4000) g_accumFrame++;
-            blend = 1.f / (float)g_accumFrame;
+            g_accumSamples += spp;
+            if (g_accumSamples > 1u << 20) g_accumSamples = 1u << 20; // clamp
+            if (g_cfg.timeSpeed > 0.01f) {
+                bool burst = g_cfg.renderBurst > 0 &&
+                             g_accumSamples < (unsigned)g_cfg.renderBurst;
+                blend = burst ? (float)spp / (float)g_accumSamples
+                              : 0.05f; // EMA tracks the slowly moving sun
+            } else {
+                if (g_cfg.renderFreeze && g_accumSamples >= CONVERGED_SAMPLES) {
+                    g_frozen = true;
+                    blend = 1.f; // irrelevant: frame is frozen below
+                } else {
+                    blend = (float)spp / (float)g_accumSamples;
+                }
+            }
         }
-        g_prevEye = eye; g_prevFwd = cfwd;
 
         // render
         CamParams cam{};
@@ -789,14 +853,16 @@ int main() {
         cam.up = norm3(cross3(cam.right, cfwd));
         cam.tanHalfFov = tanf(effFov * 0.5f * 3.14159265f / 180.f);
         cam.aspect = (float)rt_width() / (float)rt_height();
-        cam.exposure = 1.15f * g_cfg.brightness;
+        cam.exposure = exposure;
         cam.dayTime = (float)g_dayTime;
         cam.blend = blend;
         cam.originX = (float)g_world.originX();
         cam.originZ = (float)g_world.originZ();
         cam.width = rt_width(); cam.height = rt_height();
+        cam.spp = spp;
+        cam.denoise = g_cfg.renderDenoise;
         cam.frame = g_accumFrame;
-        rt_render(cam);
+        if (!g_frozen) rt_render(cam);
 
         // display: frame + voxel outline + HUD + UI overlay (+ crosshair)
         blitFrame(rt_pixels());
