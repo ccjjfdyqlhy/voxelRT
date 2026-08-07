@@ -20,9 +20,12 @@
 // surface) at Y = 1; outside that range chunks simply generate as air/void.
 // The GPU only ever sees a sliding window of chunks centered (with
 // hysteresis) on the player; everything inside the engine works in
-// window-local coordinates. The window is winChunksX x CHUNKS_Y x
-// winChunksZ chunks (runtime adjustable = "render distance"), bounded by
-// MAX_CHUNKS_XZ which GPU buffers are pre-allocated for.
+// window-local coordinates. The window is a CUBE of winChunksX x winChunksY
+// x winChunksZ chunks (all three equal: the "render distance" applies to
+// every axis, Y included), bounded by MAX_CHUNKS_XZ / MAX_CHUNKS_Y. World
+// buffers (host mirrors + per-device GPU copies) are sized at RUNTIME for
+// the configured window and grow on demand, so the 128-chunk maximum only
+// costs memory when actually selected.
 //
 // Cubic chunks: a chunk is 8x8x8 large blocks (height == length == width);
 // a "set" is 8x8x8 chunks (= 64x64x64 large blocks) and is stored as
@@ -30,16 +33,15 @@
 // chunk's 512 large cells are contiguous in memory.
 static constexpr int   GEN_MIN_Y  = -128; // lowest generated block layer
 static constexpr int   GEN_MAX_Y  = 8192; // highest generated block layer
-static constexpr int   WORLD_H    = 64;   // window height in blocks (Y)
 static constexpr int   SUB_SCALE  = 8;    // small blocks per large-block edge
 static constexpr int   CHUNK      = 8;    // large blocks per chunk edge (cubic)
-static constexpr int   CHUNKS_Y   = WORLD_H / CHUNK;  // 8 (Y window chunks)
-static constexpr int   MAX_CHUNKS_XZ = 40; // max window chunks along X/Z
+static constexpr int   MAX_CHUNKS_XZ = 128; // max window chunks along X/Z
+static constexpr int   MAX_CHUNKS_Y  = MAX_CHUNKS_XZ; // max window chunks Y
 static constexpr int   CHUNK_CELLS= CHUNK * CHUNK * CHUNK; // 512
 static constexpr int   SET_CHUNKS = 8;    // chunks per set edge
 static constexpr int   SET_LARGE  = CHUNK * SET_CHUNKS;    // 64 large blocks
-static constexpr int   MAX_WIN_W  = MAX_CHUNKS_XZ * CHUNK; // 320
-static constexpr int   MAX_LARGE_CELLS = MAX_WIN_W * WORLD_H * MAX_WIN_W;
+static constexpr int   MAX_WIN_W  = MAX_CHUNKS_XZ * CHUNK; // 1024
+static constexpr size_t MAX_LARGE_CELLS = (size_t)MAX_WIN_W * MAX_WIN_W * MAX_WIN_W;
 static constexpr int   SUB_CELLS  = SUB_SCALE * SUB_SCALE * SUB_SCALE; // 512
 static constexpr int   MAX_SUBDIV = 32768; // max subdivided large cells in window
 static constexpr int   MAX_SPHERES= 1024;
@@ -159,7 +161,8 @@ bool               rt_resize(int w, int h); // reallocate frame buffers (render 
 void               rt_shutdown();
 void               rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
                                    const uint8_t* subpool,
-                                   int chunksX, int chunksZ, int poolSlots);
+                                   int chunksX, int chunksY, int chunksZ,
+                                   int poolSlots);
 void               rt_set_trace_dist(float d); // GPU ray budget (blocks)
 // incremental uploads (one window chunk = 512 cells / 512 subdiv ints)
 void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,

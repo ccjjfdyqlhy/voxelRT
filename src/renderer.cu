@@ -907,7 +907,8 @@ struct DevCtx {
     uint8_t*  subpool = nullptr;
     SphereObj* spheres = nullptr;
     int       numSpheres = 0;
-    int       cX = 32, cZ = 32;    // window size in chunks (runtime)
+    int       cX = 32, cY = 32, cZ = 32; // window size in chunks (runtime)
+    size_t    worldCap = 0;        // cells the world buffers can hold
     // split geometry (absolute frame rows)
     int       tileY0 = 0, tileH = 0;
     int       ownY0 = 0, ownY1 = 0;
@@ -954,16 +955,46 @@ void devFreeFrame(DevCtx& d) {
     d.albedo = nullptr; d.normal = nullptr; d.scrA = nullptr; d.scrB = nullptr;
 }
 
+// world buffers start at the default 32-chunk window and GROW on demand:
+// a 128-chunk cubic window needs ~5 GB per device, so it is only allocated
+// when actually selected
+constexpr size_t INITIAL_WORLD_CELLS = (size_t)32 * 32 * 32 * CHUNK_CELLS;
+
 bool devAllocWorld(DevCtx& d) {
     cudaSetDevice(d.id);
-    CUDA_CHECK(cudaMalloc(&d.large,  MAX_LARGE_CELLS));
-    CUDA_CHECK(cudaMalloc(&d.subdiv, MAX_LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d.large,  INITIAL_WORLD_CELLS));
+    CUDA_CHECK(cudaMalloc(&d.subdiv, INITIAL_WORLD_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d.subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
-    CUDA_CHECK(cudaMemset(d.large,  0, MAX_LARGE_CELLS));
-    CUDA_CHECK(cudaMemset(d.subdiv, 0xFF, MAX_LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d.large,  0, INITIAL_WORLD_CELLS));
+    CUDA_CHECK(cudaMemset(d.subdiv, 0xFF,
+                          INITIAL_WORLD_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d.subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
     d.numSpheres = 0;
+    d.worldCap = INITIAL_WORLD_CELLS;
+    return true;
+}
+
+// grow the per-cell buffers (large + subdiv) to `cells`. On failure the old
+// buffers/window dims stay valid and false is returned (the device keeps
+// rendering the previous, smaller window).
+bool devGrowWorld(DevCtx& d, size_t cells) {
+    if (cells <= d.worldCap) return true;
+    cudaSetDevice(d.id);
+    uint8_t* nl = nullptr;
+    int32_t* ns = nullptr;
+    if (cudaMalloc(&nl, cells) != cudaSuccess ||
+        cudaMalloc(&ns, cells * sizeof(int32_t)) != cudaSuccess) {
+        cudaGetLastError(); // clear the sticky error
+        cudaFree(nl); cudaFree(ns);
+        fprintf(stderr, "rt: not enough VRAM for a %zu-cell window\n", cells);
+        return false;
+    }
+    cudaMemset(nl, 0, cells);
+    cudaMemset(ns, 0xFF, cells * sizeof(int32_t));
+    cudaFree(d.large); cudaFree(d.subdiv);
+    d.large = nl; d.subdiv = ns;
+    d.worldCap = cells;
     return true;
 }
 
@@ -973,7 +1004,7 @@ void devFreeWorld(DevCtx& d) {
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool);
     cudaFree(d.spheres);
     d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr;
-    d.spheres = nullptr; d.numSpheres = 0;
+    d.spheres = nullptr; d.numSpheres = 0; d.worldCap = 0;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -1096,13 +1127,15 @@ void rt_shutdown() {
 }
 
 void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                      const uint8_t* subpool, int chunksX, int chunksZ,
-                      int poolSlots) {
-    size_t cells = (size_t)chunksX * CHUNKS_Y * chunksZ * CHUNK_CELLS;
+                      const uint8_t* subpool, int chunksX, int chunksY,
+                      int chunksZ, int poolSlots) {
+    size_t cells = (size_t)chunksX * chunksY * chunksZ * CHUNK_CELLS;
     for (int i = 0; i < g_ndev; ++i) { // broadcast the full window mirror
         DevCtx& d = g_devs[i];
+        if (!devGrowWorld(d, cells))
+            continue; // out of VRAM: this device keeps its previous window
         cudaSetDevice(d.id);
-        d.cX = chunksX; d.cZ = chunksZ;
+        d.cX = chunksX; d.cY = chunksY; d.cZ = chunksZ;
         cudaMemcpy(d.large, large, cells, cudaMemcpyHostToDevice);
         cudaMemcpy(d.subdiv, subdivIdx, cells * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
@@ -1118,6 +1151,8 @@ void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                       const int32_t* subdivIdx) {
     for (int i = 0; i < g_ndev; ++i) {
         DevCtx& d = g_devs[i];
+        // the device may hold a smaller window than the host (VRAM limit)
+        if ((size_t)(chunkIdx + 1) * CHUNK_CELLS > d.worldCap) continue;
         cudaSetDevice(d.id);
         cudaMemcpy(d.large + (size_t)chunkIdx * CHUNK_CELLS, cells,
                    CHUNK_CELLS, cudaMemcpyHostToDevice);
@@ -1162,7 +1197,7 @@ void rt_render(const CamParams& cam) {
         w.subpool    = d.subpool;
         w.spheres    = d.spheres;
         w.numSpheres = d.numSpheres;
-        w.cX = d.cX; w.cY = CHUNKS_Y; w.cZ = d.cZ;
+        w.cX = d.cX; w.cY = d.cY; w.cZ = d.cZ;
         w.traceDist  = g_traceDist;
         dim3 grid((g_w + 15) / 16, (d.tileH + 15) / 16);
         renderKernel<<<grid, block>>>(c, w, d.accum, d.albedo, d.normal,

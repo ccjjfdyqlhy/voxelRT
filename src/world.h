@@ -8,7 +8,7 @@
 // cache keyed by int64 chunk coordinates, so memory and save size grow
 // linearly with exploration.
 //
-// The GPU only sees a sliding window of winChunksX x CHUNKS_Y x winChunksZ
+// The GPU only sees a sliding window of winChunksX x winChunksY x winChunksZ
 // chunks around the player (window origin = int64 chunk coords
 // winCX/winCY/winCZ). All gameplay code (physics, picking, rendering)
 // works in window-local float coordinates, so floating point precision
@@ -87,9 +87,12 @@ class World {
 public:
     // window state (origin in absolute chunk coordinates)
     int64_t winCX = 0, winCY = 0, winCZ = 0;
-    int     winChunksX = 32, winChunksZ = 32; // render distance (chunks)
-    std::vector<uint8_t> winLarge;    // MAX_LARGE_CELLS (GPU mirror)
-    std::vector<int32_t> winSubdiv;   // MAX_LARGE_CELLS
+    // render distance (chunks); the window is a cube: the distance applies
+    // to all three axes, Y included
+    int     winChunksX = 32, winChunksY = 32, winChunksZ = 32;
+    // GPU mirrors, sized for the current window (grow with render distance)
+    std::vector<uint8_t> winLarge;    // winChunksX*winChunksY*winChunksZ*512
+    std::vector<int32_t> winSubdiv;   // same cell count
     std::vector<uint8_t> winPool;     // MAX_SUBDIV * SUB_CELLS
     std::vector<int32_t> winPoolFree;
     int                  winPoolNum = 0;
@@ -100,7 +103,7 @@ public:
 
     void init();
 
-    // render distance: set the square window size in chunks (clamped to
+    // render distance: set the cubic window size in chunks (clamped to
     // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
     void setWindowChunks(int c);
 

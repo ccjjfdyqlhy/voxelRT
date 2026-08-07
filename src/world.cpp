@@ -158,8 +158,11 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 } // namespace
 
 void World::init() {
-    winLarge.assign(MAX_LARGE_CELLS, MAT_EMPTY);
-    winSubdiv.assign(MAX_LARGE_CELLS, -1);
+    // host GPU-mirror buffers are sized for the CURRENT window (they grow
+    // with the render distance; the 128-chunk max is not pre-allocated)
+    size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
+    winLarge.assign(cells, MAT_EMPTY);
+    winSubdiv.assign(cells, -1);
     winPool.assign((size_t)MAX_SUBDIV * SUB_CELLS, MAT_EMPTY);
     winPoolFree.clear();
     winPoolNum = 0;
@@ -179,8 +182,11 @@ void World::init() {
 void World::setWindowChunks(int c) {
     if (c < 8) c = 8;
     if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
-    if (c == winChunksX && c == winChunksZ) return;
-    winChunksX = winChunksZ = c;
+    if (c == winChunksX && c == winChunksY && c == winChunksZ) return;
+    winChunksX = winChunksY = winChunksZ = c; // cubic: Y follows X/Z
+    size_t cells = (size_t)c * c * c * CHUNK_CELLS;
+    winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
+    winSubdiv.assign(cells, -1);
     windowDirty = true;
 }
 
@@ -271,9 +277,9 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
                               floorDiv(cz, SET_CHUNKS)});
     // refresh the GPU window if this chunk is currently visible
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
-    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < CHUNKS_Y &&
+    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)
-        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + wy) * winChunksX + wx));
+        rebuildWindowChunk((int)(((wz * winChunksY) + wy) * winChunksX + wx));
     return true;
 }
 
@@ -290,9 +296,9 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
     touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                               floorDiv(cz, SET_CHUNKS)});
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
-    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < CHUNKS_Y &&
+    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)
-        rebuildWindowChunk((int)(((wz * CHUNKS_Y) + wy) * winChunksX + wx));
+        rebuildWindowChunk((int)(((wz * winChunksY) + wy) * winChunksX + wx));
     return true;
 }
 
@@ -364,7 +370,7 @@ void World::rebuildWindowSpheres() {
         float lx = (float)(s.x - ox), ly = (float)(s.y - oy),
               lz = (float)(s.z - oz);
         if (lx < -32.f || lx > wx1 || lz < -32.f || lz > wz1 ||
-            ly < -32.f || ly > WORLD_H + 32.f)
+            ly < -32.f || ly > (float)(winChunksY * CHUNK) + 32.f)
             continue;
         if ((int)winSpheres.size() >= MAX_SPHERES) break;
         winSpheres.push_back(SphereObj{lx, ly, lz, s.r, s.mat});
@@ -385,8 +391,8 @@ int World::winPoolAlloc() {
 // copy one cache chunk into the window arrays, (re)assigning pool slots
 void World::rebuildWindowChunk(int wci) {
     int wx = wci % winChunksX;
-    int wy = (wci / winChunksX) % CHUNKS_Y;
-    int wz = wci / (winChunksX * CHUNKS_Y);
+    int wy = (wci / winChunksX) % winChunksY;
+    int wz = wci / (winChunksX * winChunksY);
     Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
 
     uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
@@ -421,9 +427,9 @@ void World::rebuildWindow() {
     m_pendingChunks.clear();
     m_pendingSlots.clear();
     for (int wz = 0; wz < winChunksZ; ++wz)
-        for (int wy = 0; wy < CHUNKS_Y; ++wy)
+        for (int wy = 0; wy < winChunksY; ++wy)
             for (int wx = 0; wx < winChunksX; ++wx) {
-                int wci = (wz * CHUNKS_Y + wy) * winChunksX + wx;
+                int wci = (wz * winChunksY + wy) * winChunksX + wx;
                 Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
                 uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
                 int32_t* dstSub   = &winSubdiv[(size_t)wci * CHUNK_CELLS];
@@ -447,7 +453,7 @@ void World::syncGPU() {
     if (windowDirty) {
         rebuildWindow();
         rt_upload_world(winLarge.data(), winSubdiv.data(), winPool.data(),
-                        winChunksX, winChunksZ, winPoolNum);
+                        winChunksX, winChunksY, winChunksZ, winPoolNum);
         rt_upload_spheres(winSpheres.data(), (int)winSpheres.size());
         windowDirty = false;
         m_pendingChunks.clear();

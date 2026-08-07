@@ -295,15 +295,17 @@ void maybeRecenter() {
     int64_t pcy = floorDivM(absBY, CHUNK);
     int64_t pcz = floorDivM(absBZ, CHUNK);
     int mx = g_world.winChunksX / 4; if (mx < 2) mx = 2; if (mx > 8) mx = 8;
+    int my = g_world.winChunksY / 4; if (my < 2) my = 2; if (my > 8) my = 8;
     int mz = g_world.winChunksZ / 4; if (mz < 2) mz = 2; if (mz > 8) mz = 8;
     if (pcx >= g_world.winCX + mx &&
         pcx <  g_world.winCX + g_world.winChunksX - mx &&
-        pcy >= g_world.winCY + 2 && pcy < g_world.winCY + CHUNKS_Y - 2 &&
+        pcy >= g_world.winCY + my &&
+        pcy <  g_world.winCY + g_world.winChunksY - my &&
         pcz >= g_world.winCZ + mz &&
         pcz <  g_world.winCZ + g_world.winChunksZ - mz)
         return; // still comfortably inside
     int64_t ncx = pcx - g_world.winChunksX / 2;
-    int64_t ncy = pcy - CHUNKS_Y / 2;
+    int64_t ncy = pcy - g_world.winChunksY / 2;
     int64_t ncz = pcz - g_world.winChunksZ / 2;
     float sx = (float)((ncx - g_world.winCX) * CHUNK);
     float sy = (float)((ncy - g_world.winCY) * CHUNK);
