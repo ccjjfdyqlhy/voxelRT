@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "config.h"
 #include "savegame.h"
+#include "hwinfo.h"
 #include "lanapixel_font.h"   // baked LanaPixel bitmap atlas (tools/bake_font.py)
 #include <GL/gl.h>
 #include <X11/Xlib.h>
@@ -149,6 +150,39 @@ void buttonDisabled(float x, float y, float w, float h, const char* label,
     drawTextCentered(x + w * 0.5f, y + h * 0.5f, scale, label);
 }
 
+// ---------------------------------------------------------------- glass
+// Borderless translucent "glass" button for the left-docked menu / pause
+// screens: colourless (or faintly tinted) glass that only picks up white
+// while hovered. (r,g,b,a) is the base tint of the glass pane.
+const float GLASS_CLEAR[4] = { 1.f, 1.f, 1.f, 0.06f };       // colourless
+const float GLASS_TEAL[4]  = { 0.10f, 0.72f, 0.62f, 0.30f }; // "continue"
+
+bool glassButton(float x, float y, float w, float h, const char* label,
+                 int mx, int my, const float tint[4], float scale = 1.5f) {
+    bool hover = mx >= x && mx < x + w && my >= y && my < y + h;
+    float r = tint[0], g = tint[1], b = tint[2], a = tint[3];
+    if (hover) { // add white
+        r += (1.f - r) * 0.5f;
+        g += (1.f - g) * 0.5f;
+        b += (1.f - b) * 0.5f;
+        a += 0.18f;
+    }
+    rect(x, y, w, h, r, g, b, a);
+    // glass sheen: a faint top highlight strip (NOT a border)
+    rect(x, y + h - 2.f, w, 2.f, 1.f, 1.f, 1.f, hover ? 0.22f : 0.10f);
+    glColor4f(1.f, 1.f, 1.f, 1.f);
+    drawText(x + 18.f, y + (h - LP_EM * scale) * 0.5f, scale, label);
+    return hover;
+}
+
+void glassButtonDisabled(float x, float y, float w, float h, const char* label,
+                         float scale = 1.5f) {
+    rect(x, y, w, h, 1.f, 1.f, 1.f, 0.03f);
+    rect(x, y + h - 2.f, w, 2.f, 1.f, 1.f, 1.f, 0.05f);
+    glColor4f(0.45f, 0.45f, 0.50f, 1.f);
+    drawText(x + 18.f, y + (h - LP_EM * scale) * 0.5f, scale, label);
+}
+
 // ---------------------------------------------------------------- catalog
 struct CatEntry { uint8_t mat; int shape; const char* label; const char* name; };
 
@@ -181,7 +215,7 @@ const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
-enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_KEYBIND };
+enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND };
 
 int  g_winW = 0, g_winH = 0;
 Item g_slots[9] = {};
@@ -242,9 +276,11 @@ bool inRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < x + w && py >= y && py < y + h;
 }
 
-// pause / main menu buttons
+// pause / main menu buttons: the whole column is docked against the left
+// screen edge (title, buttons and hints all share the same margin)
 constexpr int PBTN_W = 320, PBTN_H = 46, PBTN_GAP = 60;
-int pauseBtnX() { return (g_winW - PBTN_W) / 2; }
+constexpr int MENU_LEFT = 72; // left margin of the docked menu column
+int pauseBtnX() { return MENU_LEFT; }
 int pauseBtnY(int i) { return g_winH / 2 + 40 - i * PBTN_GAP; }
 
 // options
@@ -645,6 +681,198 @@ void rendererTabDraw() {
               "Tonemapping operator (tone curve)");
 }
 
+// ---------------------------------------------------------------- infra tab
+// Interactive control rects are recorded while drawing (the layout is
+// dynamic: it depends on the GPU count), and consumed by uiClick/uiSetMouse.
+int  g_ifModeRect[4] = {};   // GPU MODE cycle box
+int  g_ifSplitRect[4] = {};  // dual-mode split slider track
+bool g_ifSplitShown = false;
+constexpr int IF_DRAG_SPLIT = 100; // g_dragSlider id for the split slider
+
+void fmtSize(unsigned long long bytes, char* out, int n) {
+    double mib = (double)bytes / 1048576.0;
+    if (mib >= 1024.0) snprintf(out, (size_t)n, "%.1f GiB", mib / 1024.0);
+    else               snprintf(out, (size_t)n, "%.0f MiB", mib);
+}
+
+// composition bar: [ other apps | VoxelRT | free ]
+void compBar(float x, float y, float w, float h, float fOther, float fSelf) {
+    if (fOther < 0.f) fOther = 0.f;
+    if (fSelf < 0.f) fSelf = 0.f;
+    if (fOther + fSelf > 1.f) fOther = 1.f - fSelf;
+    rect(x, y, w, h, 0.08f, 0.08f, 0.10f, 0.9f);              // free
+    float wo = w * fOther;
+    rect(x, y, wo, h, 0.42f, 0.44f, 0.48f, 1.f);              // other apps
+    rect(x + wo, y, w * fSelf, h, 0.13f, 0.72f, 0.62f, 1.f);  // VoxelRT
+    borderRect(x, y, w, h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+}
+
+float legendChip(float x, float y, float r, float g, float b,
+                 const char* label) {
+    rect(x, y, 10.f, 10.f, r, g, b, 1.f);
+    borderRect(x, y, 10.f, 10.f, 1.f, 0.5f, 0.5f, 0.55f, 0.8f);
+    glColor4f(0.80f, 0.80f, 0.85f, 1.f);
+    drawText(x + 15.f, y + 1.f, 1.0f, label);
+    return x + 15.f + (float)textW(label, 1.0f) + 22.f;
+}
+
+void compLegend(float x, float y) {
+    x = legendChip(x, y, 0.42f, 0.44f, 0.48f, "OTHER APPS");
+    x = legendChip(x, y, 0.13f, 0.72f, 0.62f, "VOXELRT");
+    legendChip(x, y, 0.10f, 0.10f, 0.13f, "FREE");
+}
+
+const char* gpuModeName(int m) {
+    switch (m) {
+        case 0:  return "SINGLE GPU 0";
+        case 1:  return "SINGLE GPU 1";
+        case 2:  return "DUAL SPLIT";
+        default: return "?";
+    }
+}
+
+void infraSplitApply(int mouseX) {
+    float t = (float)(mouseX - g_ifSplitRect[0]) / (float)g_ifSplitRect[2];
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    float v = 0.25f + t * 0.5f; // GPU0 row share: 25%..75%
+    v = roundf(v / 0.05f) * 0.05f;
+    if (v < 0.25f) v = 0.25f;
+    if (v > 0.75f) v = 0.75f;
+    if (fabsf(v - g_cfg.gpuSplit) > 1e-4f) {
+        g_cfg.gpuSplit = v;
+        config_save();
+    }
+}
+
+void infraTabDraw() {
+    const HwInfo& hw = hwinfoPoll();
+    int ngpu = rt_gpu_count();
+    int mode = rt_gpu_mode();
+    float x = (float)opContentX();
+    float w = (float)opContentW();
+    float y = (float)(opY() + OP_H - 76); // baseline cursor, walks downward
+    char buf[160], bTot[24], bUsed[24];
+    g_ifSplitShown = false;
+
+    if (ngpu <= 0) {
+        glColor4f(0.9f, 0.9f, 0.92f, 1.f);
+        drawText(x, y, 1.0f, "no CUDA-capable GPU found");
+        return;
+    }
+    for (int k = 0; k < ngpu; ++k) {
+        const HwGpu* g = (k < hw.gpuCount) ? &hw.gpu[k] : nullptr;
+        bool active = (mode == 2) || (mode == k);
+        // header: GPU k, marketing name, ACTIVE tag
+        glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+        snprintf(buf, sizeof(buf), "GPU %d", k);
+        drawText(x, y, 1.0f, buf);
+        glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+        const char* nm = (g && g->name[0]) ? g->name : rt_gpu_name(k);
+        drawText(x + 56.f, y, 1.0f, nm);
+        if (active) {
+            glColor4f(0.30f, 0.85f, 0.70f, 1.f);
+            drawText(x + w - textW("RENDERING", 1.0f), y, 1.0f, "RENDERING");
+        }
+        y -= 22.f;
+        // utilization
+        if (g && g->valid) {
+            snprintf(buf, sizeof(buf), "UTIL %3.0f%%    MEM CTRL %3.0f%%",
+                     g->utilGpu, g->utilMem);
+        } else {
+            snprintf(buf, sizeof(buf), "utilization unavailable (no NVML)");
+        }
+        glColor4f(0.80f, 0.80f, 0.85f, 1.f);
+        drawText(x, y, 1.0f, buf);
+        y -= 18.f;
+        // VRAM composition bar + sizes
+        unsigned long long total = g ? g->memTotal : 0;
+        unsigned long long used  = g ? g->memUsed : 0;
+        unsigned long long self  = g ? g->memSelf : 0;
+        if (self > used) self = used;
+        compBar(x, y, w, 16.f,
+                total ? (float)(used - self) / (float)total : 0.f,
+                total ? (float)self / (float)total : 0.f);
+        y -= 20.f;
+        if (total) {
+            fmtSize(used, bUsed, sizeof(bUsed));
+            fmtSize(total, bTot, sizeof(bTot));
+            snprintf(buf, sizeof(buf), "VRAM  %s / %s", bUsed, bTot);
+        } else {
+            snprintf(buf, sizeof(buf), "VRAM  unavailable");
+        }
+        glColor4f(0.70f, 0.70f, 0.75f, 1.f);
+        drawText(x, y, 1.0f, buf);
+        y -= 16.f;
+        compLegend(x, y);
+        y -= 36.f;
+    }
+    // system RAM
+    {
+        glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+        drawText(x, y, 1.0f, "SYSTEM RAM");
+        y -= 18.f;
+        unsigned long long used = hw.ramTotal > hw.ramAvail
+                                      ? hw.ramTotal - hw.ramAvail : 0;
+        unsigned long long self = hw.ramSelf < used ? hw.ramSelf : used;
+        compBar(x, y, w, 16.f,
+                hw.ramTotal ? (float)(used - self) / (float)hw.ramTotal : 0.f,
+                hw.ramTotal ? (float)self / (float)hw.ramTotal : 0.f);
+        y -= 20.f;
+        fmtSize(used, bUsed, sizeof(bUsed));
+        fmtSize(hw.ramTotal, bTot, sizeof(bTot));
+        snprintf(buf, sizeof(buf), "RAM  %s / %s", bUsed, bTot);
+        glColor4f(0.70f, 0.70f, 0.75f, 1.f);
+        drawText(x, y, 1.0f, buf);
+        y -= 16.f;
+        compLegend(x, y);
+        y -= 38.f;
+    }
+    // GPU strategy: click the box to cycle SINGLE GPU 0 / 1 / DUAL SPLIT
+    glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+    drawText(x, y + 6.f, 1.0f, "GPU MODE");
+    {
+        int bx = (int)x + RN_LBL_W, by = (int)y, bw = RN_CTRL_W, bh = RN_CTRL_H;
+        g_ifModeRect[0] = bx; g_ifModeRect[1] = by;
+        g_ifModeRect[2] = bw; g_ifModeRect[3] = bh;
+        bool hover = inRect(g_mx, g_my, bx, by, bw, bh);
+        if (hover)
+            setTip("Render strategy: one card, or split the frame across two");
+        if (hover) rect((float)bx, (float)by, (float)bw, (float)bh,
+                        0.35f, 0.55f, 0.85f, 0.9f);
+        else       rect((float)bx, (float)by, (float)bw, (float)bh,
+                        0.10f, 0.10f, 0.14f, 0.85f);
+        borderRect((float)bx, (float)by, (float)bw, (float)bh, 1.f,
+                   0.6f, 0.6f, 0.65f, 1.f);
+        glColor4f(1.f, 1.f, 1.f, 1.f);
+        drawTextCentered(bx + bw * 0.5f, by + bh * 0.5f, 1.0f,
+                         gpuModeName(mode));
+        y -= 34.f;
+    }
+    // dual split ratio (only meaningful in DUAL mode)
+    if (mode == 2) {
+        glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+        drawText(x, y + 6.f, 1.0f, "GPU 0 SHARE");
+        int sx = (int)x + RN_LBL_W, sy = (int)y + 4;
+        g_ifSplitRect[0] = sx; g_ifSplitRect[1] = sy;
+        g_ifSplitRect[2] = RN_CTRL_W; g_ifSplitRect[3] = 12;
+        g_ifSplitShown = true;
+        if (inRect(g_mx, g_my, sx - 6, sy - 8, RN_CTRL_W + 12, 28))
+            setTip("Fraction of frame rows rendered by GPU 0 (dual mode)");
+        float t = (g_cfg.gpuSplit - 0.25f) / 0.5f;
+        rect((float)sx, (float)sy, (float)RN_CTRL_W, 12.f,
+             0.08f, 0.08f, 0.10f, 0.9f);
+        rect((float)sx, (float)sy, RN_CTRL_W * t, 12.f,
+             0.13f, 0.72f, 0.62f, 1.f);
+        borderRect((float)sx, (float)sy, (float)RN_CTRL_W, 12.f, 1.f,
+                   0.6f, 0.6f, 0.65f, 1.f);
+        rect((float)sx + RN_CTRL_W * t - 4.f, (float)sy - 4.f, 8.f, 20.f,
+             0.95f, 0.95f, 0.95f, 1.f);
+        snprintf(buf, sizeof(buf), "%.0f%%", g_cfg.gpuSplit * 100.f);
+        glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+        drawText((float)(sx + RN_CTRL_W + 14), (float)sy + 2.f, 1.0f, buf);
+    }
+}
+
 // ---------------------------------------------------------------- key names
 void keyName(int ks, char* out, int outSize) {
     const char* s = XKeysymToString((KeySym)ks);
@@ -868,7 +1096,9 @@ void uiSetMouse(int x, int yTop) {
     g_mx = x; g_my = g_winH - yTop;
     if (g_dragSlider >= 0 && g_lmbDown) {
         if (g_optTab == TAB_RENDERER) rnSliderApplyMouse(g_dragSlider, g_mx);
-        else                          sliderApplyMouse(g_dragSlider, g_mx);
+        else if (g_optTab == TAB_GRAPHICS) sliderApplyMouse(g_dragSlider, g_mx);
+        else if (g_optTab == TAB_INFRA && g_dragSlider == IF_DRAG_SPLIT)
+            infraSplitApply(g_mx);
     }
 }
 
@@ -916,7 +1146,7 @@ void uiClick(int x, int yTop) {
     }
 
     if (g_screen == SCR_OPTIONS) {
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             if (inRect(x, y, opX() + 12, ry, OP_SIDE - 24, 38)) {
                 g_optTab = i; g_bindWait = -1; g_ddOpen = -1;
@@ -925,6 +1155,24 @@ void uiClick(int x, int yTop) {
         }
         if (inRect(x, y, opX() + 12, opY() + 12, 120, 34)) {
             uiBackToPause();
+            return;
+        }
+
+        if (g_optTab == TAB_INFRA) {
+            if (inRect(x, y, g_ifModeRect[0], g_ifModeRect[1],
+                       g_ifModeRect[2], g_ifModeRect[3])) {
+                int nModes = rt_gpu_count() >= 2 ? 3 : 1;
+                g_cfg.gpuMode = (g_cfg.gpuMode + 1) % nModes;
+                config_save();
+                return;
+            }
+            if (g_ifSplitShown &&
+                inRect(x, y, g_ifSplitRect[0] - 6, g_ifSplitRect[1] - 8,
+                       g_ifSplitRect[2] + 12, g_ifSplitRect[3] + 16)) {
+                g_dragSlider = IF_DRAG_SPLIT;
+                infraSplitApply(x);
+                return;
+            }
             return;
         }
 
@@ -1051,7 +1299,7 @@ void uiClick(int x, int yTop) {
                     return;
                 }
             }
-        } else {
+        } else if (g_optTab == TAB_KEYBIND) {
             int rows[ACT_COUNT];
             int n = keybindRows(rows);
             for (int r = 0; r < n; ++r) {
@@ -1090,27 +1338,29 @@ void uiDraw() {
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_TEXTURE_2D);
 
-    // ================= main menu
+    // ================= main menu (left-docked column, glass buttons)
     if (g_screen == SCR_MAIN) {
         rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.30f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
-        drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 60.f, 4.f,
-                         "VOXELRT2");
+        drawText((float)MENU_LEFT,
+                 pauseBtnY(0) + PBTN_GAP + 60.f - LP_EM * 2.f, 4.f, "VOXELRT2");
         glColor4f(0.75f, 0.75f, 0.80f, 1.f);
-        drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 24.f, 1.0f,
-                         "infinite voxel path tracing");
+        drawText((float)MENU_LEFT,
+                 pauseBtnY(0) + PBTN_GAP + 24.f - LP_EM * 0.5f, 1.0f,
+                 "infinite voxel path tracing");
         const char* labels[4] = { "Continue", "Scenes", "Options", "Quit" };
         for (int i = 0; i < 4; ++i) {
+            const float* tint = (i == 0) ? GLASS_TEAL : GLASS_CLEAR;
             if (i == 0 && !g_lastScene[0])
-                buttonDisabled((float)pauseBtnX(), (float)pauseBtnY(i),
-                               PBTN_W, PBTN_H, labels[i]);
+                glassButtonDisabled((float)pauseBtnX(), (float)pauseBtnY(i),
+                                    PBTN_W, PBTN_H, labels[i]);
             else
-                button((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W, PBTN_H,
-                       labels[i], g_mx, g_my);
+                glassButton((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W,
+                            PBTN_H, labels[i], g_mx, g_my, tint);
         }
         glColor4f(0.55f, 0.55f, 0.60f, 1.f);
-        drawTextCentered(g_winW * 0.5f, 40.f, 1.0f,
-                         "WASD move   double-tap Space fly   E items   F3 HUD");
+        drawText((float)MENU_LEFT, 40.f, 1.0f,
+                 "WASD move   double-tap Space fly   E items   F3 HUD");
         return;
     }
 
@@ -1183,15 +1433,17 @@ void uiDraw() {
         return;
     }
 
-    // ================= pause screen
+    // ================= pause screen (left-docked column, glass buttons)
     if (g_screen == SCR_PAUSE) {
         rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
-        drawTextCentered(g_winW * 0.5f, pauseBtnY(0) + PBTN_GAP + 24.f, 3.f, "PAUSED");
+        drawText((float)MENU_LEFT,
+                 pauseBtnY(0) + PBTN_GAP + 24.f - LP_EM * 1.5f, 3.f, "PAUSED");
         const char* labels[3] = { "Resume", "Options", "Save & Menu" };
         for (int i = 0; i < 3; ++i)
-            button((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W, PBTN_H,
-                   labels[i], g_mx, g_my);
+            glassButton((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W, PBTN_H,
+                        labels[i], g_mx, g_my,
+                        (i == 0) ? GLASS_TEAL : GLASS_CLEAR);
         return;
     }
 
@@ -1206,8 +1458,8 @@ void uiDraw() {
         rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-        const char* tabs[3] = { "Graphics", "Renderer", "Keybind" };
-        for (int i = 0; i < 3; ++i) {
+        const char* tabs[4] = { "Graphics", "Renderer", "Infra", "Keybind" };
+        for (int i = 0; i < 4; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             bool selTab = (i == g_optTab);
             bool hover = inRect(g_mx, g_my, opX() + 12, ry, OP_SIDE - 24, 38);
@@ -1229,6 +1481,9 @@ void uiDraw() {
         } else if (g_optTab == TAB_RENDERER) {
             rendererTabDraw();
             defaultTip = "Preset switches to CUSTOM when you adjust options";
+        } else if (g_optTab == TAB_INFRA) {
+            infraTabDraw();
+            defaultTip = "GPU strategy applies instantly (the world re-uploads)";
         } else {
             defaultTip = "Click a binding, then press a key  (double-tap JUMP toggles fly)";
             int rows[ACT_COUNT];

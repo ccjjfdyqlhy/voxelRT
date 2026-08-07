@@ -58,6 +58,9 @@ void setDefaults() {
     g_cfg.denoiseRadius = 4;    // original: 4 ATrous iterations
     g_cfg.rngSeed = 0;          // 0 = animated per-frame seed
     g_cfg.maxAccumFrames = 230.f; // empirical sweet spot: noise grows past 230
+    // ---- Infra
+    g_cfg.gpuMode = 0;            // single GPU0 (dual = split-frame)
+    g_cfg.gpuSplit = 0.5f;        // dual: GPU0 renders the top half
     g_cfg.bind[ACT_FORWARD]   = XK_w;
     g_cfg.bind[ACT_BACK]      = XK_s;
     g_cfg.bind[ACT_LEFT]      = XK_a;
@@ -101,6 +104,9 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "render_denoise")) g_cfg.renderDenoise = (int)v;
     else if (!strcmp(k, "render_burst"))   g_cfg.renderBurst = (int)v;
     else if (!strcmp(k, "render_freeze"))  g_cfg.renderFreeze = (int)v;
+    // ---- Infra
+    else if (!strcmp(k, "gpu_mode"))       g_cfg.gpuMode = (int)v;
+    else if (!strcmp(k, "gpu_split"))      g_cfg.gpuSplit = (float)v;
     else {
         for (int i = 0; i < ACT_COUNT; ++i)
             if (!strcmp(k, BIND_KEYS[i])) { g_cfg.bind[i] = (int)v; return; }
@@ -157,6 +163,9 @@ void config_save() {
     fprintf(f, "render_temporal %d\n", g_cfg.renderTemporal);
     fprintf(f, "render_burst %d\n", g_cfg.renderBurst);
     fprintf(f, "render_freeze %d\n", g_cfg.renderFreeze);
+    // ---- Infra
+    fprintf(f, "gpu_mode %d\n", g_cfg.gpuMode);
+    fprintf(f, "gpu_split %.2f\n", g_cfg.gpuSplit);
     for (int i = 0; i < ACT_COUNT; ++i)
         fprintf(f, "%s %d\n", BIND_KEYS[i], g_cfg.bind[i]);
     fclose(f);
