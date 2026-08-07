@@ -1,0 +1,746 @@
+// CUDA path tracer for the voxel world.
+// Two-level DDA traversal: large blocks (1.0 unit) with optional nested
+// 8x8x8 small-block grids, plus analytic spheres.
+
+#include "renderer.h"
+#include <cstdio>
+
+// ------------------------------------------------------------------ device
+namespace {
+
+struct Ray { float3 o, d; };
+struct Hit {
+    float   t   = 1e30f;
+    float3  pos;
+    float3  n;
+    uint8_t mat = MAT_EMPTY;
+};
+
+// ------------------------------------------------------------- rng (pcg)
+__device__ inline uint32_t pcg(uint32_t& s) {
+    s = s * 747796405u + 2891336453u;
+    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return (w >> 22u) ^ w;
+}
+__device__ inline float rnd(uint32_t& s) { return (pcg(s) >> 8) * (1.0f / 16777216.0f); }
+
+__device__ inline float3 sanitizeDir(float3 d) {
+    if (fabsf(d.x) < 1e-9f) d.x = d.x < 0.f ? -1e-9f : 1e-9f;
+    if (fabsf(d.y) < 1e-9f) d.y = d.y < 0.f ? -1e-9f : 1e-9f;
+    if (fabsf(d.z) < 1e-9f) d.z = d.z < 0.f ? -1e-9f : 1e-9f;
+    return d;
+}
+
+// ------------------------------------------------------------- helpers
+__device__ inline bool rayBox(const Ray& r, float3 bmin, float3 bmax,
+                              float& t0, float& t1) {
+    float3 inv = f3(1.f / r.d.x, 1.f / r.d.y, 1.f / r.d.z);
+    float3 ta = (bmin - r.o) * inv;
+    float3 tb = (bmax - r.o) * inv;
+    float3 tmin = fmin3(ta, tb), tmax = fmax3(ta, tb);
+    t0 = fmaxf(fmaxf(tmin.x, tmin.y), tmin.z);
+    t1 = fminf(fminf(tmax.x, tmax.y), tmax.z);
+    return t1 >= t0 && t1 > 0.f;
+}
+
+__device__ inline float sphereIntersect(const Ray& r, float3 c, float rad) {
+    float3 oc = r.o - c;
+    float  b  = dot3(oc, r.d);
+    float  cc = dot3(oc, oc) - rad * rad;
+    float  disc = b * b - cc;
+    if (disc < 0.f) return -1.f;
+    float sd = sqrtf(disc);
+    float t = -b - sd;
+    if (t < 1e-4f) t = -b + sd;
+    return t < 1e-4f ? -1.f : t;
+}
+
+// normal of the cell face closest to a local point (fallback normal)
+__device__ inline float3 closestFace(float3 local, float size, int sx, int sy, int sz) {
+    float dx = fminf(local.x, size - local.x);
+    float dy = fminf(local.y, size - local.y);
+    float dz = fminf(local.z, size - local.z);
+    if (dx <= dy && dx <= dz) return f3(local.x < size * 0.5f ? -1.f : 1.f, 0, 0);
+    if (dy <= dz)             return f3(0, local.y < size * 0.5f ? -1.f : 1.f, 0);
+    return f3(0, 0, local.z < size * 0.5f ? -1.f : 1.f);
+}
+
+// ------------------------------------------------------------- sub-cell DDA
+// Trace an 8x8x8 small-block grid inside one large cell. tEnter/tExit bound
+// the ray segment inside the parent cell.
+__device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
+                             const uint8_t* sub, float tEnter, float tExit,
+                             Hit& hit) {
+    const float S = SMALL_SIZE;
+    float3 base = f3((float)px, (float)py, (float)pz);
+    float3 p = ray.o + ray.d * (tEnter + 1e-4f);
+    float3 local = (p - base) * (float)SUB_SCALE;
+    int cx = (int)clampf(floorf(local.x), 0.f, 7.f);
+    int cy = (int)clampf(floorf(local.y), 0.f, 7.f);
+    int cz = (int)clampf(floorf(local.z), 0.f, 7.f);
+    int stepx = ray.d.x > 0 ? 1 : -1;
+    int stepy = ray.d.y > 0 ? 1 : -1;
+    int stepz = ray.d.z > 0 ? 1 : -1;
+    float tdx = fabsf(S / ray.d.x), tdy = fabsf(S / ray.d.y), tdz = fabsf(S / ray.d.z);
+    float tmx = ((base.x + (float)(cx + (stepx > 0 ? 1 : 0)) * S) - ray.o.x) / ray.d.x;
+    float tmy = ((base.y + (float)(cy + (stepy > 0 ? 1 : 0)) * S) - ray.o.y) / ray.d.y;
+    float tmz = ((base.z + (float)(cz + (stepz > 0 ? 1 : 0)) * S) - ray.o.z) / ray.d.z;
+    float t = tEnter;
+    int lastAxis = -1;
+    for (int i = 0; i < 26; ++i) {
+        uint8_t m = sub[(cz * SUB_SCALE + cy) * SUB_SCALE + cx];
+        if (m != MAT_EMPTY) {
+            hit.t   = t;
+            hit.pos = ray.o + ray.d * t;
+            hit.mat = m;
+            if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
+            else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
+            else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
+            else {
+                float3 cmin = base + f3(cx * S, cy * S, cz * S);
+                hit.n = closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
+            }
+            return true;
+        }
+        if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
+        else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
+        else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
+        if (t > tExit) return false;
+        if ((unsigned)cx > 7u || (unsigned)cy > 7u || (unsigned)cz > 7u) return false;
+    }
+    return false;
+}
+
+// chunk-linear cell index (must match World::index on the CPU side)
+__device__ inline int cellIndex(int x, int y, int z) {
+    int chunk = (((z >> 3) * CHUNKS_Y) + (y >> 3)) * CHUNKS_X + (x >> 3);
+    return chunk * CHUNK_CELLS + (((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7));
+}
+
+// ------------------------------------------------------------- voxel DDA
+__device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
+    float t0, t1;
+    if (!rayBox(ray, f3(0, 0, 0), f3((float)WORLD_W, (float)WORLD_H, (float)WORLD_D), t0, t1))
+        return false;
+    t0 = fmaxf(t0, 0.f);
+    float3 p = ray.o + ray.d * (t0 + 1e-5f);
+    int cx = (int)clampf(floorf(p.x), 0.f, (float)WORLD_W - 1);
+    int cy = (int)clampf(floorf(p.y), 0.f, (float)WORLD_H - 1);
+    int cz = (int)clampf(floorf(p.z), 0.f, (float)WORLD_D - 1);
+    int stepx = ray.d.x > 0 ? 1 : -1;
+    int stepy = ray.d.y > 0 ? 1 : -1;
+    int stepz = ray.d.z > 0 ? 1 : -1;
+    float tdx = fabsf(1.f / ray.d.x), tdy = fabsf(1.f / ray.d.y), tdz = fabsf(1.f / ray.d.z);
+    float tmx = ((float)(cx + (stepx > 0 ? 1 : 0)) - ray.o.x) / ray.d.x;
+    float tmy = ((float)(cy + (stepy > 0 ? 1 : 0)) - ray.o.y) / ray.d.y;
+    float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - ray.o.z) / ray.d.z;
+    float t = t0;
+    int lastAxis = -1;
+    for (int i = 0; i < 768; ++i) {
+        if (t > t1) return false;
+        int idx = cellIndex(cx, cy, cz);
+        uint8_t m = w.large[idx];
+        if (m == MAT_SUBDIV) {
+            int slot = w.subdivIdx[idx];
+            if (slot >= 0) {
+                float tExit = fminf(fminf(tmx, tmy), tmz);
+                if (traceSubCell(ray, cx, cy, cz, w.subpool + (size_t)slot * SUB_CELLS,
+                                 t, tExit, hit))
+                    return true;
+            }
+        } else if (m != MAT_EMPTY) {
+            hit.t   = t;
+            hit.pos = ray.o + ray.d * t;
+            hit.mat = m;
+            if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
+            else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
+            else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
+            else hit.n = closestFace(hit.pos - f3((float)cx, (float)cy, (float)cz), 1.f,
+                                     stepx, stepy, stepz);
+            return true;
+        }
+        if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
+        else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
+        else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
+        if ((unsigned)cx >= (unsigned)WORLD_W || (unsigned)cy >= (unsigned)WORLD_H ||
+            (unsigned)cz >= (unsigned)WORLD_D)
+            return false;
+    }
+    return false;
+}
+
+// ------------------------------------------------------------- scene trace
+__device__ bool traceScene(const WorldGPU& w, const Ray& ray, Hit& hit) {
+    bool any = traceVoxels(w, ray, hit);
+    for (int i = 0; i < w.numSpheres; ++i) {
+        SphereObj s = w.spheres[i];
+        float t = sphereIntersect(ray, f3(s.x, s.y, s.z), s.r);
+        if (t > 0.f && t < hit.t) {
+            hit.t   = t;
+            hit.pos = ray.o + ray.d * t;
+            hit.n   = norm3(hit.pos - f3(s.x, s.y, s.z));
+            hit.mat = (uint8_t)s.mat;
+            any = true;
+        }
+    }
+    return any;
+}
+
+// ------------------------------------------------------------- sky / clouds
+// day/night cycle + planar cloud layer + volumetric cloud slab
+
+__device__ inline float2 f2(float x, float y) { return make_float2(x, y); }
+__device__ inline float2 operator+(float2 a, float2 b) { return f2(a.x+b.x, a.y+b.y); }
+__device__ inline float2 operator*(float2 a, float s) { return f2(a.x*s, a.y*s); }
+__device__ inline float  fract1(float x) { return x - floorf(x); }
+__device__ inline float3 fract3(float3 a) { return f3(fract1(a.x), fract1(a.y), fract1(a.z)); }
+
+__device__ float hash13(float3 p) {
+    p = fract3(p * 0.1031f);
+    float d = dot3(p, f3(p.z, p.y, p.x) + f3(31.32f, 31.32f, 31.32f));
+    p = p + f3(d, d, d);
+    return fract1((p.x + p.y) * p.z);
+}
+__device__ float hash12(float2 p) {
+    float3 p3 = fract3(f3(p.x, p.y, 0.f) * 0.1031f);
+    float d = dot3(p3, f3(p3.y, p3.z, p3.x) + f3(33.33f, 33.33f, 33.33f));
+    p3 = p3 + f3(d, d, d);
+    return fract1((p3.x + p3.y) * p3.z);
+}
+
+__device__ inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
+
+__device__ float vnoise3(float3 p) {
+    float3 i = f3(floorf(p.x), floorf(p.y), floorf(p.z));
+    float3 f = fract3(p);
+    float3 u = f * f * (f3(3.f, 3.f, 3.f) - f * 2.f);
+    float h000 = hash13(i),                 h100 = hash13(i + f3(1,0,0));
+    float h010 = hash13(i + f3(0,1,0)),     h110 = hash13(i + f3(1,1,0));
+    float h001 = hash13(i + f3(0,0,1)),     h101 = hash13(i + f3(1,0,1));
+    float h011 = hash13(i + f3(0,1,1)),     h111 = hash13(i + f3(1,1,1));
+    float x00 = lerpf(h000, h100, u.x), x10 = lerpf(h010, h110, u.x);
+    float x01 = lerpf(h001, h101, u.x), x11 = lerpf(h011, h111, u.x);
+    return lerpf(lerpf(x00, x10, u.y), lerpf(x01, x11, u.y), u.z);
+}
+__device__ float fbm3(float3 p, int oct) {
+    float a = 0.5f, s = 0.f;
+    for (int i = 0; i < oct; ++i) { s += a * vnoise3(p); p = p * 2.03f; a *= 0.5f; }
+    return s;
+}
+__device__ float vnoise2(float2 p) {
+    float2 i = f2(floorf(p.x), floorf(p.y));
+    float2 f = f2(fract1(p.x), fract1(p.y));
+    float2 u = f2(f.x * f.x * (3.f - 2.f * f.x), f.y * f.y * (3.f - 2.f * f.y));
+    float h00 = hash12(i),               h10 = hash12(i + f2(1, 0));
+    float h01 = hash12(i + f2(0, 1)),    h11 = hash12(i + f2(1, 1));
+    float x1 = h00 + (h10 - h00) * u.x, x2 = h01 + (h11 - h01) * u.x;
+    return x1 + (x2 - x1) * u.y;
+}
+__device__ float fbm2(float2 p, int oct) {
+    float a = 0.5f, s = 0.f;
+    for (int i = 0; i < oct; ++i) { s += a * vnoise2(p); p = p * 2.03f; a *= 0.5f; }
+    return s;
+}
+
+struct SkyParams {
+    float3 sunDir, sunCol;
+    float  sunI, daylight, time;
+    float  originX, originZ; // absolute XZ of the window corner: cloud noise
+                             // is sampled in absolute space so the sky does
+                             // not jump when the render window re-centers
+};
+
+__device__ SkyParams makeSky(float t) {
+    const float DAY_LEN = 600.f; // seconds per full day at speed 1
+    float a = t * 6.2831853f / DAY_LEN;
+    SkyParams s;
+    s.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
+    float dl = clampf((s.sunDir.y + 0.08f) / 0.30f, 0.f, 1.f);
+    s.daylight = dl * dl * (3.f - 2.f * dl);
+    s.sunI = 2.6f * s.daylight;
+    s.sunCol = lerp3(f3(1.0f, 0.96f, 0.88f), f3(1.0f, 0.50f, 0.22f),
+                     clampf(1.f - s.sunDir.y * 2.5f, 0.f, 1.f) * 0.8f);
+    s.time = t;
+    return s;
+}
+
+__device__ float3 skyGradient(const SkyParams& s, float3 d) {
+    float t = clampf(d.y * 0.5f + 0.5f, 0.f, 1.f);
+    float3 hor = lerp3(f3(0.030f, 0.045f, 0.080f), f3(0.70f, 0.78f, 0.86f), s.daylight);
+    float3 zen = lerp3(f3(0.008f, 0.012f, 0.030f), f3(0.18f, 0.40f, 0.82f), s.daylight);
+    // warm band near the horizon at sunrise / sunset
+    float band = clampf(1.f - fabsf(d.y) * 3.f, 0.f, 1.f) *
+                 clampf(1.f - fabsf(s.sunDir.y) * 4.f, 0.f, 1.f);
+    hor = lerp3(hor, f3(1.0f, 0.42f, 0.16f), band * 0.7f);
+    float3 col = lerp3(hor, zen, t);
+    // sun disk + glow
+    float sdv = dot3(d, s.sunDir);
+    if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight;
+    if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight;
+    // moon (opposite the sun) + faint halo
+    float mv = dot3(d, -s.sunDir);
+    if (mv > 0.f)       col += f3(0.85f, 0.90f, 1.0f) * powf(mv, 256.f) * 0.10f;
+    if (mv > 0.99965f)  col += f3(0.85f, 0.90f, 1.0f) * 0.9f;
+    // stars at night
+    if (s.daylight < 0.3f) {
+        float3 q = d * 400.f;
+        float h = hash13(f3(floorf(q.x), floorf(q.y), floorf(q.z)));
+        if (h > 0.9985f)
+            col += f3(1.f, 1.f, 1.f) * ((h - 0.9985f) / 0.0015f) *
+                   (0.3f - s.daylight) * 2.2f;
+    }
+    return col;
+}
+
+// ==================================================================
+// Clouds: re-implemented after shader/atmosphere/clouds_*.glsl
+// (Derivative Shaders style), scaled to this world's units.
+// ==================================================================
+
+struct CloudProps {
+    float altitude, thickness, coverage, density;
+    float sunlighting, skylighting;
+    float noiseScale;
+};
+
+__device__ CloudProps cloudProps() {  // clear-weather (uWetness = 0) row
+    CloudProps cp;
+    cp.altitude    = 38.f;
+    cp.thickness   = 14.f;
+    cp.coverage    = 1.0f;
+    cp.density     = 1.0f;
+    cp.sunlighting = 1.0f;
+    cp.skylighting = 1.0f;
+    cp.noiseScale  = 0.055f;          // their 4e-4 is planetary-scale
+    return cp;
+}
+
+__device__ float3 cloudWind(float t) {
+    return f3(0.02f, 0.002f, 0.01f) * t;  // their vec3(2e-3,2e-4,1e-3)*time
+}
+
+// Cornette-Shanks phase (their MiePhaseClouds lobes)
+__device__ float csPhase(float cosT, float g) {
+    float gg = g * g;
+    float a = (1.f - gg) / (2.f + gg) * 3.f * 0.31830989f;
+    float b = (1.f + cosT * cosT) * powf(1.f + gg - 2.f * g * cosT, -1.5f);
+    return a * b * 0.125f;
+}
+
+// their GetNoiseDetail: per-ray detail from direction octaves
+__device__ float cloudNoiseDetail(float3 dir, float3 wind) {
+    float3 wd = dir * 48.f;
+    float p = vnoise3(wd - wind);
+    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
+    p += vnoise3(wd * 2.f);
+    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
+    p += vnoise3(wd * 4.f) * 0.5f;
+    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
+    p += vnoise3(wd * 8.f) * 0.25f;
+    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
+    p += vnoise3(wd * 16.f) * 0.125f;
+    return p - 0.15f;
+}
+
+// their CloudVolumeDensity (octScale 3.0, octWeight 0.5)
+__device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
+                              int steps, float noiseDetail) {
+    float3 p = pos * cp.noiseScale - wind;
+    float density = noiseDetail * 0.03f;
+    float weight = 0.5f;
+    for (int i = 0; i < steps; ++i) {
+        density += weight * vnoise3(p);
+        p = p * 3.f - wind;
+        weight *= 0.5f;
+    }
+    density += 0.5f / 3.f / (float)steps;
+    if (density < 1e-6f) return 0.f;
+
+    float nh = clampf((pos.y - cp.altitude) / cp.thickness, 0.f, 1.f);
+    float heightAtt = clampf(nh * 6.6f, 0.f, 1.f) *
+                      clampf((1.f - nh) * 2.f, 0.f, 1.f);
+    // coverage == 1: remap ternary skipped (as in the source)
+    density *= heightAtt * 1.9f;
+    density -= heightAtt * 0.9f + nh * 0.5f + 0.1f;
+    return clampf(density * 3.f * cp.density, 0.f, 1.f);
+}
+
+// their CloudVolumeSunLightOD: 4 light samples, doubling step
+__device__ float cloudSunOD(const CloudProps& cp, float3 pos, float3 sunDir,
+                            float3 wind, float lightNoise) {
+    const int N = 4;
+    float rayLen = cp.thickness * (0.2f / (float)N);
+    float3 st = sunDir * rayLen;
+    float3 rp = pos;
+    float od = 0.f;
+    for (int i = 0; i < N; ++i) {
+        rp += st;
+        st = st * 2.f;
+        float d = cloudVolDens(cp, rp + st * lightNoise, wind, 5, 1.f);
+        if (d < 1e-4f) continue;
+        od += d;
+    }
+    return od * rayLen * 0.12f;
+}
+
+// their CloudVolumeSkyLightOD: 2 upward samples, doubling step
+__device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
+                            float lightNoise) {
+    const int N = 2;
+    float rayLen = cp.thickness * (0.2f / (float)N);
+    float3 st = f3(0.f, 1.f, 0.f) * rayLen;
+    float3 rp = pos;
+    float od = 0.f;
+    for (int i = 0; i < N; ++i) {
+        rp += st;
+        st = st * 2.f;
+        float d = cloudVolDens(cp, rp + st * lightNoise, wind, 3, 1.f);
+        if (d < 1e-4f) continue;
+        od += d;
+    }
+    return od * rayLen * 0.04f;
+}
+
+// volumetric march through the slab
+__device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
+                            float3 base, uint32_t& seed) {
+    float tA, tB;
+    CloudProps cp = cloudProps();
+    float hi = cp.altitude + cp.thickness;
+    if (fabsf(rd.y) < 1e-4f) {
+        if (ro.y < cp.altitude || ro.y > hi) return base;
+        tA = 0.f; tB = 350.f;
+    } else {
+        tA = (cp.altitude - ro.y) / rd.y;
+        tB = (hi - ro.y) / rd.y;
+        if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
+        tA = fmaxf(tA, 0.f);
+        tB = fminf(tB, 350.f);
+        if (tA >= tB) return base;
+    }
+    float3 wind = cloudWind(s.time);
+    const int STEPS = 16;
+    float stepLen = (tB - tA) / STEPS;
+    float jitter = rnd(seed);
+    float lightNoise = rnd(seed);
+    float detail = cloudNoiseDetail(rd, wind);
+    // forward g = 0.6, backward g = -0.4 (weight 0.25)
+    float phase = csPhase(dot3(rd, s.sunDir), 0.6f) +
+                  0.25f * csPhase(dot3(rd, s.sunDir), -0.4f);
+    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
+                       s.daylight);
+    float T = 1.f;
+    float3 L = f3(0, 0, 0);
+    for (int i = 0; i < STEPS; ++i) {
+        float3 pos = ro + rd * (tA + ((float)i + jitter) * stepLen);
+        // density is sampled in ABSOLUTE world xz (window origin added back)
+        pos.x += s.originX; pos.z += s.originZ;
+        float den = cloudVolDens(cp, pos, wind, 4, detail);
+        if (den <= 1e-4f) continue;
+        float sunOD = cloudSunOD(cp, pos, s.sunDir, wind, lightNoise);
+        float skyOD = cloudSkyOD(cp, pos, wind, lightNoise);
+        float sunE = expf(-sunOD * 1.0f) * phase + expf(-sunOD * 0.3f) * 0.25f;
+        float skyE = expf(-skyOD * 0.15f) + 0.2f * expf(-skyOD * 0.03f);
+        float3 lighting = s.sunCol * (s.sunI * 0.55f * cp.sunlighting * sunE) +
+                          amb * (0.6f * cp.skylighting * skyE);
+        float powder = (1.f - expf(-den * 2.4f)) * 0.7f;
+        powder /= (1.f - powder);
+        float sigmaT = den * stepLen * 1.8f;
+        L += T * lighting * powder * sigmaT;
+        T *= expf(-sigmaT);
+        if (T < 0.05f) break;   // minTransmittance
+    }
+    return base * T + L;
+}
+
+// planar cirrus layer at y = 56 (their PlanarSample0, golden-angle FBM)
+__device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d, float3 base) {
+    if (fabsf(d.y) < 0.015f) return base;
+    float t = (56.f - ro.y) / d.y;
+    if (t < 0.f || t > 800.f) return base;
+    // sample the noise in ABSOLUTE world xz (window origin added back)
+    float2 wp = f2(ro.x + d.x * t + s.originX, ro.z + d.z * t + s.originZ);
+    // perspective-ish falloff with distance from the camera (their 5e-6 warp)
+    float dc = t * sqrtf(d.x * d.x + d.z * d.z);
+    float warp = 1.f / (1.f + dc * 5e-4f);
+    wp = f2(wp.x * warp, wp.y * warp);
+    float3 wind = cloudWind(s.time);
+    float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
+    float localCov = vnoise2(f2(pos.x * 0.2f + 0.15f, pos.y * 0.2f + 0.15f));
+
+    // golden-angle rotated FBM, 6 octaves
+    const float GA = 6.2831853f / (1.61803398874f + 1.f);
+    float ca = cosf(GA), sa = sinf(GA);
+    float amplitude = 0.5f;
+    float noise = vnoise2(pos);
+    for (int i = 1; i < 6; ++i) {
+        float2 q = f2((pos.x - wind.x) * 3.2f, (pos.y - wind.z) * 3.2f);
+        pos = f2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
+        float sq = sqrtf((float)i);
+        noise += vnoise2(f2(pos.x * (1.f - 0.35f * sq),
+                            pos.y * (1.f + 0.05f * sq))) * amplitude;
+        amplitude *= 0.43f;
+    }
+    noise -= clampf(localCov * 4.f - 1.6f, 0.f, 1.f);
+    noise = clampf(noise * 1.36f + 0.5f - 1.7f, 0.f, 1.f) * noise; // COVERY = 0.5
+    if (noise < 1e-5f) return base;
+
+    float powder = (1.f - expf(-noise * 2.4f)) * 0.7f;
+    powder /= (1.f - powder);
+    // multi-lobe Mie phase, g = (-0.2, 0.5, 0.9), w = (0.3, 0.6, 0.1)
+    float LdotV = dot3(d, s.sunDir);
+    float phase = csPhase(LdotV, -0.2f) * 0.3f + csPhase(LdotV, 0.5f) * 0.6f +
+                  csPhase(LdotV, 0.9f) * 0.1f;
+    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
+                       s.daylight);
+    float3 lightCol = s.sunCol * (s.sunI * 2.0f * phase) + amb * 0.3f;
+    float cov = 1.f - expf(-noise * 1.6f);
+    return base * (1.f - cov) + lightCol * (powder * cov);
+}
+
+__device__ float3 skyColor(const SkyParams& s, float3 ro, float3 d,
+                           uint32_t& seed, int detail) {
+    float3 col = skyGradient(s, d);
+    col = flatClouds(s, ro, d, col);
+    if (detail) col = volClouds(s, ro, d, col, seed);
+    return col;
+}
+
+__device__ float3 cosineDir(float3 n, uint32_t& seed) {
+    float r1 = rnd(seed) * 6.2831853f;
+    float r2 = rnd(seed);
+    float r  = sqrtf(r2);
+    float3 up = fabsf(n.y) < 0.99f ? f3(0, 1, 0) : f3(1, 0, 0);
+    float3 t = norm3(cross3(up, n));
+    float3 b = cross3(n, t);
+    return norm3(t * (r * cosf(r1)) + b * (r * sinf(r1)) + n * sqrtf(1.f - r2));
+}
+
+// ------------------------------------------------------------- path trace
+__device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
+                            const SkyParams& sky) {
+    float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
+    for (int b = 0; b < 7; ++b) {
+        // on the last bounce, fall back to sky radiance so rays trapped by
+        // total internal reflection don't return black
+        if (b == 6) { L += T * skyColor(sky, ray.o, ray.d, seed, 0); break; }
+        ray.d = sanitizeDir(ray.d);
+        Hit hit;
+        if (!traceScene(w, ray, hit)) {
+            L += T * skyColor(sky, ray.o, ray.d, seed, b <= 1 ? 1 : 0);
+            break;
+        }
+        uint8_t m = hit.mat;
+        if (m == MAT_LIGHT) { L += T * f3(1.0f, 0.92f, 0.78f) * 9.f; break; }
+
+        float3 n  = hit.n;
+        bool   entering = dot3(ray.d, n) < 0.f;
+        float3 nl = entering ? n : -n;
+
+        if (m == MAT_MIRROR) {
+            ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
+            ray.o = hit.pos + nl * 1e-4f;
+            continue;
+        }
+        if (m == MAT_GOLD) {
+            T = T * f3(1.0f, 0.72f, 0.30f);
+            ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
+            ray.o = hit.pos + nl * 1e-4f;
+            continue;
+        }
+        if (m == MAT_GLASS || m == MAT_ACRYLIC) {
+            float ior = (m == MAT_GLASS) ? 1.52f : 1.49f;
+            float eta = entering ? 1.f / ior : ior;
+            float ci  = -dot3(ray.d, nl);
+            float s2  = eta * eta * (1.f - ci * ci);
+            bool  doReflect;
+            float3 rd;
+            if (s2 >= 1.f) {
+                doReflect = true;
+            } else {
+                float ct = sqrtf(1.f - s2);
+                float r0 = (ior - 1.f) / (ior + 1.f); r0 *= r0;
+                float fr = r0 + (1.f - r0) * powf(1.f - ci, 5.f);
+                if (rnd(seed) < fr) doReflect = true;
+                else {
+                    doReflect = false;
+                    rd = ray.d * eta + nl * (eta * ci - ct);
+                    if (m == MAT_ACRYLIC) {
+                        rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
+                                     rnd(seed) - 0.5f) * 0.06f;
+                        T = T * f3(1.0f, 0.80f, 0.55f);
+                    }
+                }
+            }
+            if (doReflect) {
+                ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
+                ray.o = hit.pos + nl * 1e-4f;
+            } else {
+                ray.d = norm3(rd);
+                ray.o = hit.pos - nl * 1e-4f;
+            }
+            continue;
+        }
+        // diffuse materials (quartz / stone / dirt / plant)
+        float3 albedo;
+        switch (m) {
+            case MAT_STONE: albedo = f3(0.50f, 0.50f, 0.52f); break;
+            case MAT_DIRT:  albedo = f3(0.52f, 0.35f, 0.20f); break;
+            case MAT_PLANT: albedo = f3(0.20f, 0.58f, 0.16f); break;
+            default:        albedo = f3(0.92f, 0.91f, 0.89f); break; // quartz
+        }
+        float ndl = dot3(nl, sky.sunDir);
+        if (ndl > 0.f && sky.sunI > 0.01f) {
+            Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
+            Hit sh;
+            if (!traceScene(w, sr, sh))
+                L += T * albedo * sky.sunCol * (ndl * sky.sunI);
+        }
+        float3 amb = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f),
+                           sky.daylight);
+        L += T * albedo * amb;
+        T = T * albedo;
+        ray.d = cosineDir(nl, seed);
+        ray.o = hit.pos + nl * 1e-4f;
+        if (b >= 2) {
+            float p = fmaxf(T.x, fmaxf(T.y, T.z));
+            if (p <= 0.f || rnd(seed) > p) break;
+            T = T * (1.f / p);
+        }
+    }
+    return L;
+}
+
+__device__ inline float3 tonemap(float3 c, float exposure) {
+    c = fmin3(c, f3(48.f, 48.f, 48.f));
+    return f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
+              powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
+              powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
+}
+
+// ------------------------------------------------------------- kernel
+__global__ void renderKernel(CamParams cam, WorldGPU w, uchar4* fb, float3* accum) {
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= cam.width || py >= cam.height) return;
+
+    uint32_t seed = (uint32_t)(py * cam.width + px) * 747796405u +
+                    cam.frame * 2891336453u + 277803737u;
+    float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
+    float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
+              cam.tanHalfFov * cam.aspect;
+    float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
+    Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
+
+    SkyParams sky = makeSky(cam.dayTime);
+    sky.originX = cam.originX;
+    sky.originZ = cam.originZ;
+    float3 L = tracePath(w, ray, seed, sky);
+
+    int idx = py * cam.width + px;
+    accum[idx] = accum[idx] * (1.f - cam.blend) + L * cam.blend;
+    float3 c = tonemap(accum[idx], cam.exposure);
+    fb[idx] = make_uchar4((unsigned char)(clampf(c.x, 0, 1) * 255.f),
+                          (unsigned char)(clampf(c.y, 0, 1) * 255.f),
+                          (unsigned char)(clampf(c.z, 0, 1) * 255.f), 255);
+}
+
+// ------------------------------------------------------------- host state
+int       g_w = 0, g_h = 0;
+uchar4*   g_fb     = nullptr;   // device framebuffer
+float3*   g_accum  = nullptr;   // device accumulation
+uchar4*   g_hostfb = nullptr;   // pinned host framebuffer
+uint8_t*  g_large  = nullptr;
+int32_t*  g_subdiv = nullptr;
+uint8_t*  g_subpool= nullptr;
+SphereObj* g_spheres = nullptr;
+int       g_numSpheres = 0;
+
+#define CUDA_CHECK(x)                                                          \
+    do { cudaError_t e = (x);                                                  \
+         if (e != cudaSuccess) {                                               \
+             fprintf(stderr, "CUDA error %s at %s:%d\n",                       \
+                     cudaGetErrorString(e), __FILE__, __LINE__);               \
+             return false; } } while (0)
+
+} // namespace
+
+// ------------------------------------------------------------------ host API
+bool rt_init(int w, int h) {
+    g_w = w; g_h = h;
+    CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
+    CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
+    CUDA_CHECK(cudaMalloc(&g_large,  LARGE_CELLS));
+    CUDA_CHECK(cudaMalloc(&g_subdiv, LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&g_subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMalloc(&g_spheres, MAX_SPHERES * sizeof(SphereObj)));
+    CUDA_CHECK(cudaMemset(g_large,  0, LARGE_CELLS));
+    CUDA_CHECK(cudaMemset(g_subdiv, 0xFF, LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(g_subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
+    return true;
+}
+
+bool rt_resize(int w, int h) {
+    if (w == g_w && h == g_h) return true;
+    cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
+    g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
+    g_w = w; g_h = h;
+    CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
+    CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
+    CUDA_CHECK(cudaMemset(g_accum, 0, (size_t)w * h * sizeof(float3)));
+    return true;
+}
+
+void rt_shutdown() {
+    cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
+    cudaFree(g_large); cudaFree(g_subdiv); cudaFree(g_subpool); cudaFree(g_spheres);
+    g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
+    g_large = nullptr; g_subdiv = nullptr; g_subpool = nullptr; g_spheres = nullptr;
+}
+
+void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
+                     const uint8_t* subpool) {
+    cudaMemcpy(g_large, large, LARGE_CELLS, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_subdiv, subdivIdx, LARGE_CELLS * sizeof(int32_t), cudaMemcpyHostToDevice);
+    cudaMemcpy(g_subpool, subpool, (size_t)MAX_SUBDIV * SUB_CELLS, cudaMemcpyHostToDevice);
+}
+
+void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
+                     const int32_t* subdivIdx) {
+    cudaMemcpy(g_large + (size_t)chunkIdx * CHUNK_CELLS, cells, CHUNK_CELLS,
+               cudaMemcpyHostToDevice);
+    cudaMemcpy(g_subdiv + (size_t)chunkIdx * CHUNK_CELLS, subdivIdx,
+               CHUNK_CELLS * sizeof(int32_t), cudaMemcpyHostToDevice);
+}
+
+void rt_upload_pool_slot(int slot, const uint8_t* data) {
+    cudaMemcpy(g_subpool + (size_t)slot * SUB_CELLS, data, SUB_CELLS,
+               cudaMemcpyHostToDevice);
+}
+
+void rt_upload_spheres(const SphereObj* s, int n) {
+    g_numSpheres = n < MAX_SPHERES ? n : MAX_SPHERES;
+    if (g_numSpheres > 0)
+        cudaMemcpy(g_spheres, s, g_numSpheres * sizeof(SphereObj), cudaMemcpyHostToDevice);
+}
+
+void rt_render(const CamParams& cam) {
+    WorldGPU w;
+    w.large      = g_large;
+    w.subdivIdx  = g_subdiv;
+    w.subpool    = g_subpool;
+    w.spheres    = g_spheres;
+    w.numSpheres = g_numSpheres;
+    dim3 block(16, 16);
+    dim3 grid((g_w + 15) / 16, (g_h + 15) / 16);
+    renderKernel<<<grid, block>>>(cam, w, g_fb, g_accum);
+    cudaMemcpy(g_hostfb, g_fb, (size_t)g_w * g_h * sizeof(uchar4),
+               cudaMemcpyDeviceToHost);
+}
+
+const unsigned char* rt_pixels() { return (const unsigned char*)g_hostfb; }
+int rt_width()  { return g_w; }
+int rt_height() { return g_h; }
