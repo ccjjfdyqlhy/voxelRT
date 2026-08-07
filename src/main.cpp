@@ -45,6 +45,7 @@
 #include "ui.h"
 #include "config.h"
 #include "savegame.h"
+#include "particles.h"
 
 namespace {
 
@@ -71,6 +72,7 @@ bool   g_menuReady = false;
 double g_menuDayTime = 210.0;
 unsigned g_menuAccum = 1;
 Player g_player;
+ParticleSystem g_particles;
 
 unsigned g_accumFrame = 1;
 unsigned g_accumSamples = 0; // effective path samples since last camera reset
@@ -308,6 +310,7 @@ void maybeRecenter() {
     g_prevEye.x -= sx;
     g_prevEye.y -= sy;
     g_prevEye.z -= sz; // no accumulation reset: the scene is identical
+    g_particles.translate(-sx, -sy, -sz); // debris stays in world space
     g_world.winCX = ncx;
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
@@ -395,6 +398,64 @@ void worldEdited() {
     g_needReset = true;
 }
 
+inline float frand(uint32_t& s) {
+    s = s * 747796405u + 2891336453u;
+    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
+    return ((w >> 22u) ^ w) * (1.f / 4294967296.f);
+}
+
+// base colour of a broken voxel. Specular materials (mirror / gold / glass /
+// acrylic) are just tinted plain solids here -- the debris particles carry
+// NO raytracing properties; only MAT_LIGHT marks the particles as emissive.
+static float3 breakColor(uint8_t m) {
+    switch (m) {
+        case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
+        case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
+        case MAT_GLASS:   return f3(0.85f, 0.94f, 0.98f);
+        case MAT_ACRYLIC: return f3(1.00f, 0.80f, 0.55f);
+        case MAT_LIGHT:   return f3(1.00f, 0.92f, 0.78f);
+        case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
+        case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
+        case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
+        default:          return f3(0.92f, 0.91f, 0.89f); // quartz
+    }
+}
+
+// scatter break-debris from a destroyed voxel / sphere. Fragments are laid out
+// in a square grid across the source's footprint (extent = block side or sphere
+// diameter), with heights spread through its thickness, so a block visibly
+// breaks apart instead of bursting from one point. upBias tunes the initial
+// upward burst (kept low for the light small-block debris); round clips the
+// grid back onto the sphere's circular footprint.
+static void spawnBreakParticles(float3 center, float3 color, bool emissive,
+                                int count, float extent, float cubeSize,
+                                float upBias, bool round) {
+    uint32_t seed = (uint32_t)(g_accumFrame * 2654435761u) ^ 0x9E3779B9u;
+    int n = (int)ceilf(sqrtf((float)count)); // square grid side (>= 1)
+    float half = extent * 0.5f;
+    float cell = extent / n;
+    for (int i = 0; i < count; ++i) {
+        int row = i / n, col = i % n;
+        float gx = ((col + 0.5f) / n - 0.5f) * extent;
+        float gz = ((row + 0.5f) / n - 0.5f) * extent;
+        gx += (frand(seed) - 0.5f) * cell; // jitter inside each cell
+        gz += (frand(seed) - 0.5f) * cell;
+        if (round) { // pull the outer grid cells onto the sphere's circle
+            float r = sqrtf(gx * gx + gz * gz);
+            if (r > half) { gx *= half / r; gz *= half / r; }
+        }
+        float3 p = f3(gx, (frand(seed) - 0.5f) * extent, gz);
+        // outward tilt from the grid cell + a tuned upward burst
+        float3 v = f3(gx * 1.2f + (frand(seed) - 0.5f),
+                      upBias + frand(seed) * 0.6f,
+                      gz * 1.2f + (frand(seed) - 0.5f));
+        float3 vel = norm3(v) * (1.8f + frand(seed) * 1.8f);
+        float size = cubeSize * (0.65f + frand(seed) * 0.7f);
+        g_particles.spawn(center + p, vel, color, size,
+                          0.8f + frand(seed) * 0.6f, emissive); // short life
+    }
+}
+
 void doBreak() {
     float3 eye = g_player.pos + f3(0, Player::EYE, 0);
     Pick pk;
@@ -403,21 +464,41 @@ void doBreak() {
     if (pk.sphereIdx >= 0) {
         SphereD obj = g_world.spheres[pk.sphereIdx];
         changed = g_world.removeSphere(pk.sphereIdx);
-        if (changed) save_journal_sphere_remove(obj);
+        if (changed) {
+            save_journal_sphere_remove(obj);
+            float3 c = f3((float)(obj.x - g_world.originX()),
+                          (float)(obj.y - g_world.originY()),
+                          (float)(obj.z - g_world.originZ()));
+            spawnBreakParticles(c, breakColor((uint8_t)obj.mat),
+                                obj.mat == MAT_LIGHT,
+                                6 + (int)(obj.r * 8.f), obj.r * 2.f, 0.05f,
+                                0.8f, true);
+        }
     } else if (pk.isSmall) {
-        changed = g_world.setSmallLocal(pk.cx * 8 + pk.sx, pk.cy * 8 + pk.sy,
-                                        pk.cz * 8 + pk.sz, MAT_EMPTY);
-        if (changed)
-            save_journal_small(g_world.originBlockX() * 8 + pk.cx * 8 + pk.sx,
-                               g_world.originBlockY() * 8 + pk.cy * 8 + pk.sy,
-                               g_world.originBlockZ() * 8 + pk.cz * 8 + pk.sz,
-                               MAT_EMPTY);
+        int sx = pk.cx * 8 + pk.sx, sy = pk.cy * 8 + pk.sy, sz = pk.cz * 8 + pk.sz;
+        uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
+        changed = g_world.setSmallLocal(sx, sy, sz, MAT_EMPTY);
+        if (changed) {
+            save_journal_small(g_world.originBlockX() * 8 + sx,
+                               g_world.originBlockY() * 8 + sy,
+                               g_world.originBlockZ() * 8 + sz, MAT_EMPTY);
+            float3 c = f3((float)sx * SMALL_SIZE + SMALL_SIZE * 0.5f,
+                          (float)sy * SMALL_SIZE + SMALL_SIZE * 0.5f,
+                          (float)sz * SMALL_SIZE + SMALL_SIZE * 0.5f);
+            spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 4,
+                                SMALL_SIZE, 0.02f, 0.5f, false);
+        }
     } else {
+        uint8_t m = g_world.largeAtLocal(pk.cx, pk.cy, pk.cz);
         changed = g_world.setLargeLocal(pk.cx, pk.cy, pk.cz, MAT_EMPTY);
-        if (changed)
+        if (changed) {
             save_journal_large(g_world.originBlockX() + pk.cx,
                                g_world.originBlockY() + pk.cy,
                                g_world.originBlockZ() + pk.cz, MAT_EMPTY);
+            spawnBreakParticles(f3(pk.cx + 0.5f, pk.cy + 0.5f, pk.cz + 0.5f),
+                                breakColor(m), m == MAT_LIGHT, 16,
+                                1.f, 0.09f, 1.0f, false);
+        }
     }
     if (changed) worldEdited();
 }
@@ -671,7 +752,7 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
     m[1] = u.x;  m[5] = u.y;  m[9]  = u.z;   m[13] = -dot3(u, cam.pos);
     m[2] = -f.x; m[6] = -f.y; m[10] = -f.z;  m[14] =  dot3(f, cam.pos);
     m[15] = 1.f;
-    const float nearP = 0.05f, farP = 300.f;
+    const float nearP = GL_NEAR, farP = GL_FAR;
     float pr[16] = {};
     pr[0] = 1.f / (cam.tanHalfFov * cam.aspect);
     pr[5] = 1.f / cam.tanHalfFov;
@@ -745,6 +826,178 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
     glLineWidth(1.f);
     glDisable(GL_COLOR_LOGIC_OP);
     glEnable(GL_BLEND);
+}
+
+// ------------------------------------------------------------------ particles
+// sun/ambient state for particle lighting, mirrored from renderer.cu (makeSky
+// + the diffuse ambient term) so debris is lit consistently with the scene
+struct ParticleLight {
+    float3 sunDir, sunCol, amb;
+    float  sunI;
+    float  exposure;
+};
+
+static ParticleLight particleLight(float dayTime) {
+    const float DAY_LEN = 600.f;
+    float a = dayTime * 6.2831853f / DAY_LEN;
+    ParticleLight L;
+    L.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
+    float dl = clampf((L.sunDir.y + 0.08f) / 0.30f, 0.f, 1.f);
+    dl = dl * dl * (3.f - 2.f * dl); // smoothstep daylight
+    L.sunI = 2.6f * dl;
+    L.sunCol = lerp3(f3(1.0f, 0.96f, 0.88f), f3(1.0f, 0.50f, 0.22f),
+                     clampf(1.f - L.sunDir.y * 2.5f, 0.f, 1.f) * 0.8f);
+    L.amb = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f), dl);
+    L.exposure = 1.15f * g_cfg.brightness;
+    return L;
+}
+
+// one opaque particle cube lit by the scene sun + ambient (+ optional shadow),
+// through the same Reinhard curve the renderer applies, so debris obeys the
+// world's lighting instead of a flat tint. lit=false keeps the plain tint
+// (self-luminous emissive fragments).
+static void drawParticleCube(const Particle& pt, float3 tint,
+                             const ParticleLight& L, float shadow, bool lit) {
+    float s = pt.size * 0.5f;
+    float x0 = pt.pos.x - s, x1 = pt.pos.x + s;
+    float y0 = pt.pos.y - s, y1 = pt.pos.y + s;
+    float z0 = pt.pos.z - s, z1 = pt.pos.z + s;
+    auto faceCol = [&](float nx, float ny, float nz) {
+        float3 c = tint;
+        if (lit) {
+            float ndl = dot3(L.sunDir, f3(nx, ny, nz));
+            float3 irr = L.amb + L.sunCol * (L.sunI * fmaxf(ndl, 0.f) * shadow);
+            irr = f3(1.f - expf(-irr.x * L.exposure),
+                     1.f - expf(-irr.y * L.exposure),
+                     1.f - expf(-irr.z * L.exposure));
+            c = tint * irr;
+        }
+        return fmin3(c, f3(1, 1, 1));
+    };
+    float3 px = faceCol( 1, 0, 0), nx = faceCol(-1, 0, 0);
+    float3 py = faceCol( 0, 1, 0), ny = faceCol( 0,-1, 0);
+    float3 pz = faceCol( 0, 0, 1), nz = faceCol( 0, 0,-1);
+    glBegin(GL_QUADS);
+    // +X / -X
+    glColor3f(px.x, px.y, px.z);
+    glVertex3f(x1, y0, z0); glVertex3f(x1, y0, z1);
+    glVertex3f(x1, y1, z1); glVertex3f(x1, y1, z0);
+    glColor3f(nx.x, nx.y, nx.z);
+    glVertex3f(x0, y0, z1); glVertex3f(x0, y0, z0);
+    glVertex3f(x0, y1, z0); glVertex3f(x0, y1, z1);
+    // top / bottom
+    glColor3f(py.x, py.y, py.z);
+    glVertex3f(x0, y1, z0); glVertex3f(x1, y1, z0);
+    glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1);
+    glColor3f(ny.x, ny.y, ny.z);
+    glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1);
+    glVertex3f(x1, y0, z0); glVertex3f(x0, y0, z0);
+    // +Z / -Z
+    glColor3f(pz.x, pz.y, pz.z);
+    glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1);
+    glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1);
+    glColor3f(nz.x, nz.y, nz.z);
+    glVertex3f(x1, y0, z0); glVertex3f(x0, y0, z0);
+    glVertex3f(x0, y1, z0); glVertex3f(x1, y1, z0);
+    glEnd();
+}
+
+// break-debris overlay: opaque pass (far -> near, depth-tested against the
+// ray-traced scene) then an additive glow pass for emissive particles
+static void drawParticles(const CamParams& cam) {
+    const Particle* p = g_particles.data();
+    const int cap = g_particles.capacity();
+    int idx[ParticleSystem::MAX_PARTICLES];
+    float dist[ParticleSystem::MAX_PARTICLES];
+    int cnt = 0;
+    for (int i = 0; i < cap; ++i) {
+        if (!p[i].active) continue;
+        float3 d = p[i].pos - cam.pos;
+        idx[cnt] = i;
+        dist[cnt] = dot3(d, d);
+        ++cnt;
+    }
+    if (!cnt) return;
+    // insertion sort, far -> near (opaque painter's order)
+    for (int i = 1; i < cnt; ++i) {
+        float di = dist[i]; int pi = idx[i];
+        int j = i - 1;
+        while (j >= 0 && dist[j] < di) { dist[j + 1] = dist[j]; idx[j + 1] = idx[j]; --j; }
+        dist[j + 1] = di; idx[j + 1] = pi;
+    }
+
+    float3 r = cam.right, u = cam.up, f = cam.fwd;
+    float m[16] = {};
+    m[0] = r.x;  m[4] = r.y;  m[8]  = r.z;   m[12] = -dot3(r, cam.pos);
+    m[1] = u.x;  m[5] = u.y;  m[9]  = u.z;   m[13] = -dot3(u, cam.pos);
+    m[2] = -f.x; m[6] = -f.y; m[10] = -f.z;  m[14] =  dot3(f, cam.pos);
+    m[15] = 1.f;
+    const float nearP = GL_NEAR, farP = GL_FAR;
+    float pr[16] = {};
+    pr[0] = 1.f / (cam.tanHalfFov * cam.aspect);
+    pr[5] = 1.f / cam.tanHalfFov;
+    pr[10] = (farP + nearP) / (nearP - farP);
+    pr[11] = -1.f;
+    pr[14] = 2.f * farP * nearP / (nearP - farP);
+    // Save the caller's GL state: the ray-traced frame and every UI overlay
+    // drawn after us assume the default state (GL_BLEND on, blend func
+    // SRC_ALPHA/ONE_MINUS_SRC_ALPHA). Leaving our temporary additive/disabled
+    // state behind made overlays opaque-black and fonts render as white blocks.
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
+                 GL_CURRENT_BIT);
+    glDisable(GL_TEXTURE_2D);
+
+    // Blit the ray-traced scene's per-pixel depth into the depth buffer so
+    // particles get occluded by blocks. Clear to far first: sky pixels carry
+    // no solid surface, so debris in front of the sky stays visible.
+    // Two legacy-GL pitfalls: depth is only written while the depth test is
+    // ENABLED (blit with GL_ALWAYS so every pixel passes), and glDrawPixels
+    // also paints the current raster color into the color buffer, so color
+    // writes must be masked off or the whole window gets overdrawn white.
+    glClearDepth(1.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glPixelZoom((float)WIN_W / rt_width(), (float)WIN_H / rt_height());
+    glRasterPos2i(0, 0);
+    glDrawPixels(rt_width(), rt_height(), GL_DEPTH_COMPONENT, GL_FLOAT,
+                 rt_depth());
+    glPixelZoom(1.f, 1.f);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+
+    // camera matrices for the particle cubes
+    glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
+    glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
+    glDepthFunc(GL_LESS);
+
+    const ParticleLight L = particleLight(g_dayTime);
+    // opaque pass (per-particle sun shadow: raycast toward the sun)
+    glDisable(GL_BLEND);
+    for (int k = 0; k < cnt; ++k) {
+        const Particle& pt = p[idx[k]];
+        if (pt.emissive) continue;
+        float shadow = 1.f;
+        if (L.sunI > 0.02f) {
+            Pick pk;
+            float3 o = pt.pos + L.sunDir * 0.1f + f3(0, 0.05f, 0);
+            if (worldRaycast(g_world, o, L.sunDir, 64.f, pk)) shadow = 0.f;
+        }
+        drawParticleCube(pt, pt.color, L, shadow, true);
+    }
+    // additive glow pass (emissive debris from MAT_LIGHT voxels)
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    for (int k = 0; k < cnt; ++k) {
+        const Particle& pt = p[idx[k]];
+        if (!pt.emissive) continue;
+        drawParticleCube(pt, fmin3(pt.color * 1.35f, f3(1, 1, 1)), L, 1.f, false);
+    }
+    glPopAttrib(); // restores blend enable/func + depth/texture/current state
 }
 
 // small cross at screen center, always drawn with color inversion
@@ -948,6 +1201,7 @@ int main() {
                     g_player.vel.y = 7.6f;
             }
             playerStep(g_player, g_world, dt);
+            g_particles.update(g_world, dt);
         }
 
         // stream the render window along with the player (all three axes)
@@ -1102,8 +1356,9 @@ int main() {
         cam.frame = g_accumFrame;
         if (!g_frozen) rt_render(cam);
 
-        // display: frame + voxel outline + HUD + UI overlay (+ crosshair)
+        // display: frame + break-debris + voxel outline + HUD + UI overlay
         blitFrame(rt_pixels());
+        drawParticles(cam);
         if (!uiAnyOverlayOpen()) {
             Pick pk;
             if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk))
