@@ -306,20 +306,20 @@ struct CloudProps {
     float noiseScale;
 };
 
-__device__ CloudProps cloudProps() {  // clear-weather (uWetness = 0) row
+__device__ CloudProps cloudProps(float density) {  // clear-weather row
     CloudProps cp;
     cp.altitude    = 38.f;
     cp.thickness   = 14.f;
     cp.coverage    = 1.0f;
-    cp.density     = 1.0f;
+    cp.density     = density;
     cp.sunlighting = 1.0f;
     cp.skylighting = 1.0f;
     cp.noiseScale  = 0.055f;          // their 4e-4 is planetary-scale
     return cp;
 }
 
-__device__ float3 cloudWind(float t) {
-    return f3(0.02f, 0.002f, 0.01f) * t;  // their vec3(2e-3,2e-4,1e-3)*time
+__device__ float3 cloudWind(float t, float speed) {
+    return f3(0.02f, 0.002f, 0.01f) * (t * speed);  // wind_speed multiplier
 }
 
 // Cornette-Shanks phase (their MiePhaseClouds lobes)
@@ -407,9 +407,10 @@ __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
 // volumetric march through the slab (cloud altitude is ABSOLUTE: ro.y is
 // converted with the window Y origin)
 __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
-                            float3 base, uint32_t& seed) {
+                            float3 base, uint32_t& seed, float density,
+                            float windSpeed) {
     float tA, tB;
-    CloudProps cp = cloudProps();
+    CloudProps cp = cloudProps(density);
     float hi = cp.altitude + cp.thickness;
     float roy = ro.y + s.originY; // absolute ray height
     if (fabsf(rd.y) < 1e-4f) {
@@ -423,7 +424,7 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
         tB = fminf(tB, 350.f);
         if (tA >= tB) return base;
     }
-    float3 wind = cloudWind(s.time);
+    float3 wind = cloudWind(s.time, windSpeed);
     const int STEPS = 16;
     float stepLen = (tB - tA) / STEPS;
     float jitter = rnd(seed);
@@ -459,7 +460,8 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
 }
 
 // planar cirrus layer at absolute y = 56 (their PlanarSample0, golden FBM)
-__device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d, float3 base) {
+__device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
+                             float3 base, float windSpeed) {
     if (fabsf(d.y) < 0.015f) return base;
     float t = (56.f - (ro.y + s.originY)) / d.y;
     if (t < 0.f || t > 800.f) return base;
@@ -469,7 +471,7 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d, float3 bas
     float dc = t * sqrtf(d.x * d.x + d.z * d.z);
     float warp = 1.f / (1.f + dc * 5e-4f);
     wp = f2(wp.x * warp, wp.y * warp);
-    float3 wind = cloudWind(s.time);
+    float3 wind = cloudWind(s.time, windSpeed);
     float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
     float localCov = vnoise2(f2(pos.x * 0.2f + 0.15f, pos.y * 0.2f + 0.15f));
 
@@ -503,11 +505,13 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d, float3 bas
     return base * (1.f - cov) + lightCol * (powder * cov);
 }
 
+// cloudQuality: 0 = none, 1 = planar, 2 = planar + volumetric
 __device__ float3 skyColor(const SkyParams& s, float3 ro, float3 d,
-                           uint32_t& seed, int detail) {
+                           uint32_t& seed, int cloudQuality,
+                           float density, float windSpeed) {
     float3 col = skyGradient(s, d);
-    col = flatClouds(s, ro, d, col);
-    if (detail) col = volClouds(s, ro, d, col, seed);
+    if (cloudQuality >= 1) col = flatClouds(s, ro, d, col, windSpeed);
+    if (cloudQuality >= 2) col = volClouds(s, ro, d, col, seed, density, windSpeed);
     return col;
 }
 
@@ -537,19 +541,35 @@ __device__ float3 featureAlbedo(uint8_t m) {
 }
 
 // ------------------------------------------------------------- path trace
+struct RenderOpts {
+    int   bounces;      // max path depth (>= 1)
+    int   shadows;      // 0/1 sun shadow rays
+    int   gi;           // 0/1 indirect ambient light
+    int   ao;           // 0/1 contact occlusion sampling
+    int   cloudQuality; // 0/1/2 (CQ_*)
+    float cloudDensity, windSpeed;
+};
+
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
-                            const SkyParams& sky, float3& oAlbedo,
-                            float3& oNormal) {
+                            const SkyParams& sky, const RenderOpts& opts,
+                            float3& oAlbedo, float3& oNormal) {
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
     bool first = true;
-    for (int b = 0; b < 7; ++b) {
+    const int maxB = opts.bounces > 0 ? opts.bounces : 1;
+    for (int b = 0; b <= maxB; ++b) {
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
-        if (b == 6) { L += T * skyColor(sky, ray.o, ray.d, seed, 0); break; }
+        if (b == maxB) {
+            L += T * skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
+            break;
+        }
         ray.d = sanitizeDir(ray.d);
         Hit hit;
         if (!traceScene(w, ray, hit)) {
-            L += T * skyColor(sky, ray.o, ray.d, seed, b <= 1 ? 1 : 0);
+            // volumetric clouds only for the first rays (cost control)
+            int cq = (b <= 1) ? opts.cloudQuality : 0;
+            L += T * skyColor(sky, ray.o, ray.d, seed, cq,
+                              opts.cloudDensity, opts.windSpeed);
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             break;
         }
@@ -619,13 +639,29 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         }
         float ndl = dot3(nl, sky.sunDir);
         if (ndl > 0.f && sky.sunI > 0.01f) {
-            Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
-            Hit sh;
-            if (!traceScene(w, sr, sh))
+            if (!opts.shadows) {
+                // no shadow rays: unoccluded sun light everywhere
                 L += T * albedo * sky.sunCol * (ndl * sky.sunI);
+            } else {
+                Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
+                Hit sh;
+                if (!traceScene(w, sr, sh))
+                    L += T * albedo * sky.sunCol * (ndl * sky.sunI);
+            }
         }
         float3 amb = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f),
                            sky.daylight);
+        if (!opts.gi) amb = amb * 0.15f; // no indirect light: faint floor
+        if (opts.ao) {
+            // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius
+            float occ = 0.f;
+            for (int k = 0; k < 4; ++k) {
+                Ray sr{ hit.pos + nl * 1e-3f, cosineDir(nl, seed) };
+                Hit sh;
+                if (traceScene(w, sr, sh) && sh.t < 1.5f) occ += 0.25f;
+            }
+            amb = amb * (1.f - occ * 0.8f);
+        }
         L += T * albedo * amb;
         T = T * albedo;
         ray.d = cosineDir(nl, seed);
@@ -639,11 +675,54 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     return L;
 }
 
-__device__ inline float3 tonemap(float3 c, float exposure, float contrast) {
+// RRT + ODT fit applied per component (shared by ACES and AgX)
+__device__ inline float3 smoothRRT(float3 x) {
+    return f3(
+        (x.x * (x.x + 0.0245786f) - 0.000090537f) /
+        (x.x * (0.983729f * x.x + 0.4329510f) + 0.238081f),
+        (x.y * (x.y + 0.0245786f) - 0.000090537f) /
+        (x.y * (0.983729f * x.y + 0.4329510f) + 0.238081f),
+        (x.z * (x.z + 0.0245786f) - 0.000090537f) /
+        (x.z * (0.983729f * x.z + 0.4329510f) + 0.238081f));
+}
+
+// ACES filmic fit (AcademyFit from shader/post/tonemap_aces.glsl)
+__device__ inline float3 tonemapAces(float3 c, float exposure) {
+    c = fmin3(c * (exposure * 1.4f), f3(48.f, 48.f, 48.f));
+    // ACES (AP0) -> AP1
+    float r = 1.0498110175f * c.x - 0.4959030231f * c.y;
+    float g = 1.3733130458f * c.y;
+    float b = -0.0000974845f * c.x + 0.0982400361f * c.y + 0.9912520182f * c.z;
+    float3 a = smoothRRT(f3(r, g, b));
+    // desaturation toward luminance (0.93)
+    float lum = 0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z;
+    a = lerp3(f3(lum, lum, lum), a, 0.93f);
+    return f3(powf(a.x, 1.f / 2.2f), powf(a.y, 1.f / 2.2f), powf(a.z, 1.f / 2.2f));
+}
+
+// AgX minimal look (from shader/post/tonemap_agx.glsl)
+__device__ inline float3 tonemapAgx(float3 c, float exposure) {
+    c = fmax3(c * exposure, f3(0.f, 0.f, 0.f));
     c = fmin3(c, f3(48.f, 48.f, 48.f));
-    float3 t = f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
-                  powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
-                  powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
+    float r = 0.842479f * c.x + 0.078328f * c.y + 0.008922f * c.z;
+    float g = 0.042516f * c.x + 0.878968f * c.y + 0.065161f * c.z;
+    float b = 0.005125f * c.x + 0.042754f * c.y + 0.925917f * c.z;
+    float3 m = smoothRRT(f3(r, g, b));
+    return f3(powf(m.x, 2.2f), powf(m.y, 2.2f), powf(m.z, 2.2f));
+}
+
+// curve: 0 reinhard (original), 1 aces, 2 agx. Output is display (sRGB) space.
+__device__ inline float3 tonemap(float3 c, float exposure, float contrast,
+                                 int curve) {
+    c = fmin3(c, f3(48.f, 48.f, 48.f));
+    float3 t;
+    if (curve == 1)      t = tonemapAces(c, exposure);
+    else if (curve == 2) t = tonemapAgx(c, exposure);
+    else {
+        t = f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
+               powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
+               powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
+    }
     // contrast > 1 deepens shadows (shadow strength), < 1 lifts them
     return f3(powf(t.x, contrast), powf(t.y, contrast), powf(t.z, contrast));
 }
@@ -661,8 +740,25 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
     sky.originY = cam.originY;
     sky.originZ = cam.originZ;
 
-    uint32_t base = (uint32_t)(py * cam.width + px) * 747796405u +
-                    cam.frame * 2891336453u + 277803737u;
+    RenderOpts opts;
+    opts.bounces      = cam.bounces;
+    opts.shadows      = cam.shadows;
+    opts.gi           = cam.gi;
+    opts.ao           = cam.ao;
+    opts.cloudQuality = cam.cloudQuality;
+    opts.cloudDensity = cam.cloudDensity;
+    opts.windSpeed    = cam.windSpeed;
+
+    uint32_t base;
+    if (cam.rngSeed) {
+        // fixed seed: deterministic for a given (seed, frame, pixel)
+        base = cam.rngSeed * 747796405u +
+               (uint32_t)(py * cam.width + px) * 2654435761u +
+               cam.frame * 40503u + 277803737u;
+    } else {
+        base = (uint32_t)(py * cam.width + px) * 747796405u +
+               cam.frame * 2891336453u + 277803737u;
+    }
     float3 Lsum = f3(0, 0, 0), Asum = f3(0, 0, 0), Nsum = f3(0, 0, 0);
     for (int s = 0; s < spp; ++s) {
         uint32_t seed = base + s * 2246822519u;
@@ -672,7 +768,7 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
         float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
         Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
         float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0);
-        Lsum += tracePath(w, ray, seed, sky, alb, nrm);
+        Lsum += tracePath(w, ray, seed, sky, opts, alb, nrm);
         Asum += alb;
         Nsum += nrm;
     }
@@ -689,15 +785,17 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
 // Zero normals (sky / unlit pixels) skip the normal term so that sky noise
 // (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
 __device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
-                                float3 a0, float3 a1) {
+                                float3 a0, float3 a1, float strength) {
+    float sc = 0.08f * strength;
     float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
-    float w = expf(-dot3(q0 - q1, q0 - q1) / (0.08f * 0.08f));
+    float w = expf(-dot3(q0 - q1, q0 - q1) / (sc * sc));
     float n0l = len3(n0), n1l = len3(n1);
     if (n0l > 1e-6f && n1l > 1e-6f)
         w *= expf(-(1.f - dot3(n0 / n0l, n1 / n1l)) * 40.f);
     else if (n0l > 1e-6f || n1l > 1e-6f)
         w *= 1e-4f; // sky/object boundary: keep the edge
-    w *= expf(-dot3(a0 - a1, a0 - a1) / (0.04f * 0.04f));
+    float sa = 0.04f * strength;
+    w *= expf(-dot3(a0 - a1, a0 - a1) / (sa * sa));
     return w;
 }
 
@@ -723,14 +821,15 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
             if (x < 0) x = 0; else if (x >= cam.width)  x = cam.width - 1;
             if (y < 0) y = 0; else if (y >= cam.height) y = cam.height - 1;
             int i = y * cam.width + x;
-            float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i]);
+            float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
+                              cam.denoiseStrength);
             sum += src[i] * w;
             wt += w;
         }
     }
     float3 out = sum / wt;
     if (fb) {
-        float3 tc = tonemap(out, cam.exposure, cam.contrast);
+        float3 tc = tonemap(out, cam.exposure, cam.contrast, cam.tonemapCurve);
         fb[idx] = make_uchar4((unsigned char)(clampf(tc.x, 0, 1) * 255.f),
                               (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
                               (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
@@ -863,17 +962,29 @@ void rt_render(const CamParams& cam) {
     dim3 block(16, 16);
     dim3 grid((g_w + 15) / 16, (g_h + 15) / 16);
     renderKernel<<<grid, block>>>(cam, w, g_accum, g_albedo, g_normal);
-    if (cam.denoise) {
-        // ATrous denoise: 4 progressive iterations (ping-pong), final writes fb
-        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal, g_scrA, nullptr, 1);
-        denoiseKernel<<<grid, block>>>(cam, g_scrA, g_albedo, g_normal, g_scrB, nullptr, 2);
-        denoiseKernel<<<grid, block>>>(cam, g_scrB, g_albedo, g_normal, g_scrA, nullptr, 4);
-        denoiseKernel<<<grid, block>>>(cam, g_scrA, g_albedo, g_normal, nullptr, g_fb, 8);
-    } else {
-        // no denoiser: dilation 0 collapses every tap to the center pixel,
-        // so this is just a tonemap of the raw accumulated buffer
-        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal, nullptr, g_fb, 0);
+    // ATrous denoise: denoise_radius progressive iterations (ping-pong),
+    // final writes fb. dilation 0 collapses every tap to the center pixel,
+    // so denoiseRadius 0 is just a tonemap of the raw accumulated buffer.
+    int iters = cam.denoise ? cam.denoiseRadius : 0;
+    if (iters < 0) iters = 0;
+    if (iters > 4) iters = 4;
+    const int dils[4] = { 1, 2, 4, 8 };
+    float3* src = g_accum;
+    float3* pingA = g_scrA;
+    float3* pingB = g_scrB;
+    for (int i = 0; i < iters; ++i) {
+        bool last = (i == iters - 1);
+        denoiseKernel<<<grid, block>>>(cam, src, g_albedo, g_normal,
+                                       last ? nullptr : pingA,
+                                       last ? g_fb : nullptr, dils[i]);
+        if (!last) {
+            src = pingA;
+            float3* tmp = pingA; pingA = pingB; pingB = tmp;
+        }
     }
+    if (iters == 0)
+        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal,
+                                       nullptr, g_fb, 0);
     cudaMemcpy(g_hostfb, g_fb, (size_t)g_w * g_h * sizeof(uchar4),
                cudaMemcpyDeviceToHost);
 }

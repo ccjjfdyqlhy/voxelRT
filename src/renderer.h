@@ -120,6 +120,18 @@ struct CamParams {
     int    width, height;
     int    spp = 1;   // paths per pixel per frame (averaged before blending)
     int    denoise = 1; // 0/1 ATrous edge-aware denoise before tonemap
+    // ---- quality options (Renderer tab)
+    int    bounces = 6;      // max path bounce depth (>= 1)
+    int    shadows = 1;      // 0/1 sun shadow rays
+    int    gi = 1;           // 0/1 indirect ambient light
+    int    ao = 0;           // 0/1 contact occlusion sampling
+    int    cloudQuality = 2; // 0 off / 1 planar / 2 volumetric (CQ_*)
+    float  cloudDensity = 1.f; // cloud density multiplier
+    float  windSpeed = 1.f;    // cloud wind speed multiplier
+    int    tonemapCurve = 0; // 0 reinhard / 1 aces / 2 agx (TM_*)
+    float  denoiseStrength = 1.f; // ATrous edge sigma scale
+    int    denoiseRadius = 4;     // ATrous iterations (0..4)
+    unsigned rngSeed = 0;    // 0 = animated per-frame seed, else fixed
     unsigned frame;   // temporal accumulation index (1 = first sample)
 };
 

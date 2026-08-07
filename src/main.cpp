@@ -51,9 +51,6 @@ namespace {
 constexpr int WIN_W = 1280;
 constexpr int WIN_H = 720;
 constexpr float PICK_DIST = 7.f;
-// burst phase: true accumulation over the first samples after a camera reset
-// (the burst length is configurable; see config render_burst)
-constexpr unsigned CONVERGED_SAMPLES = 2048;
 
 // ------------------------------------------------------------------ globals
 Display*   g_dpy = nullptr;
@@ -81,6 +78,11 @@ bool     g_frozen = false;   // converged + time paused: stop re-rendering
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
 float    g_appliedTrace = -1.f;
+// cap for the RNG frame sequence. It must stay independent of max_accum_frames:
+// the frame index drives the per-pixel RNG seed, so a frozen frame would make
+// every continued frame re-sample the SAME noise pattern, which an EMA then
+// blends toward -> noise suddenly grows once accumulation stops.
+constexpr unsigned FRAME_CAP = 1u << 22;
 float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
 float    g_zoomLevel = 0.22f; // zoom depth, wheel-adjustable while zooming
 float    g_prevEffFov = -1.f;
@@ -93,6 +95,10 @@ float    g_prevContrast = -1.f;
 bool     g_prevTimeFlowing = true;
 int      g_prevSpp = -1, g_prevDenoise = -1, g_prevTemporal = -1;
 int      g_prevBurst = -1, g_prevFreeze = -1;
+int      g_prevBounces = -1, g_prevShadows = -1, g_prevGi = -1, g_prevAo = -1;
+int      g_prevCloudQ = -1, g_prevTonemap = -1, g_prevDenoiseR = -1;
+float    g_prevCloudDensity = -1.f, g_prevWind = -1.f, g_prevDenoiseS = -1.f;
+float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
 double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 
@@ -789,8 +795,19 @@ void renderMenuFrame() {
     cam.width = rt_width(); cam.height = rt_height();
     cam.spp = 1;
     cam.denoise = g_cfg.renderDenoise;
+    cam.bounces = g_cfg.renderBounces;
+    cam.shadows = g_cfg.shadowsEnabled;
+    cam.gi = g_cfg.giEnabled;
+    cam.ao = g_cfg.aoEnabled;
+    cam.cloudQuality = g_cfg.cloudQuality;
+    cam.cloudDensity = g_cfg.cloudDensity;
+    cam.windSpeed = g_cfg.windSpeed;
+    cam.tonemapCurve = g_cfg.tonemapCurve;
+    cam.denoiseStrength = g_cfg.denoiseStrength;
+    cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.rngSeed = g_cfg.rngSeed;
     cam.frame = g_menuAccum;
-    if (g_menuAccum < 4000) g_menuAccum++;
+    if (g_menuAccum < FRAME_CAP) g_menuAccum++; // keep RNG patterns fresh
     rt_render(cam);
 }
 
@@ -975,7 +992,18 @@ int main() {
              g_cfg.renderDenoise != g_prevDenoise ||
              g_cfg.renderTemporal != g_prevTemporal ||
              g_cfg.renderBurst != g_prevBurst ||
-             g_cfg.renderFreeze != g_prevFreeze)) {
+             g_cfg.renderFreeze != g_prevFreeze ||
+             g_cfg.renderBounces != g_prevBounces ||
+             g_cfg.shadowsEnabled != g_prevShadows ||
+             g_cfg.giEnabled != g_prevGi ||
+             g_cfg.aoEnabled != g_prevAo ||
+             g_cfg.cloudQuality != g_prevCloudQ ||
+             fabsf(g_cfg.cloudDensity - g_prevCloudDensity) > 1e-4f ||
+             fabsf(g_cfg.windSpeed - g_prevWind) > 1e-4f ||
+             g_cfg.tonemapCurve != g_prevTonemap ||
+             fabsf(g_cfg.denoiseStrength - g_prevDenoiseS) > 1e-4f ||
+             g_cfg.denoiseRadius != g_prevDenoiseR ||
+             fabsf(g_cfg.maxAccumFrames - g_prevMaxAccum) > 1e-4f)) {
             g_accumSamples = 0;
             g_frozen = false;
             g_needReset = true;
@@ -988,34 +1016,52 @@ int main() {
         g_prevTemporal = g_cfg.renderTemporal;
         g_prevBurst = g_cfg.renderBurst;
         g_prevFreeze = g_cfg.renderFreeze;
+        g_prevBounces = g_cfg.renderBounces;
+        g_prevShadows = g_cfg.shadowsEnabled;
+        g_prevGi = g_cfg.giEnabled;
+        g_prevAo = g_cfg.aoEnabled;
+        g_prevCloudQ = g_cfg.cloudQuality;
+        g_prevCloudDensity = g_cfg.cloudDensity;
+        g_prevWind = g_cfg.windSpeed;
+        g_prevTonemap = g_cfg.tonemapCurve;
+        g_prevDenoiseS = g_cfg.denoiseStrength;
+        g_prevDenoiseR = g_cfg.denoiseRadius;
+        g_prevMaxAccum = g_cfg.maxAccumFrames;
         bool moved = g_needReset || len3(eye - g_prevEye) > 1e-5f ||
                      len3(cfwd - g_prevFwd) > 1e-5f;
         g_prevEye = eye; g_prevFwd = cfwd;
         if (moved) { g_accumSamples = 0; g_frozen = false; }
 
         float blend;
+        // max_accum_frames caps the effective SAMPLE count; once reached the
+        // true accumulation stops so the image keeps the 230-frame look. The
+        // RNG frame sequence grows independently (FRAME_CAP) so any continued
+        // rendering (time flowing / freeze off) always samples NEW patterns
+        // instead of re-blending the same one into noise.
+        const unsigned maxAccum = (unsigned)g_cfg.maxAccumFrames > 0
+                                      ? (unsigned)g_cfg.maxAccumFrames : 1u;
         if (moved) {
             g_accumFrame = 1;
             g_needReset = false;
-            g_accumSamples += spp;
+            if (g_accumSamples < maxAccum) g_accumSamples += spp;
             blend = 1.f;
         } else if (g_cfg.renderTemporal == TEMP_CLASSIC) {
             // original behaviour: EMA while time flows, 1/N when paused
-            if (g_accumFrame < 4000) g_accumFrame++;
-            g_accumSamples += spp;
+            if (g_accumFrame < FRAME_CAP) g_accumFrame++;
+            if (g_accumSamples < maxAccum) g_accumSamples += spp;
             if (g_cfg.timeSpeed > 0.01f) blend = 0.12f;
             else blend = 1.f / (float)g_accumFrame;
         } else {
-            if (g_accumFrame < 4000) g_accumFrame++;
-            g_accumSamples += spp;
-            if (g_accumSamples > 1u << 20) g_accumSamples = 1u << 20; // clamp
+            if (g_accumFrame < FRAME_CAP) g_accumFrame++;
+            if (g_accumSamples < maxAccum) g_accumSamples += spp;
             if (g_cfg.timeSpeed > 0.01f) {
                 bool burst = g_cfg.renderBurst > 0 &&
                              g_accumSamples < (unsigned)g_cfg.renderBurst;
                 blend = burst ? (float)spp / (float)g_accumSamples
                               : 0.05f; // EMA tracks the slowly moving sun
             } else {
-                if (g_cfg.renderFreeze && g_accumSamples >= CONVERGED_SAMPLES) {
+                // accumulate truly until the cap, then freeze once converged
+                if (g_cfg.renderFreeze && g_accumSamples >= maxAccum) {
                     g_frozen = true;
                     blend = 1.f; // irrelevant: frame is frozen below
                 } else {
@@ -1042,6 +1088,17 @@ int main() {
         cam.width = rt_width(); cam.height = rt_height();
         cam.spp = spp;
         cam.denoise = g_cfg.renderDenoise;
+        cam.bounces = g_cfg.renderBounces;
+        cam.shadows = g_cfg.shadowsEnabled;
+        cam.gi = g_cfg.giEnabled;
+        cam.ao = g_cfg.aoEnabled;
+        cam.cloudQuality = g_cfg.cloudQuality;
+        cam.cloudDensity = g_cfg.cloudDensity;
+        cam.windSpeed = g_cfg.windSpeed;
+        cam.tonemapCurve = g_cfg.tonemapCurve;
+        cam.denoiseStrength = g_cfg.denoiseStrength;
+        cam.denoiseRadius = g_cfg.denoiseRadius;
+        cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         if (!g_frozen) rt_render(cam);
 

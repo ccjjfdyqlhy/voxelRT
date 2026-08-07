@@ -35,15 +35,29 @@ const PresetDef PRESETS[RP_CUSTOM] = {
 };
 
 void setDefaults() {
+    // ---- Graphics
     g_cfg.fov = 70.f;
     g_cfg.brightness = 1.0f;
     g_cfg.contrast = 1.0f;
     g_cfg.renderScale = 1.0f;
-    g_cfg.renderDistChunks = 32.f;
-    g_cfg.traceDist = 256.f;
+    g_cfg.renderDistChunks = 32.f; // render window (chunks)
     g_cfg.cursorThickness = 2.0f;
     g_cfg.timeSpeed = 4.0f;
+    // ---- Renderer
     renderPresetApply(RP_HIGH); // sets all render options to the default preset
+    g_cfg.traceDist = 256.f;
+    g_cfg.renderBounces = 6;    // matches the original 7-step path loop
+    g_cfg.shadowsEnabled = 1;
+    g_cfg.giEnabled = 1;
+    g_cfg.aoEnabled = 0;        // off by default: new effect
+    g_cfg.cloudQuality = CQ_VOLUME; // original behaviour
+    g_cfg.cloudDensity = 1.0f;
+    g_cfg.windSpeed = 1.0f;
+    g_cfg.tonemapCurve = TM_REINHARD; // original tonemap
+    g_cfg.denoiseStrength = 1.0f;
+    g_cfg.denoiseRadius = 4;    // original: 4 ATrous iterations
+    g_cfg.rngSeed = 0;          // 0 = animated per-frame seed
+    g_cfg.maxAccumFrames = 230.f; // empirical sweet spot: noise grows past 230
     g_cfg.bind[ACT_FORWARD]   = XK_w;
     g_cfg.bind[ACT_BACK]      = XK_s;
     g_cfg.bind[ACT_LEFT]      = XK_a;
@@ -59,20 +73,34 @@ void setDefaults() {
 }
 
 void applyPair(const char* k, double v) {
+    // ---- Graphics
     if (!strcmp(k, "fov"))               g_cfg.fov = (float)v;
     else if (!strcmp(k, "brightness"))   g_cfg.brightness = (float)v;
     else if (!strcmp(k, "contrast"))     g_cfg.contrast = (float)v;
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
     else if (!strcmp(k, "render_distance")) g_cfg.renderDistChunks = (float)v;
-    else if (!strcmp(k, "trace_distance"))  g_cfg.traceDist = (float)v;
     else if (!strcmp(k, "cursor_thickness")) g_cfg.cursorThickness = (float)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
+    // ---- Renderer
+    else if (!strcmp(k, "render_preset"))  g_cfg.renderPreset = (int)v;
     else if (!strcmp(k, "render_samples")) g_cfg.renderSamples = (int)v;
-    else if (!strcmp(k, "render_denoise")) g_cfg.renderDenoise = (int)v;
+    else if (!strcmp(k, "trace_distance"))  g_cfg.traceDist = (float)v;
+    else if (!strcmp(k, "render_bounces")) g_cfg.renderBounces = (int)v;
+    else if (!strcmp(k, "shadows_enabled")) g_cfg.shadowsEnabled = (int)v;
+    else if (!strcmp(k, "gi_enabled"))      g_cfg.giEnabled = (int)v;
+    else if (!strcmp(k, "ao_enabled"))      g_cfg.aoEnabled = (int)v;
+    else if (!strcmp(k, "cloud_quality"))   g_cfg.cloudQuality = (int)v;
+    else if (!strcmp(k, "cloud_density"))   g_cfg.cloudDensity = (float)v;
+    else if (!strcmp(k, "wind_speed"))      g_cfg.windSpeed = (float)v;
+    else if (!strcmp(k, "tonemap_curve"))   g_cfg.tonemapCurve = (int)v;
+    else if (!strcmp(k, "denoise_strength")) g_cfg.denoiseStrength = (float)v;
+    else if (!strcmp(k, "denoise_radius"))  g_cfg.denoiseRadius = (int)v;
+    else if (!strcmp(k, "rng_seed"))        g_cfg.rngSeed = (unsigned)v;
+    else if (!strcmp(k, "max_accum_frames")) g_cfg.maxAccumFrames = (float)v;
     else if (!strcmp(k, "render_temporal")) g_cfg.renderTemporal = (int)v;
+    else if (!strcmp(k, "render_denoise")) g_cfg.renderDenoise = (int)v;
     else if (!strcmp(k, "render_burst"))   g_cfg.renderBurst = (int)v;
     else if (!strcmp(k, "render_freeze"))  g_cfg.renderFreeze = (int)v;
-    else if (!strcmp(k, "render_preset"))  g_cfg.renderPreset = (int)v;
     else {
         for (int i = 0; i < ACT_COUNT; ++i)
             if (!strcmp(k, BIND_KEYS[i])) { g_cfg.bind[i] = (int)v; return; }
@@ -101,16 +129,30 @@ void config_load() {
 void config_save() {
     FILE* f = fopen(CONFIG_FILE, "w");
     if (!f) return;
+    // ---- Graphics
     fprintf(f, "fov %.2f\n", g_cfg.fov);
     fprintf(f, "brightness %.3f\n", g_cfg.brightness);
     fprintf(f, "contrast %.3f\n", g_cfg.contrast);
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
-    fprintf(f, "trace_distance %.1f\n", g_cfg.traceDist);
     fprintf(f, "cursor_thickness %.2f\n", g_cfg.cursorThickness);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
+    // ---- Renderer
     fprintf(f, "render_preset %d\n", g_cfg.renderPreset);
     fprintf(f, "render_samples %d\n", g_cfg.renderSamples);
+    fprintf(f, "trace_distance %.1f\n", g_cfg.traceDist);
+    fprintf(f, "render_bounces %d\n", g_cfg.renderBounces);
+    fprintf(f, "shadows_enabled %d\n", g_cfg.shadowsEnabled);
+    fprintf(f, "gi_enabled %d\n", g_cfg.giEnabled);
+    fprintf(f, "ao_enabled %d\n", g_cfg.aoEnabled);
+    fprintf(f, "cloud_quality %d\n", g_cfg.cloudQuality);
+    fprintf(f, "cloud_density %.2f\n", g_cfg.cloudDensity);
+    fprintf(f, "wind_speed %.2f\n", g_cfg.windSpeed);
+    fprintf(f, "tonemap_curve %d\n", g_cfg.tonemapCurve);
+    fprintf(f, "denoise_strength %.2f\n", g_cfg.denoiseStrength);
+    fprintf(f, "denoise_radius %d\n", g_cfg.denoiseRadius);
+    fprintf(f, "rng_seed %u\n", g_cfg.rngSeed);
+    fprintf(f, "max_accum_frames %.0f\n", g_cfg.maxAccumFrames);
     fprintf(f, "render_denoise %d\n", g_cfg.renderDenoise);
     fprintf(f, "render_temporal %d\n", g_cfg.renderTemporal);
     fprintf(f, "render_burst %d\n", g_cfg.renderBurst);
@@ -148,5 +190,23 @@ const char* renderTemporalName(int t) {
         case TEMP_CLASSIC: return "CLASSIC";
         case TEMP_FAST:    return "FAST";
         default:           return "?";
+    }
+}
+
+const char* cloudQualityName(int q) {
+    switch (q) {
+        case CQ_OFF:    return "OFF";
+        case CQ_PLANAR: return "PLANAR";
+        case CQ_VOLUME: return "VOLUME";
+        default:        return "?";
+    }
+}
+
+const char* tonemapCurveName(int t) {
+    switch (t) {
+        case TM_REINHARD: return "REINHARD";
+        case TM_ACES:     return "ACES";
+        case TM_AGX:      return "AGX";
+        default:          return "?";
     }
 }
