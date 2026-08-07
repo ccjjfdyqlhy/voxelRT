@@ -6,14 +6,16 @@ procedurally generated world and arbitrary-precision coordinates.
 ## Features
 
 - **GPU path tracing** (CUDA) with temporal accumulation for progressive
-  noise-free images.
-- **Infinite world** along X/Z. Rendering, physics and picking work in
-  window-local float coordinates, so precision never degrades no matter how
-  far you travel; the *absolute* position is reconstructed exactly with GMP
-  arbitrary-precision arithmetic and shown in the HUD.
+  noise-free images, plus a built-in edge-aware ATrous denoiser.
+- **Infinite world along all three axes** (int64 block coordinates). Terrain
+  is generated for Y in [-128, 8192] with the horizon at Y = 1. Rendering,
+  physics and picking work in window-local float coordinates, so precision
+  never degrades no matter how far you travel; the *absolute* position is
+  reconstructed exactly with GMP arbitrary-precision arithmetic and shown in
+  the HUD (F3).
 - **Window-relative rendering**: the GPU only ever sees a sliding **cubic**
   window centered (with hysteresis) on the player — the render distance
-  (16–128 chunks = 128–1024 blocks) applies to all three axes, Y included.
+  (8–128 chunks = 64–1024 blocks) applies to all three axes, Y included.
   World buffers are sized at runtime and grow with the render distance, so
   the 128-chunk maximum only costs memory when actually selected.
 - **Two-level voxel model**: 1.0-unit large blocks with optional nested 8×8×8
@@ -23,7 +25,10 @@ procedurally generated world and arbitrary-precision coordinates.
   dielectrics: they refract view rays *and* transmit sunlight and lamp
   light, dimming/tinting shadows instead of blocking them.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
-  and moon, stars at night, and volumetric, wind-driven clouds.
+  and moon, stars at night, and wind-driven clouds — planar cirrus and a
+  volumetric slab, with three quality levels (off / planar / volumetric).
+- **Sandbox editing**: break and place large blocks, small blocks, and
+  resizable spheres; AABB physics with fly mode (double-tap jump).
 - **Break debris**: destroyed voxels burst into sun-lit particle cubes with
   real voxel collision (they fall, bounce and settle on whatever is below);
   light blocks scatter glowing embers. Debris is occluded correctly by the
@@ -34,14 +39,18 @@ procedurally generated world and arbitrary-precision coordinates.
 - **Infra hardware monitor** (OPTIONS → INFRA): per-GPU model and
   utilization, VRAM and RAM composition bars (other apps / VoxelRT / free),
   powered by NVML loaded with `dlopen` — no hard driver dependency.
-- **Sandbox editing**: break and place large blocks, small blocks, and
-  resizable spheres; AABB physics with fly mode.
-- **Persistence that grows linearly with exploration**: per-set chunk
-  snapshots plus an incremental edit journal.
+- **Multi-scene persistence**: create, rename, delete and open scenes from
+  the main menu (Continue resumes the last one). Saves grow linearly with
+  exploration: per-set chunk snapshots plus an incremental edit journal.
 - **Left-docked menus** with borderless translucent glass buttons (teal
   Continue/Resume, colourless otherwise, whitening on hover), rebindable
-  keys, and in-game options (FOV, brightness, render scale, render distance,
-  cursor thickness, day speed).
+  keys, and in-game options grouped in Graphics / Renderer / Infra / Keybind
+  tabs.
+- **Render pipeline options**: quality presets (Low…Ultra), paths-per-pixel,
+  trace distance, bounce depth, sun shadows, indirect GI, contact AO, cloud
+  density / wind, tonemap curve (Reinhard / ACES / AgX), denoiser strength
+  and radius, fixed RNG seed, temporal accumulation cap, and two temporal
+  filtering strategies (Classic EMA vs Fast burst + freeze).
 
 ## Building
 
@@ -93,33 +102,41 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | Right mouse | Place block / sphere |
 | `V` (hold) | Zoom (telescope); wheel adjusts zoom depth |
 | `Shift` + wheel | Sphere radius (when a sphere is selected) |
-| `ESC` | Pause menu / back |
+| `F3` | Toggle the info HUD (absolute coordinates, FPS, day time, play time) |
+| `ESC` | Pause menu / back (scenes → options → pause hierarchy) |
 
 ## World & persistence
 
 - **Terrain**: a flat zone around the spawn point, rolling hills outside —
   generated deterministically per chunk (hash noise over int64 lattice).
-- `config.cfg` — graphics options and key bindings, written on every change.
-- `saves/set_<x>_<y>_<z>.bin` — one snapshot per *set* (8×8×8 chunks =
-  64×64×64 blocks). Only visited chunks are stored, so saves grow linearly
-  with exploration.
-- `saves/journal.bin` — incremental journal of absolute-coordinate edits,
-  replayed on load; periodically compacted into the set files.
-- `saves/state.bin` — world clock, player position/velocity/view and hotbar.
+- **Scenes** live under `saves/<scene>/`:
+  - `meta.bin` — scene metadata (name, created / last opened, play time)
+  - `state.bin` — world clock, window origin + local player position,
+    velocity/view, hotbar
+  - `journal.bin` — incremental edit journal (absolute coordinates),
+    replayed on load; compacted into the set files when it grows large
+  - `set_<sx>_<sy>_<sz>.bin` — snapshot of one *set* (8×8×8 chunks =
+    64×64×64 blocks). Only visited chunks are stored, so saves grow linearly
+    with exploration.
+- `saves/last.txt` — the last opened scene, for the Continue button.
+- `config.cfg` — graphics / renderer / infra options and key bindings,
+  written on every change.
 
 ## Project layout
 
 ```
 src/                 game: main loop, world, physics, UI, renderer, config, savegame
-  renderer.cu        CUDA path tracer (voxel DDA, sub-grids, spheres, sky, clouds;
-                     multi-GPU split-frame)
+  main.cpp           app flow, X11 window, input, HUD, temporal filtering policy
+  renderer.cu        CUDA path tracer (voxel DDA, sub-grids, spheres, sky, clouds,
+                     tonemap, ATrous denoiser, multi-GPU split-frame)
   world.cpp          infinite chunked world + terrain generation + picking
   physics.cpp        AABB player physics (large + small blocks + spheres)
   particles.cpp      break-debris particles (voxel collision, GL overlay)
-  ui.cpp             hotbar, item catalog, pause/options, infra monitor, HUD
+  ui.cpp             hotbar, item catalog, menus/options, infra monitor, HUD
                      (legacy GL; left-docked glass-button menus)
   hwinfo.cpp         NVML (dlopen) + /proc hardware monitor for the Infra tab
-  savegame.cpp       per-set snapshots + incremental journal
+  savegame.cpp       per-set snapshots + incremental journal + scene management
+  config.cpp         config.cfg load/save, render presets, key bindings
   test_render.cpp    offline render test (PPM output, no X11)
 shader/              GLSL reference shaders for the pipeline implemented in CUDA
 tools/bake_font.py   bakes the LanaPixel TTF into src/lanapixel_font.h
@@ -128,20 +145,28 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
 
 ## Architecture notes
 
-- **Infinite coordinates**: the world extends without bounds in X/Z with
-  int64 block coordinates. `World` keeps a sparse chunk cache keyed by int64
-  chunk coords; the render window is recentered (by whole chunks) when the
-  player strays too far. Absolute position = window origin (int64, exact) +
-  local offset (float), summed exactly with GMP `mpf` at 256-bit precision.
+- **Infinite coordinates**: the world extends without bounds in all three
+  axes with int64 block coordinates. `World` keeps a sparse chunk cache keyed
+  by int64 chunk coords; the render window is recentered (by whole chunks)
+  when the player strays too far. Absolute position = window origin (int64,
+  exact) + local offset (float), summed exactly with GMP `mpf` at 256-bit
+  precision.
 - **Two-level DDA**: the GPU traces 1-unit large blocks with a 3D DDA; cells
   marked `MAT_SUBDIV` recurse into an 8×8×8 small-block grid traced at
   0.125-unit resolution, then analytic spheres are intersected.
 - **Temporal filtering**: camera/world motion triggers a hard reset
-  (blend = 1); flowing time uses a small EMA (blend = 0.12) so light changes
-  track smoothly without flicker; paused time accumulates truly (blend = 1/N).
+  (blend = 1); the Classic mode uses a small EMA while time flows (blend =
+  0.12) and true accumulation when paused (blend = 1/N); the Fast mode bursts
+  to convergence in a few frames, then uses a small EMA for the moving sun —
+  and can freeze the frame entirely once converged (zero noise, zero GPU
+  cost). `max_accum_frames` caps the effective sample count while the RNG
+  frame sequence grows independently so continued rendering never re-samples
+  the same noise pattern.
 - **Translucent shadow march**: the sun shadow ray steps through glass and
   acrylic surfaces, multiplying a per-crossing tint, and only opaque
   materials block the sun completely.
+- **ATrous denoiser**: edge-aware filtering driven by color, albedo and
+  normal feature buffers, applied before tonemapping.
 - **Multi-GPU**: the frame is split into horizontal bands (with an 8-row
   halo so the ATrous denoiser is seam-free); each device keeps a full world
   mirror, uploads are broadcast, and both bands render concurrently with
