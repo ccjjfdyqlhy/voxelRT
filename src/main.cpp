@@ -1,0 +1,818 @@
+// VoxelRT2 - voxel engine with CUDA path tracing.
+// Window/display: X11 + GLX (legacy GL blit of the ray-traced frame).
+//
+// Infinite world: the world extends without bounds along X/Z. The player
+// position is kept in window-local float coordinates (see world.h), so
+// rendering/physics precision never degrades; the ABSOLUTE position is
+// reconstructed exactly with GMP arbitrary-precision arithmetic
+// (window origin int64 + local offset) and shown in the top-left HUD,
+// together with the info that used to live in the window title.
+//
+// Controls (defaults; rebindable in ESC -> OPTIONS -> KEYBIND):
+//   WASD move, Space jump, Shift sprint, F fly, E item catalog, X clear slot
+//   1..9 / wheel select hotbar slot, LMB break, RMB place
+//   ESC: pause menu (resume / options / save & quit)
+//
+// Persistence:
+//   config.cfg        - graphics options + keybinds (saved on every change)
+//   saves/set_*       - per-set chunk snapshots (grow linearly with exploration)
+//   saves/journal.bin - incremental edit journal
+//   saves/state.bin   - world/player state
+
+#include <X11/Xlib.h>
+#include <X11/keysym.h>
+#include <GL/gl.h>
+#include <GL/glx.h>
+
+#include <gmpxx.h>
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "renderer.h"
+#include "world.h"
+#include "physics.h"
+#include "ui.h"
+#include "config.h"
+#include "savegame.h"
+
+namespace {
+
+constexpr int WIN_W = 1280;
+constexpr int WIN_H = 720;
+constexpr float PICK_DIST = 7.f;
+
+// ------------------------------------------------------------------ globals
+Display*   g_dpy = nullptr;
+Window     g_win = 0;
+GLXContext g_ctx = nullptr;
+Cursor     g_invisCursor = 0;
+Atom       g_wmDelete;
+bool       g_running = true;
+bool       g_grabbed = true;
+std::array<bool, 65536> g_keys{};
+
+World  g_world;
+Player g_player;
+
+unsigned g_accumFrame = 1;
+bool     g_needReset  = true;
+float    g_appliedScale = -1.f;
+float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
+float    g_zoomLevel = 0.22f; // zoom depth, wheel-adjustable while zooming
+float    g_prevEffFov = -1.f;
+double   g_dayTime = 210.0;   // world clock (s); 600 s per full day at 1X
+double   g_playSeconds = 0.0; // total time this world has been open
+float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
+float3   g_prevEye { 0, 0, 0 }, g_prevFwd { 0, 0, 0 };
+
+WorldState collectState() {
+    WorldState ws{};
+    ws.playSeconds = g_playSeconds;
+    ws.dayTime = g_dayTime;
+    ws.winCX = g_world.winCX; ws.winCZ = g_world.winCZ;
+    ws.px = g_player.pos.x; ws.py = g_player.pos.y; ws.pz = g_player.pos.z;
+    ws.vx = g_player.vel.x; ws.vy = g_player.vel.y; ws.vz = g_player.vel.z;
+    ws.yaw = g_player.yaw; ws.pitch = g_player.pitch;
+    ws.fly = g_player.fly ? 1 : 0;
+    ws.onGround = g_player.onGround ? 1 : 0;
+    Item slots[9];
+    uiGetSlots(slots);
+    for (int i = 0; i < 9; ++i) {
+        ws.slotMat[i] = slots[i].mat;
+        ws.slotShape[i] = (uint8_t)slots[i].shape;
+    }
+    ws.selected = (uint8_t)uiSelectedSlot();
+    ws.sphereRadius = g_sphereRadius;
+    ws.zoomLevel = g_zoomLevel;
+    return ws;
+}
+
+void applyState(const WorldState& ws) {
+    g_playSeconds = ws.playSeconds;
+    g_dayTime = ws.dayTime;
+    g_world.winCX = ws.winCX; g_world.winCZ = ws.winCZ;
+    g_player.pos = f3(ws.px, ws.py, ws.pz);
+    g_player.vel = f3(ws.vx, ws.vy, ws.vz);
+    g_player.yaw = ws.yaw;
+    g_player.pitch = clampf(ws.pitch, -1.55f, 1.55f);
+    g_player.fly = ws.fly != 0;
+    g_player.onGround = ws.onGround != 0;
+    Item slots[9];
+    for (int i = 0; i < 9; ++i) {
+        slots[i].mat = ws.slotMat[i];
+        slots[i].shape = ws.slotShape[i];
+    }
+    uiSetSlots(slots);
+    uiSelectSlot(ws.selected < 9 ? ws.selected : 0);
+    if (ws.sphereRadius >= 0.1f) g_sphereRadius = ws.sphereRadius;
+    if (ws.zoomLevel > 0.01f) g_zoomLevel = ws.zoomLevel;
+}
+
+// ------------------------------------------------------------------ window
+bool createWindowGL() {
+    g_dpy = XOpenDisplay(nullptr);
+    if (!g_dpy) { fprintf(stderr, "cannot open X display\n"); return false; }
+    int screen = DefaultScreen(g_dpy);
+
+    int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
+    XVisualInfo* vi = glXChooseVisual(g_dpy, screen, attribs);
+    if (!vi) { fprintf(stderr, "glXChooseVisual failed\n"); return false; }
+
+    Colormap cmap = XCreateColormap(g_dpy, RootWindow(g_dpy, vi->screen),
+                                    vi->visual, AllocNone);
+    XSetWindowAttributes swa{};
+    swa.colormap = cmap;
+    swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask |
+                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
+                     StructureNotifyMask;
+    g_win = XCreateWindow(g_dpy, RootWindow(g_dpy, vi->screen), 100, 100,
+                          WIN_W, WIN_H, 0, vi->depth, InputOutput, vi->visual,
+                          CWColormap | CWEventMask, &swa);
+    XStoreName(g_dpy, g_win, "VoxelRT2"); // static title: info lives in the HUD
+
+    XSizeHints hints{};
+    hints.flags = PMinSize | PMaxSize;
+    hints.min_width = hints.max_width = WIN_W;
+    hints.min_height = hints.max_height = WIN_H;
+    XSetWMNormalHints(g_dpy, g_win, &hints);
+
+    g_wmDelete = XInternAtom(g_dpy, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(g_dpy, g_win, &g_wmDelete, 1);
+
+    g_ctx = glXCreateContext(g_dpy, vi, nullptr, GL_TRUE);
+    if (!g_ctx) { fprintf(stderr, "glXCreateContext failed\n"); return false; }
+    glXMakeCurrent(g_dpy, g_win, g_ctx);
+    XMapWindow(g_dpy, g_win);
+
+    Pixmap empty = XCreatePixmap(g_dpy, g_win, 1, 1, 1);
+    XColor black{};
+    g_invisCursor = XCreatePixmapCursor(g_dpy, empty, empty, &black, &black, 0, 0);
+    XFreePixmap(g_dpy, empty);
+    XFlush(g_dpy);
+    return true;
+}
+
+void destroyWindowGL() {
+    if (g_dpy) {
+        XUngrabPointer(g_dpy, CurrentTime);
+        if (g_ctx) { glXMakeCurrent(g_dpy, None, nullptr); glXDestroyContext(g_dpy, g_ctx); }
+        if (g_win) XDestroyWindow(g_dpy, g_win);
+        XCloseDisplay(g_dpy);
+        g_dpy = nullptr; g_win = 0; g_ctx = nullptr;
+    }
+}
+
+// keep the pointer grab in sync with UI overlay state (called every frame)
+void ensureGrabState() {
+    bool wantFree = uiAnyOverlayOpen();
+    if (wantFree == !g_grabbed) return; // already in the right state
+    if (wantFree) {
+        XUngrabPointer(g_dpy, CurrentTime);
+        XUndefineCursor(g_dpy, g_win);
+        g_grabbed = false;
+        Window root, child; int rx, ry, wx, wy; unsigned mask;
+        XQueryPointer(g_dpy, g_win, &root, &child, &rx, &ry, &wx, &wy, &mask);
+        uiSetMouse(wx, wy);
+    } else {
+        XDefineCursor(g_dpy, g_win, g_invisCursor);
+        XGrabPointer(g_dpy, g_win, True,
+                     PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
+                     GrabModeAsync, GrabModeAsync, g_win, g_invisCursor, CurrentTime);
+        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, WIN_W / 2, WIN_H / 2);
+        g_grabbed = true;
+    }
+    XFlush(g_dpy);
+}
+
+// ------------------------------------------------------------------ streaming
+// Re-center the render window when the player strays too far from its
+// center. All coordinates shift by whole chunks, which is exact in float.
+void maybeRecenter() {
+    int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+    int64_t absBZ = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
+    int64_t pcx = absBX >= 0 ? absBX / CHUNK : -(((-absBX) + CHUNK - 1) / CHUNK);
+    int64_t pcz = absBZ >= 0 ? absBZ / CHUNK : -(((-absBZ) + CHUNK - 1) / CHUNK);
+    if (pcx >= g_world.winCX + 8 && pcx < g_world.winCX + CHUNKS_X - 8 &&
+        pcz >= g_world.winCZ + 8 && pcz < g_world.winCZ + CHUNKS_Z - 8)
+        return; // still comfortably inside
+    int64_t ncx = pcx - CHUNKS_X / 2, ncz = pcz - CHUNKS_Z / 2;
+    float sx = (float)((ncx - g_world.winCX) * CHUNK);
+    float sz = (float)((ncz - g_world.winCZ) * CHUNK);
+    g_player.pos.x -= sx;
+    g_player.pos.z -= sz;
+    g_prevEye.x -= sx;
+    g_prevEye.z -= sz; // no accumulation reset: the scene is identical
+    g_world.winCX = ncx;
+    g_world.winCZ = ncz;
+    g_world.windowDirty = true;
+    g_world.syncGPU();
+}
+
+// ------------------------------------------------------------------ HUD
+// Top-left overlay: absolute coordinates (GMP infinite precision) plus all
+// the info that used to be in the window title.
+void drawHud(int fps) {
+    // absolute position: window origin (int64, exact) + local offset (float,
+    // exactly representable in mpf) -> the sum is exact at ANY distance
+    static char l1[256], l2[192], l3[128], l4[128], l5[192];
+    static int tick = 0;
+    if ((tick++ & 7) == 0) { // refresh text ~8x/s, draw every frame
+        mpf_class ax = mpf_class((long)g_world.originBlockX()) +
+                       mpf_class(g_player.pos.x);
+        mpf_class ay = mpf_class(g_player.pos.y);
+        mpf_class az = mpf_class((long)g_world.originBlockZ()) +
+                       mpf_class(g_player.pos.z);
+        char sx[80], sy[80], sz[80];
+        gmp_snprintf(sx, sizeof(sx), "%.2Ff", ax.get_mpf_t());
+        gmp_snprintf(sy, sizeof(sy), "%.2Ff", ay.get_mpf_t());
+        gmp_snprintf(sz, sizeof(sz), "%.2Ff", az.get_mpf_t());
+        snprintf(l1, sizeof(l1), "XYZ %s / %s / %s", sx, sy, sz);
+
+        int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+        int64_t absBZ = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
+        int64_t pcx = absBX >= 0 ? absBX / CHUNK : -(((-absBX) + CHUNK - 1) / CHUNK);
+        int64_t pcz = absBZ >= 0 ? absBZ / CHUNK : -(((-absBZ) + CHUNK - 1) / CHUNK);
+        int64_t psy = (int64_t)floorf(g_player.pos.y) / CHUNK;
+        int64_t sx8 = pcx >= 0 ? pcx / SET_CHUNKS : -(((-pcx) + SET_CHUNKS - 1) / SET_CHUNKS);
+        int64_t sz8 = pcz >= 0 ? pcz / SET_CHUNKS : -(((-pcz) + SET_CHUNKS - 1) / SET_CHUNKS);
+        int64_t sy8 = psy >= 0 ? psy / SET_CHUNKS : -(((-psy) + SET_CHUNKS - 1) / SET_CHUNKS);
+        snprintf(l2, sizeof(l2), "Chunk %lld %lld %lld   Set %lld %lld %lld",
+                 (long long)pcx, (long long)psy, (long long)pcz,
+                 (long long)sx8, (long long)sy8, (long long)sz8);
+        snprintf(l3, sizeof(l3), "%d fps   accum %u   chunks %zu",
+                 fps, g_accumFrame, g_world.cache().size());
+
+        int mins = (int)(g_dayTime / 600.0 * 24.0 * 60.0) % (24 * 60);
+        int ph = (int)(g_playSeconds / 3600.0);
+        int pm = ((int)(g_playSeconds / 60.0)) % 60;
+        int ps = ((int)g_playSeconds) % 60;
+        snprintf(l4, sizeof(l4), "Day %02d:%02d   speed %dx   play %dh%02dm%02ds",
+                 mins / 60, mins % 60, (int)g_cfg.timeSpeed, ph, pm, ps);
+
+        const Item* sel = uiSelectedItem();
+        char extra[64] = "";
+        if (sel && sel->shape == SHAPE_SPHERE)
+            snprintf(extra, sizeof(extra), "   ball R %.2f (Shift+wheel)",
+                     g_sphereRadius);
+        snprintf(l5, sizeof(l5), "slot %d: %s%s   %s   [1-9]slot [E]items [ESC]menu",
+                 uiSelectedSlot() + 1, uiSelectedLabel(), extra,
+                 g_player.fly ? "FLY" : "WALK");
+    }
+
+    const char* lines[5] = { l1, l2, l3, l4, l5 };
+    const float scale = 1.0f;
+    const int lineH = uiHudLineH();
+    int maxW = 0;
+    for (const char* s : lines) {
+        int w = uiHudTextW(s, scale);
+        if (w > maxW) maxW = w;
+    }
+    const float x0 = 8.f;
+    const int topPad = 6;
+    float boxH = (float)(5 * lineH) + 10.f;
+    uiHudRect(x0 - 6.f, WIN_H - topPad - boxH, (float)maxW + 16.f, boxH,
+              0.f, 0.f, 0.f, 0.45f);
+    float y = WIN_H - topPad - lineH;
+    for (int i = 0; i < 5; ++i) {
+        uiHudText(x0, y, scale, lines[i]);
+        y -= (float)lineH;
+    }
+}
+
+// ------------------------------------------------------------------ editing
+void worldEdited() {
+    g_world.syncGPU();
+    g_needReset = true;
+}
+
+void doBreak() {
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    Pick pk;
+    if (!worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST, pk)) return;
+    bool changed = false;
+    if (pk.sphereIdx >= 0) {
+        SphereD obj = g_world.spheres[pk.sphereIdx];
+        changed = g_world.removeSphere(pk.sphereIdx);
+        if (changed) save_journal_sphere_remove(obj);
+    } else if (pk.isSmall) {
+        changed = g_world.setSmallLocal(pk.cx * 8 + pk.sx, pk.cy * 8 + pk.sy,
+                                        pk.cz * 8 + pk.sz, MAT_EMPTY);
+        if (changed)
+            save_journal_small(g_world.originBlockX() * 8 + pk.cx * 8 + pk.sx,
+                               pk.cy * 8 + pk.sy,
+                               g_world.originBlockZ() * 8 + pk.cz * 8 + pk.sz,
+                               MAT_EMPTY);
+    } else {
+        changed = g_world.setLargeLocal(pk.cx, pk.cy, pk.cz, MAT_EMPTY);
+        if (changed)
+            save_journal_large(g_world.originBlockX() + pk.cx, pk.cy,
+                               g_world.originBlockZ() + pk.cz, MAT_EMPTY);
+    }
+    if (changed) worldEdited();
+}
+
+void doPlace() {
+    const Item* item = uiSelectedItem();
+    if (!item) return;
+
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    float3 fwd = playerForward(g_player);
+    Pick pk;
+    if (!worldRaycast(g_world, eye, fwd, PICK_DIST, pk)) return;
+    float3 n = f3(pk.nx, pk.ny, pk.nz);
+    bool changed = false;
+
+    if (item->shape == SHAPE_SPHERE) {
+        float r = g_sphereRadius;
+        float3 c = f3(pk.px, pk.py, pk.pz) + n * (r + 0.05f);
+        double ax = g_world.originX() + c.x;
+        double az = g_world.originZ() + c.z;
+        SphereD s{ ax, (double)c.y, az, r, item->mat };
+        changed = g_world.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
+        if (changed) save_journal_sphere_add(s);
+    } else if (item->shape == SHAPE_LARGE) {
+        int tx, ty, tz;
+        if (pk.sphereIdx >= 0 || pk.isSmall) {
+            float3 p = f3(pk.px, pk.py, pk.pz) + n * 0.51f;
+            tx = (int)floorf(p.x); ty = (int)floorf(p.y); tz = (int)floorf(p.z);
+        } else {
+            tx = pk.cx + (int)lrintf(n.x);
+            ty = pk.cy + (int)lrintf(n.y);
+            tz = pk.cz + (int)lrintf(n.z);
+        }
+        if (ty >= 0 && ty < WORLD_H &&
+            g_world.largeAtLocal(tx, ty, tz) == MAT_EMPTY &&
+            !blockOverlapsPlayer(g_player, (float)tx, (float)ty, (float)tz,
+                                 tx + 1.f, ty + 1.f, tz + 1.f)) {
+            changed = g_world.setLargeLocal(tx, ty, tz, item->mat);
+            if (changed)
+                save_journal_large(g_world.originBlockX() + tx, ty,
+                                   g_world.originBlockZ() + tz, item->mat);
+        }
+    } else { // small block
+        float3 p = f3(pk.px, pk.py, pk.pz) + n * (SMALL_SIZE * 0.5f + 1e-3f);
+        int sx = (int)floorf(p.x * 8.f), sy = (int)floorf(p.y * 8.f),
+            sz = (int)floorf(p.z * 8.f);
+        if (sy >= 0 && sy < WORLD_H * 8 &&
+            g_world.voxelAtSmall(sx, sy, sz) == MAT_EMPTY &&
+            !blockOverlapsPlayer(g_player, sx * SMALL_SIZE, sy * SMALL_SIZE,
+                                 sz * SMALL_SIZE, (sx + 1) * SMALL_SIZE,
+                                 (sy + 1) * SMALL_SIZE, (sz + 1) * SMALL_SIZE)) {
+            changed = g_world.setSmallLocal(sx, sy, sz, item->mat);
+            if (changed)
+                save_journal_small(g_world.originBlockX() * 8 + sx, sy,
+                                   g_world.originBlockZ() * 8 + sz, item->mat);
+        }
+    }
+
+    if (changed) worldEdited();
+}
+
+// ------------------------------------------------------------------ input
+bool keyDown(KeySym ks) { return ks < (KeySym)g_keys.size() && g_keys[ks]; }
+
+void handleKey(KeySym ks, bool down) {
+    if (ks < (KeySym)g_keys.size()) g_keys[ks] = down;
+    if (!down) return;
+
+    // keybind capture has top priority
+    if (uiWaitingForKey()) { uiBindKeySym((int)ks); return; }
+
+    // ESC hierarchy: catalog -> options -> pause -> resume -> open pause
+    if (ks == XK_Escape) {
+        if (uiMenuOpen())         uiSetMenuOpen(false);
+        else if (uiOptionsOpen()) uiBackToPause();
+        else if (uiPauseOpen())   uiResume();
+        else                      uiOpenPause();
+        return;
+    }
+
+    // while suspended (pause/options), ignore game keys
+    if (uiPauseOpen() || uiOptionsOpen()) return;
+
+    if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
+    if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
+    if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
+    if (ks == (KeySym)g_cfg.bind[ACT_FLY]) {
+        g_player.fly = !g_player.fly;
+        g_player.vel = f3(0, 0, 0);
+        return;
+    }
+}
+
+void processEvents() {
+    while (XPending(g_dpy)) {
+        XEvent ev;
+        XNextEvent(g_dpy, &ev);
+        switch (ev.type) {
+            case KeyPress: {
+                KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                handleKey(ks, true);
+                break;
+            }
+            case KeyRelease: {
+                if (XPending(g_dpy)) {
+                    XEvent next;
+                    XPeekEvent(g_dpy, &next);
+                    if (next.type == KeyPress &&
+                        next.xkey.time == ev.xkey.time &&
+                        next.xkey.keycode == ev.xkey.keycode) {
+                        XNextEvent(g_dpy, &next); // discard auto-repeat pair
+                        break;
+                    }
+                }
+                KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                handleKey(ks, false);
+                break;
+            }
+            case ButtonPress: {
+                if (ev.xbutton.button == Button1) uiClick(ev.xbutton.x, ev.xbutton.y);
+                bool zoomB = keyDown((KeySym)g_cfg.bind[ACT_ZOOM]) &&
+                             !uiPauseOpen() && !uiOptionsOpen();
+                bool shiftB = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
+                const Item* selItem = uiSelectedItem();
+                bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
+                // wheel priority: Shift+wheel = sphere size (when a sphere item
+                // is selected) > zoom-wheel > hotbar cycle
+                if (ev.xbutton.button == Button4) {
+                    if (shiftB && sphereSel)
+                        g_sphereRadius = fminf(2.0f, g_sphereRadius * 1.1f);
+                    else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
+                    else if (!uiPauseOpen() && !uiOptionsOpen()) uiCycleSlot(-1);
+                    break;
+                }
+                if (ev.xbutton.button == Button5) {
+                    if (shiftB && sphereSel)
+                        g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
+                    else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
+                    else if (!uiPauseOpen() && !uiOptionsOpen()) uiCycleSlot(1);
+                    break;
+                }
+                if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
+                if (ev.xbutton.button == Button1) doBreak();
+                else if (ev.xbutton.button == Button3) doPlace();
+                break;
+            }
+            case ButtonRelease:
+                if (ev.xbutton.button == Button1) uiMouseUp();
+                break;
+            case MotionNotify:
+                uiSetMouse(ev.xmotion.x, ev.xmotion.y);
+                break;
+            case ClientMessage:
+                if ((Atom)ev.xclient.data.l[0] == g_wmDelete) {
+                    save_flush(g_world, collectState());
+                    config_save();
+                    g_running = false;
+                }
+                break;
+            default: break;
+        }
+    }
+}
+
+void pollMouse(float& dxOut, float& dyOut) {
+    Window root, child;
+    int rx, ry, wx, wy;
+    unsigned mask;
+    XQueryPointer(g_dpy, g_win, &root, &child, &rx, &ry, &wx, &wy, &mask);
+    dxOut = (float)(wx - WIN_W / 2);
+    dyOut = (float)(wy - WIN_H / 2);
+    if (wx != WIN_W / 2 || wy != WIN_H / 2)
+        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, WIN_W / 2, WIN_H / 2);
+}
+
+// ------------------------------------------------------------------ GL blit
+GLuint g_tex = 0;
+int    g_texW = 0, g_texH = 0;
+
+void ensureTexture(int w, int h) {
+    if (w == g_texW && h == g_texH) return;
+    g_texW = w; g_texH = h;
+    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, nullptr);
+}
+
+void initGL(int rw, int rh) {
+    glViewport(0, 0, WIN_W, WIN_H);
+    glDisable(GL_DEPTH_TEST);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glGenTextures(1, &g_tex);
+    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    ensureTexture(rw, rh);
+}
+
+void blitFrame(const unsigned char* pixels) {
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 1, 0, 1, -1, 1);
+    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, g_tex);
+    glColor4f(1, 1, 1, 1);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_texW, g_texH, GL_RGBA,
+                    GL_UNSIGNED_BYTE, pixels);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0, 0); glVertex2f(0, 1);
+    glTexCoord2f(1, 0); glVertex2f(1, 1);
+    glTexCoord2f(1, 1); glVertex2f(1, 0);
+    glTexCoord2f(0, 1); glVertex2f(0, 0);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
+
+// 3D inverted outline around the voxel/sphere under the crosshair
+void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
+    float3 r = cam.right, u = cam.up, f = cam.fwd;
+    float m[16] = {};
+    m[0] = r.x;  m[4] = r.y;  m[8]  = r.z;   m[12] = -dot3(r, cam.pos);
+    m[1] = u.x;  m[5] = u.y;  m[9]  = u.z;   m[13] = -dot3(u, cam.pos);
+    m[2] = -f.x; m[6] = -f.y; m[10] = -f.z;  m[14] =  dot3(f, cam.pos);
+    m[15] = 1.f;
+    const float nearP = 0.05f, farP = 300.f;
+    float pr[16] = {};
+    pr[0] = 1.f / (cam.tanHalfFov * cam.aspect);
+    pr[5] = 1.f / cam.tanHalfFov;
+    pr[10] = (farP + nearP) / (nearP - farP);
+    pr[11] = -1.f;
+    pr[14] = 2.f * farP * nearP / (nearP - farP);
+    glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
+    glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
+
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(GL_INVERT);
+    glLineWidth(g_cfg.cursorThickness);
+    glColor3f(1.f, 1.f, 1.f);
+
+    if (pk.sphereIdx >= 0 && pk.sphereIdx < (int)g_world.spheres.size()) {
+        const SphereD& sd = g_world.spheres[pk.sphereIdx];
+        // sphere center in window-local coordinates
+        float3 sc = f3((float)(sd.x - g_world.originX()), (float)sd.y,
+                       (float)(sd.z - g_world.originZ()));
+        float rad = sd.r + 0.012f;
+        // single camera-facing circle through the sphere center (silhouette);
+        // only the near side is ever visible, no see-through wrapping
+        float3 vf = norm3(sc - cam.pos);
+        float3 vt = norm3(cross3(fabsf(vf.y) < 0.99f ? f3(0, 1, 0) : f3(1, 0, 0), vf));
+        float3 vb = cross3(vf, vt);
+        glBegin(GL_LINE_LOOP);
+        for (int i = 0; i < 48; ++i) {
+            float a = i / 48.f * 6.2831853f;
+            float3 p = sc + vt * (cosf(a) * rad) + vb * (sinf(a) * rad);
+            glVertex3f(p.x, p.y, p.z);
+        }
+        glEnd();
+    } else {
+        float minx, miny, minz, maxx, maxy, maxz;
+        if (pk.isSmall) {
+            minx = pk.cx + pk.sx * SMALL_SIZE; maxx = minx + SMALL_SIZE;
+            miny = pk.cy + pk.sy * SMALL_SIZE; maxy = miny + SMALL_SIZE;
+            minz = pk.cz + pk.sz * SMALL_SIZE; maxz = minz + SMALL_SIZE;
+        } else {
+            minx = (float)pk.cx; maxx = minx + 1.f;
+            miny = (float)pk.cy; maxy = miny + 1.f;
+            minz = (float)pk.cz; maxz = minz + 1.f;
+        }
+        const float e = 0.002f;
+        minx -= e; miny -= e; minz -= e; maxx += e; maxy += e; maxz += e;
+        // back-face culling: an edge is drawn only when the eye is on the
+        // outer side of at least one of its two adjacent faces, so the far
+        // side of the voxel never shows through
+        float ex = cam.pos.x, ey = cam.pos.y, ez = cam.pos.z;
+        bool xm = ex < minx, xp = ex > maxx;
+        bool ym = ey < miny, yp = ey > maxy;
+        bool zm = ez < minz, zp = ez > maxz;
+        glBegin(GL_LINES);
+        if (ym || zm) { glVertex3f(minx,miny,minz); glVertex3f(maxx,miny,minz); }
+        if (ym || zp) { glVertex3f(minx,miny,maxz); glVertex3f(maxx,miny,maxz); }
+        if (yp || zm) { glVertex3f(minx,maxy,minz); glVertex3f(maxx,maxy,minz); }
+        if (yp || zp) { glVertex3f(minx,maxy,maxz); glVertex3f(maxx,maxy,maxz); }
+        if (xm || zm) { glVertex3f(minx,miny,minz); glVertex3f(minx,maxy,minz); }
+        if (xm || zp) { glVertex3f(minx,miny,maxz); glVertex3f(minx,maxy,maxz); }
+        if (xp || zm) { glVertex3f(maxx,miny,minz); glVertex3f(maxx,maxy,minz); }
+        if (xp || zp) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz); }
+        if (xm || ym) { glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz); }
+        if (xm || yp) { glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz); }
+        if (xp || ym) { glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz); }
+        if (xp || yp) { glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz); }
+        glEnd();
+    }
+    glLineWidth(1.f);
+    glDisable(GL_COLOR_LOGIC_OP);
+    glEnable(GL_BLEND);
+}
+
+// small cross at screen center, always drawn with color inversion
+void drawCrosshair() {
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glDisable(GL_TEXTURE_2D);
+    glDisable(GL_BLEND);
+    glEnable(GL_COLOR_LOGIC_OP);
+    glLogicOp(GL_INVERT);
+    float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
+    glColor3f(1.f, 1.f, 1.f);
+    glBegin(GL_QUADS);
+    glVertex2f(cx - 7, cy - 1); glVertex2f(cx + 7, cy - 1);
+    glVertex2f(cx + 7, cy + 1); glVertex2f(cx - 7, cy + 1);
+    glVertex2f(cx - 1, cy - 7); glVertex2f(cx + 1, cy - 7);
+    glVertex2f(cx + 1, cy + 7); glVertex2f(cx - 1, cy + 7);
+    glEnd();
+    glDisable(GL_COLOR_LOGIC_OP);
+    glEnable(GL_BLEND);
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ main
+int main() {
+    mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
+    config_load();
+
+    if (!createWindowGL()) return 1;
+    int rw = (int)(WIN_W * g_cfg.renderScale);
+    int rh = (int)(WIN_H * g_cfg.renderScale);
+    if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
+    initGL(rw, rh);
+    uiInit(WIN_W, WIN_H);
+
+    g_world.init();
+    if (!save_load_world(g_world)) g_world.buildDemo();
+
+    g_player.pos = f3(64.f, 1.0f, 90.0f); // window (0,0) == world origin here
+    g_player.yaw = 0.f; g_player.pitch = -0.05f;
+    {
+        WorldState ws;
+        if (save_state_load(ws)) applyState(ws);
+    }
+    g_world.windowDirty = true;
+    g_world.syncGPU();
+
+    g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
+    auto tPrev = std::chrono::steady_clock::now();
+    double fpsAccum = 0, saveAccum = 0;
+    int fpsCount = 0, fpsShown = 0;
+
+    while (g_running) {
+        auto tNow = std::chrono::steady_clock::now();
+        float dt = std::chrono::duration<float>(tNow - tPrev).count();
+        tPrev = tNow;
+        dt = fminf(dt, 0.033f);
+        fpsAccum += dt; fpsCount++;
+        if (fpsAccum >= 0.5) { fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
+
+        // advance the day/night clock
+        g_dayTime += dt * g_cfg.timeSpeed;
+        if (g_dayTime >= 600.0) g_dayTime -= 600.0;
+
+        // world clock + total open time
+        g_playSeconds += dt;
+
+        // incremental autosave every 3 s
+        saveAccum += dt;
+        if (saveAccum >= 3.0) { saveAccum = 0; save_flush(g_world, collectState()); }
+
+        processEvents();
+        ensureGrabState();
+
+        // SAVE & QUIT requested from the pause menu
+        if (uiTakeQuitRequest()) {
+            save_flush(g_world, collectState());
+            config_save();
+            g_running = false;
+            break;
+        }
+
+        bool suspended = uiPauseOpen() || uiOptionsOpen();
+
+        // zoom (hold the bound key, V by default): smooth telescope effect;
+        // wheel while zooming adjusts zoom depth
+        bool zoomHeld = !uiAnyOverlayOpen() && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
+        float zoomTarget = zoomHeld ? g_zoomLevel : 1.f;
+        g_zoom += (zoomTarget - g_zoom) * fminf(dt * 12.f, 1.f);
+        if (fabsf(g_zoom - zoomTarget) < 0.002f) g_zoom = zoomTarget;
+        float effFov = g_cfg.fov * g_zoom;
+        if (fabsf(effFov - g_prevEffFov) > 1e-4f) {
+            g_prevEffFov = effFov;
+            g_needReset = true;
+        }
+
+        // mouse look (only when no overlay is open); sensitivity scales with zoom
+        float mdx = 0, mdy = 0;
+        if (!uiAnyOverlayOpen()) pollMouse(mdx, mdy);
+        const float sens = 0.0023f * g_zoom;
+        g_player.yaw   += mdx * sens;
+        g_player.pitch -= mdy * sens;
+        g_player.pitch = clampf(g_player.pitch, -1.55f, 1.55f);
+
+        if (!suspended) {
+            // movement input (keybind-driven)
+            float3 fwd   = playerForward(g_player);
+            float3 right = playerRight(g_player);
+            float speed  = keyDown((KeySym)g_cfg.bind[ACT_SPRINT]) ? 9.f : 5.f;
+            float3 wish  = f3(0, 0, 0);
+            if (g_player.fly) {
+                if (keyDown((KeySym)g_cfg.bind[ACT_FORWARD])) wish += fwd;
+                if (keyDown((KeySym)g_cfg.bind[ACT_BACK]))    wish -= fwd;
+                if (keyDown((KeySym)g_cfg.bind[ACT_RIGHT]))   wish += right;
+                if (keyDown((KeySym)g_cfg.bind[ACT_LEFT]))    wish -= right;
+                if (keyDown((KeySym)g_cfg.bind[ACT_FLYUP]))   wish += f3(0, 1, 0);
+                if (keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN])) wish -= f3(0, 1, 0);
+                g_player.vel = len3(wish) > 0.01f ? norm3(wish) * speed : f3(0, 0, 0);
+            } else {
+                float3 fxz = norm3(f3(fwd.x, 0, fwd.z));
+                if (keyDown((KeySym)g_cfg.bind[ACT_FORWARD])) wish += fxz;
+                if (keyDown((KeySym)g_cfg.bind[ACT_BACK]))    wish -= fxz;
+                if (keyDown((KeySym)g_cfg.bind[ACT_RIGHT]))   wish += right;
+                if (keyDown((KeySym)g_cfg.bind[ACT_LEFT]))    wish -= right;
+                wish = len3(wish) > 0.01f ? norm3(wish) * speed : f3(0, 0, 0);
+                g_player.vel.x = wish.x;
+                g_player.vel.z = wish.z;
+                if (keyDown((KeySym)g_cfg.bind[ACT_JUMP]) && g_player.onGround)
+                    g_player.vel.y = 7.6f;
+            }
+            playerStep(g_player, g_world, dt);
+        }
+
+        // stream the render window along with the player
+        maybeRecenter();
+
+        // apply render-scale changes live
+        if (g_cfg.renderScale != g_appliedScale) {
+            g_appliedScale = g_cfg.renderScale;
+            int nrw = (int)(WIN_W * g_appliedScale);
+            int nrh = (int)(WIN_H * g_appliedScale);
+            if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
+                rt_resize(nrw, nrh);
+                ensureTexture(nrw, nrh);
+            }
+            g_needReset = true;
+        }
+
+        // temporal filtering:
+        //  - camera/world change          -> hard replace (blend = 1)
+        //  - static + time flowing        -> EMA (blend = 0.12): light changes
+        //    are tracked smoothly, noise keeps decaying, no hard-reset flicker
+        //  - static + time paused         -> true accumulation (blend = 1/N)
+        float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+        float3 cfwd = playerForward(g_player);
+        float blend;
+        if (g_needReset || len3(eye - g_prevEye) > 1e-5f ||
+            len3(cfwd - g_prevFwd) > 1e-5f) {
+            g_accumFrame = 1;
+            g_needReset = false;
+            blend = 1.f;
+        } else if (g_cfg.timeSpeed > 0.01f) {
+            blend = 0.12f;
+            if (g_accumFrame < 4000) g_accumFrame++;
+        } else {
+            if (g_accumFrame < 4000) g_accumFrame++;
+            blend = 1.f / (float)g_accumFrame;
+        }
+        g_prevEye = eye; g_prevFwd = cfwd;
+
+        // render
+        CamParams cam{};
+        cam.pos = eye;
+        cam.fwd = cfwd;
+        cam.right = playerRight(g_player);
+        cam.up = norm3(cross3(cam.right, cfwd));
+        cam.tanHalfFov = tanf(effFov * 0.5f * 3.14159265f / 180.f);
+        cam.aspect = (float)rt_width() / (float)rt_height();
+        cam.exposure = 1.15f * g_cfg.brightness;
+        cam.dayTime = (float)g_dayTime;
+        cam.blend = blend;
+        cam.originX = (float)g_world.originX();
+        cam.originZ = (float)g_world.originZ();
+        cam.width = rt_width(); cam.height = rt_height();
+        cam.frame = g_accumFrame;
+        rt_render(cam);
+
+        // display: frame + voxel outline + HUD + UI overlay (+ crosshair)
+        blitFrame(rt_pixels());
+        if (!uiAnyOverlayOpen()) {
+            Pick pk;
+            if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk))
+                drawVoxelOutline(cam, pk);
+            drawCrosshair();
+        }
+        drawHud(fpsShown);
+        uiDraw();
+        glXSwapBuffers(g_dpy, g_win);
+    }
+
+    uiShutdown();
+    rt_shutdown();
+    destroyWindowGL();
+    return 0;
+}
