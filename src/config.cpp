@@ -22,12 +22,25 @@ const char* BIND_KEYS[ACT_COUNT] = {
     "bind_fly", "bind_catalog", "bind_clearslot", "bind_zoom",
 };
 
+// render quality presets (RP_LOW..RP_ULTRA): spp, denoise, temporal, burst, freeze
+struct PresetDef { int spp, denoise, temporal, burst, freeze; };
+
+const PresetDef PRESETS[RP_CUSTOM] = {
+    { 1,  0, TEMP_FAST,    64,  0 }, // LOW    - fast & dirty
+    { 1,  0, TEMP_CLASSIC,  0,  0 }, // MEDIUM - the original scheme
+    { 4,  1, TEMP_FAST,   256,  1 }, // HIGH   - default
+    { 6,  1, TEMP_FAST,   256,  1 }, // XHIGH
+    { 8,  1, TEMP_FAST,   256,  1 }, // MAX    - the current scheme
+    { 16, 1, TEMP_FAST,   512,  1 }, // ULTRA
+};
+
 void setDefaults() {
     g_cfg.fov = 70.f;
     g_cfg.brightness = 1.0f;
     g_cfg.renderScale = 1.0f;
     g_cfg.cursorThickness = 2.0f;
     g_cfg.timeSpeed = 4.0f;
+    renderPresetApply(RP_HIGH); // sets all render options to the default preset
     g_cfg.bind[ACT_FORWARD]   = XK_w;
     g_cfg.bind[ACT_BACK]      = XK_s;
     g_cfg.bind[ACT_LEFT]      = XK_a;
@@ -48,6 +61,12 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
     else if (!strcmp(k, "cursor_thickness")) g_cfg.cursorThickness = (float)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
+    else if (!strcmp(k, "render_samples")) g_cfg.renderSamples = (int)v;
+    else if (!strcmp(k, "render_denoise")) g_cfg.renderDenoise = (int)v;
+    else if (!strcmp(k, "render_temporal")) g_cfg.renderTemporal = (int)v;
+    else if (!strcmp(k, "render_burst"))   g_cfg.renderBurst = (int)v;
+    else if (!strcmp(k, "render_freeze"))  g_cfg.renderFreeze = (int)v;
+    else if (!strcmp(k, "render_preset"))  g_cfg.renderPreset = (int)v;
     else {
         for (int i = 0; i < ACT_COUNT; ++i)
             if (!strcmp(k, BIND_KEYS[i])) { g_cfg.bind[i] = (int)v; return; }
@@ -68,6 +87,9 @@ void config_load() {
     double v;
     while (fscanf(f, "%63s %lf", k, &v) == 2) applyPair(k, v);
     fclose(f);
+    // a saved non-custom preset re-applies its full set of values
+    if (g_cfg.renderPreset >= RP_LOW && g_cfg.renderPreset < RP_CUSTOM)
+        renderPresetApply(g_cfg.renderPreset);
 }
 
 void config_save() {
@@ -78,7 +100,44 @@ void config_save() {
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
     fprintf(f, "cursor_thickness %.2f\n", g_cfg.cursorThickness);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
+    fprintf(f, "render_preset %d\n", g_cfg.renderPreset);
+    fprintf(f, "render_samples %d\n", g_cfg.renderSamples);
+    fprintf(f, "render_denoise %d\n", g_cfg.renderDenoise);
+    fprintf(f, "render_temporal %d\n", g_cfg.renderTemporal);
+    fprintf(f, "render_burst %d\n", g_cfg.renderBurst);
+    fprintf(f, "render_freeze %d\n", g_cfg.renderFreeze);
     for (int i = 0; i < ACT_COUNT; ++i)
         fprintf(f, "%s %d\n", BIND_KEYS[i], g_cfg.bind[i]);
     fclose(f);
+}
+
+void renderPresetApply(int p) {
+    if (p < RP_LOW || p >= RP_CUSTOM) return;
+    g_cfg.renderSamples  = PRESETS[p].spp;
+    g_cfg.renderDenoise  = PRESETS[p].denoise;
+    g_cfg.renderTemporal = PRESETS[p].temporal;
+    g_cfg.renderBurst    = PRESETS[p].burst;
+    g_cfg.renderFreeze   = PRESETS[p].freeze;
+    g_cfg.renderPreset   = p;
+}
+
+const char* renderPresetName(int p) {
+    switch (p) {
+        case RP_LOW:    return "LOW";
+        case RP_MEDIUM: return "MEDIUM";
+        case RP_HIGH:   return "HIGH";
+        case RP_XHIGH:  return "XHIGH";
+        case RP_MAX:    return "MAX";
+        case RP_ULTRA:  return "ULTRA";
+        case RP_CUSTOM: return "CUSTOM";
+        default:        return "?";
+    }
+}
+
+const char* renderTemporalName(int t) {
+    switch (t) {
+        case TEMP_CLASSIC: return "CLASSIC";
+        case TEMP_FAST:    return "FAST";
+        default:           return "?";
+    }
 }

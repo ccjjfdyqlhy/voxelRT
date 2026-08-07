@@ -171,7 +171,7 @@ const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS };
-enum OptTab { TAB_GRAPHICS = 0, TAB_KEYBIND };
+enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_KEYBIND };
 
 int  g_winW = 0, g_winH = 0;
 Item g_slots[9] = {};
@@ -181,6 +181,7 @@ int  g_screen = SCR_GAME;
 int  g_optTab = TAB_GRAPHICS;
 int  g_bindWait = -1;
 int  g_dragSlider = -1;
+int  g_ddOpen = -1;   // open renderer dropdown: 0 = preset, 1 = temporal
 bool g_quitReq = false;
 int  g_mx = 0, g_my = 0;
 bool g_lmbDown = false;
@@ -296,6 +297,174 @@ void sliderDraw(int i) {
     rect(kx - 4.f, ty - 4.f, 8.f, th + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
 }
 
+// ---------------------------------------------------------------- renderer tab
+constexpr int RN_ROW = 46;
+int rnRowY(int i) { return opY() + OP_H - 70 - i * RN_ROW; }
+constexpr int RN_LBL_W = 150;
+constexpr int RN_CTRL_W = 320;
+constexpr int RN_CTRL_H = 24;
+int rnCtrlX() { return opContentX() + RN_LBL_W; }
+
+// dropdown box rects: which 0 = preset (row 0), 1 = temporal (row 2)
+void ddBoxRect(int which, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX();
+    y = rnRowY(which == 0 ? 0 : 2) + 4;
+    w = RN_CTRL_W; h = RN_CTRL_H;
+}
+
+// open-list option rect (stacked downward from the box)
+void ddOptionRect(int which, int opt, int& x, int& y, int& w, int& h) {
+    int bx, by, bw, bh;
+    ddBoxRect(which, bx, by, bw, bh);
+    x = bx; w = bw; h = 22;
+    y = by - opt * (h - 2);
+}
+
+// slider rows: 1 = SAMPLES, 4 = BURST SAMPLES
+void rnSliderRect(int i, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX(); y = rnRowY(i) + 2; w = RN_CTRL_W; h = 12;
+}
+
+// toggle rows: 3 = DENOISER, 5 = FREEZE
+void rnToggleRect(int i, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX(); y = rnRowY(i) + 4; w = 64; h = RN_CTRL_H;
+}
+
+void rnLabel(int i, const char* s) {
+    glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+    drawText((float)opContentX(), (float)rnRowY(i) + 6.f, 1.0f, s);
+}
+
+void rnValueText(int i, const char* v) {
+    glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+    drawText((float)(rnCtrlX() + RN_CTRL_W + 14), (float)rnRowY(i) + 6.f, 1.0f, v);
+}
+
+// manual option override -> preset becomes CUSTOM (caller then saves)
+void markRenderCustom() {
+    if (g_cfg.renderPreset != RP_CUSTOM) g_cfg.renderPreset = RP_CUSTOM;
+}
+
+void rnSliderApplyMouse(int i, int mouseX) {
+    int x, y, w, h;
+    rnSliderRect(i, x, y, w, h);
+    float t = (float)(mouseX - x) / (float)w;
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    if (i == 1) { // samples per pixel 1..64
+        int v = 1 + (int)(t * 63.f);
+        if (v != g_cfg.renderSamples) {
+            g_cfg.renderSamples = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else {      // burst samples 0..1024, step 32
+        int v = ((int)(t * 1024.f) / 32) * 32;
+        if (v != g_cfg.renderBurst) {
+            g_cfg.renderBurst = v;
+            markRenderCustom();
+            config_save();
+        }
+    }
+}
+
+void ddDraw(int which, const char* cur) {
+    int x, y, w, h;
+    ddBoxRect(which, x, y, w, h);
+    bool open = g_ddOpen == which;
+    bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (open)      rect((float)x, (float)y, (float)w, (float)h,
+                        0.30f, 0.55f, 0.90f, 0.9f);
+    else if (hover) rect((float)x, (float)y, (float)w, (float)h,
+                         0.35f, 0.55f, 0.85f, 0.9f);
+    else            rect((float)x, (float)y, (float)w, (float)h,
+                         0.10f, 0.10f, 0.14f, 0.85f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+    glColor4f(1.f, 1.f, 1.f, 1.f);
+    drawText((float)(x + 8), y + (h - LP_EM) * 0.5f, 1.0f, cur);
+    // down-arrow indicator
+    int ty = y + h / 2;
+    glColor4f(0.8f, 0.8f, 0.85f, 1.f);
+    glBegin(GL_TRIANGLES);
+    glVertex2f((float)(x + w - 16), (float)(ty + 3));
+    glVertex2f((float)(x + w - 6),  (float)(ty + 3));
+    glVertex2f((float)(x + w - 11), (float)(ty - 4));
+    glEnd();
+    if (!open) return;
+    int n = (which == 0) ? (int)RP_CUSTOM : (int)TEMP_COUNT;
+    for (int o = 0; o < n; ++o) {
+        int ox, oy, ow, oh;
+        ddOptionRect(which, o, ox, oy, ow, oh);
+        const char* lbl = (which == 0) ? renderPresetName(o) : renderTemporalName(o);
+        bool sel;
+        if (which == 0) sel = (o == g_cfg.renderPreset);
+        else            sel = (o == g_cfg.renderTemporal);
+        bool ohov = inRect(g_mx, g_my, ox, oy, ow, oh);
+        if (ohov)   rect((float)ox, (float)oy, (float)ow, (float)oh,
+                         0.35f, 0.55f, 0.85f, 0.95f);
+        else if (sel) rect((float)ox, (float)oy, (float)ow, (float)oh,
+                           0.20f, 0.35f, 0.55f, 0.95f);
+        else        rect((float)ox, (float)oy, (float)ow, (float)oh,
+                         0.06f, 0.06f, 0.09f, 0.95f);
+        borderRect((float)ox, (float)oy, (float)ow, (float)oh, 1.f,
+                   0.4f, 0.4f, 0.45f, 0.8f);
+        glColor4f(1.f, 1.f, 1.f, 1.f);
+        drawText((float)(ox + 8), oy + (oh - LP_EM) * 0.5f, 1.0f, lbl);
+    }
+}
+
+void rnToggleDraw(int i, bool on) {
+    int x, y, w, h;
+    rnToggleRect(i, x, y, w, h);
+    bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (on)      rect((float)x, (float)y, (float)w, (float)h,
+                      0.30f, 0.55f, 0.90f, 0.9f);
+    else if (hover) rect((float)x, (float)y, (float)w, (float)h,
+                         0.35f, 0.55f, 0.85f, 0.9f);
+    else         rect((float)x, (float)y, (float)w, (float)h,
+                      0.10f, 0.10f, 0.14f, 0.85f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+    glColor4f(1.f, 1.f, 1.f, 1.f);
+    drawTextCentered(x + w * 0.5f, y + h * 0.5f, 1.0f, on ? "ON" : "OFF");
+}
+
+void rnSliderDraw(int i, int value, int lo, int hi, const char* suffix) {
+    int x, y, w, h;
+    rnSliderRect(i, x, y, w, h);
+    char val[32];
+    snprintf(val, sizeof(val), "%d%s", value, suffix);
+    rnValueText(i, val);
+    rect((float)x, (float)y, (float)w, (float)h, 0.08f, 0.08f, 0.10f, 0.9f);
+    float t = (float)(value - lo) / (float)(hi - lo);
+    rect((float)x, (float)y, w * t, (float)h, 0.30f, 0.55f, 0.90f, 1.f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+    float kx = x + w * t;
+    rect(kx - 4.f, y - 4.f, 8.f, h + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
+}
+
+void rendererTabDraw() {
+    rnLabel(0, "PRESET");
+    rnLabel(1, "SAMPLES");
+    rnSliderDraw(1, g_cfg.renderSamples, 1, 64, "");
+
+    rnLabel(2, "TEMPORAL");
+    rnLabel(3, "DENOISER");
+    rnToggleDraw(3, g_cfg.renderDenoise != 0);
+
+    rnLabel(4, "BURST SAMPLES");
+    rnSliderDraw(4, g_cfg.renderBurst, 0, 1024, "");
+
+    rnLabel(5, "FREEZE");
+    rnToggleDraw(5, g_cfg.renderFreeze != 0);
+
+    // dropdowns last so an open option list paints on top of everything
+    ddDraw(0, renderPresetName(g_cfg.renderPreset));
+    ddDraw(1, renderTemporalName(g_cfg.renderTemporal));
+
+    glColor4f(0.6f, 0.6f, 0.65f, 1.f);
+    drawText((float)opContentX(), opY() + 20.f, 1.0f,
+             "Preset switches to CUSTOM when you adjust options");
+}
+
 // ---------------------------------------------------------------- key names
 void keyName(int ks, char* out, int outSize) {
     const char* s = XKeysymToString((KeySym)ks);
@@ -367,7 +536,10 @@ void uiBindKeySym(int ks) {
 
 void uiSetMouse(int x, int yTop) {
     g_mx = x; g_my = g_winH - yTop;
-    if (g_dragSlider >= 0 && g_lmbDown) sliderApplyMouse(g_dragSlider, g_mx);
+    if (g_dragSlider >= 0 && g_lmbDown) {
+        if (g_optTab == TAB_RENDERER) rnSliderApplyMouse(g_dragSlider, g_mx);
+        else                          sliderApplyMouse(g_dragSlider, g_mx);
+    }
 }
 
 void uiMouseUp() { g_lmbDown = false; g_dragSlider = -1; }
@@ -389,14 +561,89 @@ void uiClick(int x, int yTop) {
     }
 
     if (g_screen == SCR_OPTIONS) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < 3; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             if (inRect(x, y, opX() + 12, ry, OP_SIDE - 24, 38)) {
-                g_optTab = i; g_bindWait = -1;
+                g_optTab = i; g_bindWait = -1; g_ddOpen = -1;
                 return;
             }
         }
-        if (inRect(x, y, opX() + 12, opY() + 12, 120, 34)) { uiBackToPause(); return; }
+        if (inRect(x, y, opX() + 12, opY() + 12, 120, 34)) {
+            uiBackToPause();
+            return;
+        }
+
+        if (g_optTab == TAB_RENDERER) {
+            // open dropdown option selection first
+            if (g_ddOpen == 0) {
+                for (int o = 0; o < RP_CUSTOM; ++o) {
+                    int ox, oy, ow, oh;
+                    ddOptionRect(0, o, ox, oy, ow, oh);
+                    if (inRect(x, y, ox, oy, ow, oh)) {
+                        if (o != g_cfg.renderPreset) {
+                            renderPresetApply(o);
+                            config_save();
+                        }
+                        g_ddOpen = -1;
+                        return;
+                    }
+                }
+                g_ddOpen = -1; // clicked outside the list
+                return;
+            }
+            if (g_ddOpen == 1) {
+                for (int o = 0; o < TEMP_COUNT; ++o) {
+                    int ox, oy, ow, oh;
+                    ddOptionRect(1, o, ox, oy, ow, oh);
+                    if (inRect(x, y, ox, oy, ow, oh)) {
+                        if (o != g_cfg.renderTemporal) {
+                            g_cfg.renderTemporal = o;
+                            markRenderCustom();
+                            config_save();
+                        }
+                        g_ddOpen = -1;
+                        return;
+                    }
+                }
+                g_ddOpen = -1;
+                return;
+            }
+
+            int bx, by, bw, bh;
+            ddBoxRect(0, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 0; return; }
+            ddBoxRect(1, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 1; return; }
+
+            rnSliderRect(1, bx, by, bw, bh);
+            if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
+                g_dragSlider = 1;
+                rnSliderApplyMouse(1, x);
+                return;
+            }
+            rnSliderRect(4, bx, by, bw, bh);
+            if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
+                g_dragSlider = 4;
+                rnSliderApplyMouse(4, x);
+                return;
+            }
+
+            rnToggleRect(3, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) {
+                g_cfg.renderDenoise = g_cfg.renderDenoise ? 0 : 1;
+                markRenderCustom();
+                config_save();
+                return;
+            }
+            rnToggleRect(5, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) {
+                g_cfg.renderFreeze = g_cfg.renderFreeze ? 0 : 1;
+                markRenderCustom();
+                config_save();
+                return;
+            }
+            return;
+        }
 
         if (g_optTab == TAB_GRAPHICS) {
             for (int i = 0; i < SLIDERS; ++i) {
@@ -466,8 +713,8 @@ void uiDraw() {
         rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-        const char* tabs[2] = { "Graphics", "Keybind" };
-        for (int i = 0; i < 2; ++i) {
+        const char* tabs[3] = { "Graphics", "Renderer", "Keybind" };
+        for (int i = 0; i < 3; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             bool selTab = (i == g_optTab);
             bool hover = inRect(g_mx, g_my, opX() + 12, ry, OP_SIDE - 24, 38);
@@ -487,6 +734,8 @@ void uiDraw() {
             glColor4f(0.6f, 0.6f, 0.65f, 1.f);
             drawText((float)opContentX(), opY() + 20.f, 1.0f,
                      "Changes are saved instantly");
+        } else if (g_optTab == TAB_RENDERER) {
+            rendererTabDraw();
         } else {
             char btnLabel[32];
             for (int i = 0; i < ACT_COUNT; ++i) {

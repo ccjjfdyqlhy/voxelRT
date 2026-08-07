@@ -113,6 +113,8 @@ struct CamParams {
                              // (only used to keep cloud noise continuous
                              // across window re-centers)
     int    width, height;
+    int    spp = 1;   // paths per pixel per frame (averaged before blending)
+    int    denoise = 1; // 0/1 ATrous edge-aware denoise before tonemap
     unsigned frame;   // temporal accumulation index (1 = first sample)
 };
 

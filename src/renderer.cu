@@ -516,10 +516,27 @@ __device__ float3 cosineDir(float3 n, uint32_t& seed) {
     return norm3(t * (r * cosf(r1)) + b * (r * sinf(r1)) + n * sqrtf(1.f - r2));
 }
 
+// feature albedo for the first-hit surface (denoiser edge-stopping)
+__device__ float3 featureAlbedo(uint8_t m) {
+    switch (m) {
+        case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
+        case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
+        case MAT_GLASS:   return f3(0.95f, 0.95f, 0.95f);
+        case MAT_ACRYLIC: return f3(1.00f, 0.80f, 0.55f);
+        case MAT_LIGHT:   return f3(1.00f, 1.00f, 1.00f);
+        case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
+        case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
+        case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
+        default:          return f3(0.92f, 0.91f, 0.89f); // quartz
+    }
+}
+
 // ------------------------------------------------------------- path trace
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
-                            const SkyParams& sky) {
+                            const SkyParams& sky, float3& oAlbedo,
+                            float3& oNormal) {
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
+    bool first = true;
     for (int b = 0; b < 7; ++b) {
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
@@ -528,9 +545,15 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         Hit hit;
         if (!traceScene(w, ray, hit)) {
             L += T * skyColor(sky, ray.o, ray.d, seed, b <= 1 ? 1 : 0);
+            if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             break;
         }
         uint8_t m = hit.mat;
+        if (first) {
+            first = false;
+            oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
+            oAlbedo = featureAlbedo(m);
+        }
         if (m == MAT_LIGHT) { L += T * f3(1.0f, 0.92f, 0.78f) * 9.f; break; }
 
         float3 n  = hit.n;
@@ -619,36 +642,103 @@ __device__ inline float3 tonemap(float3 c, float exposure) {
 }
 
 // ------------------------------------------------------------- kernel
-__global__ void renderKernel(CamParams cam, WorldGPU w, uchar4* fb, float3* accum) {
+__global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
+                             float3* albedoAccum, float3* normalAccum) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
     if (px >= cam.width || py >= cam.height) return;
 
-    uint32_t seed = (uint32_t)(py * cam.width + px) * 747796405u +
-                    cam.frame * 2891336453u + 277803737u;
-    float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
-    float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
-              cam.tanHalfFov * cam.aspect;
-    float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
-    Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
-
+    int spp = max(cam.spp, 1);
     SkyParams sky = makeSky(cam.dayTime);
     sky.originX = cam.originX;
     sky.originZ = cam.originZ;
-    float3 L = tracePath(w, ray, seed, sky);
+
+    uint32_t base = (uint32_t)(py * cam.width + px) * 747796405u +
+                    cam.frame * 2891336453u + 277803737u;
+    float3 Lsum = f3(0, 0, 0), Asum = f3(0, 0, 0), Nsum = f3(0, 0, 0);
+    for (int s = 0; s < spp; ++s) {
+        uint32_t seed = base + s * 2246822519u;
+        float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
+        float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
+                  cam.tanHalfFov * cam.aspect;
+        float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
+        Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
+        float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0);
+        Lsum += tracePath(w, ray, seed, sky, alb, nrm);
+        Asum += alb;
+        Nsum += nrm;
+    }
+    float inv = 1.f / (float)spp;
+    float blend = cam.blend;
+    int idx = py * cam.width + px;
+    accum[idx]       = accum[idx]       * (1.f - blend) + Lsum * inv * blend;
+    albedoAccum[idx] = albedoAccum[idx] * (1.f - blend) + Asum * inv * blend;
+    normalAccum[idx] = normalAccum[idx] * (1.f - blend) + Nsum * inv * blend;
+}
+
+// ATrous edge-aware filter weight from color (clamped), normal and albedo
+// distance. All features are kept bounded so the sigma is scale-independent.
+// Zero normals (sky / unlit pixels) skip the normal term so that sky noise
+// (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
+__device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
+                                float3 a0, float3 a1) {
+    float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
+    float w = expf(-dot3(q0 - q1, q0 - q1) / (0.08f * 0.08f));
+    float n0l = len3(n0), n1l = len3(n1);
+    if (n0l > 1e-6f && n1l > 1e-6f)
+        w *= expf(-(1.f - dot3(n0 / n0l, n1 / n1l)) * 40.f);
+    else if (n0l > 1e-6f || n1l > 1e-6f)
+        w *= 1e-4f; // sky/object boundary: keep the edge
+    w *= expf(-dot3(a0 - a1, a0 - a1) / (0.04f * 0.04f));
+    return w;
+}
+
+// one ATrous iteration: reads src, writes dst (or the final tonemapped fb).
+__global__ void denoiseKernel(CamParams cam, const float3* src,
+                              const float3* albedoAccum, const float3* normalAccum,
+                              float3* dst, uchar4* fb, int dilation) {
+    int px = blockIdx.x * blockDim.x + threadIdx.x;
+    int py = blockIdx.y * blockDim.y + threadIdx.y;
+    if (px >= cam.width || py >= cam.height) return;
 
     int idx = py * cam.width + px;
-    accum[idx] = accum[idx] * (1.f - cam.blend) + L * cam.blend;
-    float3 c = tonemap(accum[idx], cam.exposure);
-    fb[idx] = make_uchar4((unsigned char)(clampf(c.x, 0, 1) * 255.f),
-                          (unsigned char)(clampf(c.y, 0, 1) * 255.f),
-                          (unsigned char)(clampf(c.z, 0, 1) * 255.f), 255);
+    float3 c = src[idx];
+    float3 a = albedoAccum[idx];
+    float3 n = normalAccum[idx];
+
+    float3 sum = f3(0, 0, 0);
+    float wt = 0.f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            int x = px + dx * dilation;
+            int y = py + dy * dilation;
+            if (x < 0) x = 0; else if (x >= cam.width)  x = cam.width - 1;
+            if (y < 0) y = 0; else if (y >= cam.height) y = cam.height - 1;
+            int i = y * cam.width + x;
+            float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i]);
+            sum += src[i] * w;
+            wt += w;
+        }
+    }
+    float3 out = sum / wt;
+    if (fb) {
+        float3 tc = tonemap(out, cam.exposure);
+        fb[idx] = make_uchar4((unsigned char)(clampf(tc.x, 0, 1) * 255.f),
+                              (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
+                              (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
+    } else {
+        dst[idx] = out;
+    }
 }
 
 // ------------------------------------------------------------- host state
 int       g_w = 0, g_h = 0;
 uchar4*   g_fb     = nullptr;   // device framebuffer
-float3*   g_accum  = nullptr;   // device accumulation
+float3*   g_accum  = nullptr;   // device accumulation (linear HDR)
+float3*   g_albedo = nullptr;   // accumulated feature albedo
+float3*   g_normal = nullptr;   // accumulated feature normal
+float3*   g_scrA   = nullptr;   // ATrous ping-pong buffers
+float3*   g_scrB   = nullptr;
 uchar4*   g_hostfb = nullptr;   // pinned host framebuffer
 uint8_t*  g_large  = nullptr;
 int32_t*  g_subdiv = nullptr;
@@ -670,6 +760,10 @@ bool rt_init(int w, int h) {
     g_w = w; g_h = h;
     CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
     CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_albedo, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_normal, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_scrA,   (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_scrB,   (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
     CUDA_CHECK(cudaMalloc(&g_large,  LARGE_CELLS));
     CUDA_CHECK(cudaMalloc(&g_subdiv, LARGE_CELLS * sizeof(int32_t)));
@@ -679,25 +773,38 @@ bool rt_init(int w, int h) {
     CUDA_CHECK(cudaMemset(g_subdiv, 0xFF, LARGE_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(g_subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
     CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(g_albedo, 0, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(g_normal, 0, (size_t)w * h * sizeof(float3)));
     return true;
 }
 
 bool rt_resize(int w, int h) {
     if (w == g_w && h == g_h) return true;
     cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
+    cudaFree(g_albedo); cudaFree(g_normal);
+    cudaFree(g_scrA); cudaFree(g_scrB);
     g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
+    g_albedo = nullptr; g_normal = nullptr; g_scrA = nullptr; g_scrB = nullptr;
     g_w = w; g_h = h;
     CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
     CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_albedo, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_normal, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_scrA,   (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&g_scrB,   (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMemset(g_accum, 0, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(g_albedo, 0, (size_t)w * h * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(g_normal, 0, (size_t)w * h * sizeof(float3)));
     return true;
 }
 
 void rt_shutdown() {
     cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
+    cudaFree(g_albedo); cudaFree(g_normal); cudaFree(g_scrA); cudaFree(g_scrB);
     cudaFree(g_large); cudaFree(g_subdiv); cudaFree(g_subpool); cudaFree(g_spheres);
     g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
+    g_albedo = nullptr; g_normal = nullptr; g_scrA = nullptr; g_scrB = nullptr;
     g_large = nullptr; g_subdiv = nullptr; g_subpool = nullptr; g_spheres = nullptr;
 }
 
@@ -736,7 +843,18 @@ void rt_render(const CamParams& cam) {
     w.numSpheres = g_numSpheres;
     dim3 block(16, 16);
     dim3 grid((g_w + 15) / 16, (g_h + 15) / 16);
-    renderKernel<<<grid, block>>>(cam, w, g_fb, g_accum);
+    renderKernel<<<grid, block>>>(cam, w, g_accum, g_albedo, g_normal);
+    if (cam.denoise) {
+        // ATrous denoise: 4 progressive iterations (ping-pong), final writes fb
+        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal, g_scrA, nullptr, 1);
+        denoiseKernel<<<grid, block>>>(cam, g_scrA, g_albedo, g_normal, g_scrB, nullptr, 2);
+        denoiseKernel<<<grid, block>>>(cam, g_scrB, g_albedo, g_normal, g_scrA, nullptr, 4);
+        denoiseKernel<<<grid, block>>>(cam, g_scrA, g_albedo, g_normal, nullptr, g_fb, 8);
+    } else {
+        // no denoiser: dilation 0 collapses every tap to the center pixel,
+        // so this is just a tonemap of the raw accumulated buffer
+        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal, nullptr, g_fb, 0);
+    }
     cudaMemcpy(g_hostfb, g_fb, (size_t)g_w * g_h * sizeof(uchar4),
                cudaMemcpyDeviceToHost);
 }
