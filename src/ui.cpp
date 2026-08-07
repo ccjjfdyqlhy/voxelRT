@@ -335,7 +335,7 @@ const SliderDef SLIDER_DEFS[SLIDERS] = {
     { "BRIGHTNESS",       0.25f, 2.5f, 0.05f, "Tone mapper exposure multiplier" },
     { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
     { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
-    { "RENDER DISTANCE",  16.f,  40.f, 8.f,   "Render window around the player (blocks)" },
+    { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
     { "CURSOR THICKNESS", 0.5f,  6.f,  0.5f,  "Voxel outline line width (pixels)" },
     { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
 };
@@ -380,7 +380,7 @@ void sliderDraw(int i) {
     else if (i == 1) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 4) snprintf(val, sizeof(val), "%d BLK", (int)(v * 8.f + 0.5f));
+    else if (i == 4) snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
     else if (i == 5) snprintf(val, sizeof(val), "%.1fPX", v);
     else             snprintf(val, sizeof(val), "%dX", (int)v);
     glColor4f(0.95f, 0.95f, 0.95f, 1.f);
