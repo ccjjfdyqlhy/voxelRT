@@ -45,6 +45,12 @@ static constexpr int   MAX_SUBDIV = 32768; // max subdivided large cells in wind
 static constexpr int   MAX_SPHERES= 1024;
 static constexpr float SMALL_SIZE = 1.0f / SUB_SCALE; // 0.125
 
+// near/far planes of the legacy GL overlay passes (drawVoxelOutline and
+// drawParticles). The CUDA renderer outputs a matching per-pixel depth map so
+// particles get occluded by the ray-traced scene. Must stay in sync.
+static constexpr float GL_NEAR = 0.05f;
+static constexpr float GL_FAR  = 300.f;
+
 // ---------------------------------------------------------------- materials
 enum MatId : uint8_t {
     MAT_EMPTY   = 0,
@@ -159,5 +165,7 @@ void               rt_upload_pool_slot(int slot, const uint8_t* data);
 void               rt_upload_spheres(const SphereObj* s, int n);
 void               rt_render(const CamParams& cam);
 const unsigned char* rt_pixels(); // RGBA8, w*h*4, row 0 = top
+const float*         rt_depth();  // per-pixel scene depth for GL occlusion,
+                                  // w*h floats, rows bottom-first, in [0,1]
 int                rt_width();
 int                rt_height();

@@ -17,6 +17,7 @@ add_executable(voxelrt
     src/ui.cpp
     src/config.cpp
     src/savegame.cpp
+    src/particles.cpp
     src/renderer.cu
 )
 
