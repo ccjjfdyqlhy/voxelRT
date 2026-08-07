@@ -139,6 +139,9 @@ struct CamParams {
     int    denoiseRadius = 4;     // ATrous iterations (0..4)
     unsigned rngSeed = 0;    // 0 = animated per-frame seed, else fixed
     unsigned frame;   // temporal accumulation index (1 = first sample)
+    // ---- multi-GPU frame split (set by rt_render per device; do not touch)
+    int    tileY0 = 0;  // first absolute frame row rendered by this device
+    int    tileH  = 0;  // rows rendered by this device (includes denoise halo)
 };
 
 struct WorldGPU {
@@ -169,3 +172,14 @@ const float*         rt_depth();  // per-pixel scene depth for GL occlusion,
                                   // w*h floats, rows bottom-first, in [0,1]
 int                rt_width();
 int                rt_height();
+
+// ------------------------------------------------------------- multi-GPU
+int          rt_gpu_count();       // CUDA devices visible to the runtime
+const char*  rt_gpu_name(int i);   // device marketing name ("" when invalid)
+// Select the render strategy: mode 0 = GPU0 only, 1 = GPU1 only,
+// 2 = dual split-frame (split = fraction of frame rows rendered by GPU0,
+// clamped to [0.25, 0.75]). May be called before rt_init (just recorded) or
+// live (reallocates every device buffer; the caller MUST re-upload the world
+// afterwards). Returns the effective mode (falls back to 0 without a 2nd GPU).
+int          rt_apply_gpu_config(int mode, float split);
+int          rt_gpu_mode();        // effective strategy currently in use

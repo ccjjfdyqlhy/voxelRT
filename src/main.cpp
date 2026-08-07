@@ -69,6 +69,9 @@ AppState g_app = APP_MENU;
 World  g_world;
 World  g_menuWorld;      // static demo background behind the main menu
 bool   g_menuReady = false;
+bool   g_worldReady = false;   // g_world.init() has run (safe to syncGPU)
+int    g_appliedGpuMode = 0;
+float  g_appliedGpuSplit = 0.5f;
 double g_menuDayTime = 210.0;
 unsigned g_menuAccum = 1;
 Player g_player;
@@ -170,6 +173,7 @@ void enterGame(const char* scene) {
     save_set_scene(scene);
     save_set_last_scene(scene);
     g_world.init();
+    g_worldReady = true;
     g_world.setWindowChunks((int)g_cfg.renderDistChunks);
     if (!save_load_world(g_world)) g_world.buildDemo();
     g_player = Player{};
@@ -1070,6 +1074,10 @@ void renderMenuFrame() {
 int main() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
+    // pick the GPU strategy before any device allocation
+    rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
+    g_appliedGpuMode = g_cfg.gpuMode;
+    g_appliedGpuSplit = g_cfg.gpuSplit;
 
     if (!createWindowGL()) return 1;
     int rw = (int)(WIN_W * g_cfg.renderScale);
@@ -1138,6 +1146,25 @@ int main() {
         if (g_cfg.traceDist != g_appliedTrace) {
             g_appliedTrace = g_cfg.traceDist;
             rt_set_trace_dist(g_appliedTrace);
+            g_needReset = true;
+            g_menuAccum = 1;
+        }
+
+        // apply GPU strategy live (both modes): reconfiguring the devices
+        // drops their world mirrors, so every loaded world re-uploads
+        if (g_cfg.gpuMode != g_appliedGpuMode ||
+            fabsf(g_cfg.gpuSplit - g_appliedGpuSplit) > 1e-4f) {
+            g_appliedGpuMode = g_cfg.gpuMode; // requested
+            g_appliedGpuSplit = g_cfg.gpuSplit;
+            rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
+            if (g_menuReady) {
+                g_menuWorld.windowDirty = true;
+                g_menuWorld.syncGPU();
+            }
+            if (g_worldReady) {
+                g_world.windowDirty = true;
+                g_world.syncGPU();
+            }
             g_needReset = true;
             g_menuAccum = 1;
         }

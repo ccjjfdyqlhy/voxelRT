@@ -91,6 +91,9 @@ struct Config {
     int   renderDenoise;    // 0/1 ATrous edge-aware denoiser
     int   renderBurst;      // burst samples before EMA (TEMP_FAST); 0 = off
     int   renderFreeze;     // 0/1 freeze frame when converged (TEMP_FAST)
+    // ---- Infra (hardware / multi-GPU strategy)
+    int   gpuMode;          // 0 = single GPU0, 1 = single GPU1, 2 = dual split
+    float gpuSplit;         // dual: fraction of frame rows rendered by GPU0
     // ---- Keybind
     int   bind[ACT_COUNT];  // X11 keysyms
 };
@@ -101,7 +104,7 @@ struct Config {
 //   shadows_enabled, gi_enabled, ao_enabled, cloud_quality, cloud_density,
 //   wind_speed, tonemap_curve, denoise_strength, denoise_radius, rng_seed,
 //   max_accum_frames, render_temporal, render_denoise, render_burst,
-//   render_freeze
+//   render_freeze, gpu_mode, gpu_split
 //
 // Future render options (candidates, not implemented yet. Many already have
 // matching GLSL reference shaders under shader/.)

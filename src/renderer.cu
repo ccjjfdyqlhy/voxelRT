@@ -748,8 +748,9 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
                              float3* albedoAccum, float3* normalAccum,
                              float* depthOut) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= cam.width || py >= cam.height) return;
+    int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
+    if (px >= cam.width || ly >= cam.tileH) return;
+    int py = cam.tileY0 + ly; // absolute frame row (ray gen + RNG stay global)
 
     int spp = max(cam.spp, 1);
     SkyParams sky = makeSky(cam.dayTime);
@@ -797,7 +798,7 @@ __global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
     }
     float inv = 1.f / (float)spp;
     float blend = cam.blend;
-    int idx = py * cam.width + px;
+    int idx = ly * cam.width + px; // accumulation buffers are tile-local
     accum[idx]       = accum[idx]       * (1.f - blend) + Lsum * inv * blend;
     albedoAccum[idx] = albedoAccum[idx] * (1.f - blend) + Asum * inv * blend;
     normalAccum[idx] = normalAccum[idx] * (1.f - blend) + Nsum * inv * blend;
@@ -839,10 +840,10 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                               const float3* albedoAccum, const float3* normalAccum,
                               float3* dst, uchar4* fb, int dilation) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= cam.width || py >= cam.height) return;
+    int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
+    if (px >= cam.width || ly >= cam.tileH) return;
 
-    int idx = py * cam.width + px;
+    int idx = ly * cam.width + px; // feature buffers are tile-local
     float3 c = src[idx];
     float3 a = albedoAccum[idx];
     float3 n = normalAccum[idx];
@@ -852,9 +853,9 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             int x = px + dx * dilation;
-            int y = py + dy * dilation;
+            int y = ly + dy * dilation;
             if (x < 0) x = 0; else if (x >= cam.width)  x = cam.width - 1;
-            if (y < 0) y = 0; else if (y >= cam.height) y = cam.height - 1;
+            if (y < 0) y = 0; else if (y >= cam.tileH)  y = cam.tileH - 1;
             int i = y * cam.width + x;
             float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
                               cam.denoiseStrength);
@@ -865,32 +866,60 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
     float3 out = sum / wt;
     if (fb) {
         float3 tc = tonemap(out, cam.exposure, cam.contrast, cam.tonemapCurve);
-        fb[idx] = make_uchar4((unsigned char)(clampf(tc.x, 0, 1) * 255.f),
-                              (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
-                              (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
+        // fb is full-frame sized (absolute row), so the host can copy each
+        // device's owned rows straight out with one contiguous memcpy
+        int fi = (cam.tileY0 + ly) * cam.width + px;
+        fb[fi] = make_uchar4((unsigned char)(clampf(tc.x, 0, 1) * 255.f),
+                             (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
+                             (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
     } else {
         dst[idx] = out;
     }
 }
 
 // ------------------------------------------------------------- host state
+// Multi-GPU split-frame rendering: the frame is cut horizontally between the
+// active devices (strategy: single GPU0 / single GPU1 / dual). Each device
+// renders a row band [tileY0, tileY0+tileH) of the full frame, with an
+// TILE_OVL-row halo into the neighbour's band so the ATrous denoiser sees
+// the same pixels it would see in single-GPU mode (seam-free). Only the
+// "owned" rows [ownY0, ownY1) are copied back; together they partition the
+// frame. Every device keeps a FULL mirror of the world buffers.
 int       g_w = 0, g_h = 0;
-uchar4*   g_fb     = nullptr;   // device framebuffer
-float3*   g_accum  = nullptr;   // device accumulation (linear HDR)
-float3*   g_albedo = nullptr;   // accumulated feature albedo
-float3*   g_normal = nullptr;   // accumulated feature normal
-float3*   g_scrA   = nullptr;   // ATrous ping-pong buffers
-float3*   g_scrB   = nullptr;
-uchar4*   g_hostfb = nullptr;   // pinned host framebuffer
-float*    g_depth     = nullptr;   // device per-pixel GL depth (bottom-first)
-float*    g_hostDepth = nullptr;   // pinned host copy for the depth buffer
-uint8_t*  g_large  = nullptr;
-int32_t*  g_subdiv = nullptr;
-uint8_t*  g_subpool= nullptr;
-SphereObj* g_spheres = nullptr;
-int       g_numSpheres = 0;
-int       g_cX = 32, g_cZ = 32;   // window size in chunks (runtime)
-float     g_traceDist = 256.f;    // GPU ray budget (blocks)
+uchar4*   g_hostfb = nullptr;      // pinned host framebuffer (full frame)
+float*    g_hostDepth = nullptr;   // pinned host copy of the depth map
+constexpr int TILE_OVL = 8;        // max ATrous dilation = denoise halo
+
+struct DevCtx {
+    int       id = -1;             // CUDA device index
+    // frame buffers: fb/depth are full-frame sized (absolute row indexing in
+    // the kernels); the accum/feature buffers are tile-local
+    uchar4*   fb = nullptr;
+    float*    depth = nullptr;
+    float3*   accum = nullptr;
+    float3*   albedo = nullptr;
+    float3*   normal = nullptr;
+    float3*   scrA = nullptr;
+    float3*   scrB = nullptr;
+    // full world mirror
+    uint8_t*  large = nullptr;
+    int32_t*  subdiv = nullptr;
+    uint8_t*  subpool = nullptr;
+    SphereObj* spheres = nullptr;
+    int       numSpheres = 0;
+    int       cX = 32, cZ = 32;    // window size in chunks (runtime)
+    // split geometry (absolute frame rows)
+    int       tileY0 = 0, tileH = 0;
+    int       ownY0 = 0, ownY1 = 0;
+};
+DevCtx    g_devs[2];
+int       g_ndev = 1;
+int       g_gpuMode = 0;           // requested strategy (0/1/2)
+int       g_gpuModeEff = 0;        // effective strategy in use
+float     g_gpuSplit = 0.5f;       // dual: row fraction rendered by GPU0
+int       g_gpuCount = -1;         // cached device probe
+char      g_gpuNames[2][256];      // cached device names
+float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 
 #define CUDA_CHECK(x)                                                          \
     do { cudaError_t e = (x);                                                  \
@@ -899,141 +928,284 @@ float     g_traceDist = 256.f;    // GPU ray budget (blocks)
                      cudaGetErrorString(e), __FILE__, __LINE__);               \
              return false; } } while (0)
 
+bool devAllocFrame(DevCtx& d, int w, int h) {
+    cudaSetDevice(d.id);
+    CUDA_CHECK(cudaMalloc(&d.fb,    (size_t)w * h * sizeof(uchar4))); // full
+    CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
+    size_t tile = (size_t)w * d.tileH;                                // local
+    CUDA_CHECK(cudaMalloc(&d.accum,  tile * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&d.albedo, tile * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&d.normal, tile * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&d.scrA,   tile * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&d.scrB,   tile * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(d.accum,  0, tile * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(d.albedo, 0, tile * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(d.normal, 0, tile * sizeof(float3)));
+    return true;
+}
+
+void devFreeFrame(DevCtx& d) {
+    if (d.id < 0) return;
+    cudaSetDevice(d.id);
+    cudaFree(d.fb); cudaFree(d.depth);
+    cudaFree(d.accum); cudaFree(d.albedo); cudaFree(d.normal);
+    cudaFree(d.scrA); cudaFree(d.scrB);
+    d.fb = nullptr; d.depth = nullptr; d.accum = nullptr;
+    d.albedo = nullptr; d.normal = nullptr; d.scrA = nullptr; d.scrB = nullptr;
+}
+
+bool devAllocWorld(DevCtx& d) {
+    cudaSetDevice(d.id);
+    CUDA_CHECK(cudaMalloc(&d.large,  MAX_LARGE_CELLS));
+    CUDA_CHECK(cudaMalloc(&d.subdiv, MAX_LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d.subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
+    CUDA_CHECK(cudaMemset(d.large,  0, MAX_LARGE_CELLS));
+    CUDA_CHECK(cudaMemset(d.subdiv, 0xFF, MAX_LARGE_CELLS * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemset(d.subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
+    d.numSpheres = 0;
+    return true;
+}
+
+void devFreeWorld(DevCtx& d) {
+    if (d.id < 0) return;
+    cudaSetDevice(d.id);
+    cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool);
+    cudaFree(d.spheres);
+    d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr;
+    d.spheres = nullptr; d.numSpheres = 0;
+}
+
+// split the frame rows between the active devices (with halo overlap)
+void layoutTiles() {
+    if (g_ndev < 2) {
+        g_devs[0].tileY0 = 0; g_devs[0].tileH = g_h;
+        g_devs[0].ownY0 = 0;  g_devs[0].ownY1 = g_h;
+        return;
+    }
+    int S = (int)(g_h * g_gpuSplit);
+    if (S < 8) S = 8;
+    if (S > g_h - 8) S = g_h - 8;
+    DevCtx& a = g_devs[0]; // top band, owns [0, S)
+    a.tileY0 = 0;
+    a.tileH  = (S + TILE_OVL < g_h) ? S + TILE_OVL : g_h;
+    a.ownY0  = 0; a.ownY1 = S;
+    DevCtx& b = g_devs[1]; // bottom band, owns [S, g_h)
+    b.tileY0 = (S - TILE_OVL > 0) ? S - TILE_OVL : 0;
+    b.tileH  = g_h - b.tileY0;
+    b.ownY0  = S; b.ownY1 = g_h;
+}
+
+int effectiveGpuMode(int mode) {
+    if (rt_gpu_count() < 2 && mode > 0) return 0;
+    return mode;
+}
+
+// free + reallocate every per-device buffer for the requested strategy.
+// World contents are lost: the caller must re-upload afterwards.
+bool configureDevices() {
+    for (int i = 0; i < 2; ++i) {
+        devFreeFrame(g_devs[i]);
+        devFreeWorld(g_devs[i]);
+    }
+    int eff = effectiveGpuMode(g_gpuMode);
+    g_devs[0].id = (eff == 1) ? 1 : 0;
+    g_devs[1].id = 1;
+    g_ndev = (eff == 2) ? 2 : 1;
+    layoutTiles();
+    for (int i = 0; i < g_ndev; ++i) {
+        if (!devAllocFrame(g_devs[i], g_w, g_h) || !devAllocWorld(g_devs[i])) {
+            // degrade gracefully to single GPU0
+            for (int k = 0; k < 2; ++k) {
+                devFreeFrame(g_devs[k]);
+                devFreeWorld(g_devs[k]);
+            }
+            g_devs[0].id = 0; g_ndev = 1;
+            layoutTiles();
+            g_gpuModeEff = 0;
+            if (!devAllocFrame(g_devs[0], g_w, g_h)) return false;
+            return devAllocWorld(g_devs[0]);
+        }
+    }
+    g_gpuModeEff = eff;
+    return true;
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ host API
+int rt_gpu_count() {
+    if (g_gpuCount < 0) {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+        g_gpuCount = n > 2 ? 2 : n; // this renderer uses at most two devices
+    }
+    return g_gpuCount;
+}
+
+const char* rt_gpu_name(int i) {
+    if (i < 0 || i >= rt_gpu_count()) return "";
+    if (!g_gpuNames[i][0]) {
+        cudaDeviceProp prop;
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) return "";
+        snprintf(g_gpuNames[i], sizeof(g_gpuNames[i]), "%s", prop.name);
+    }
+    return g_gpuNames[i];
+}
+
+int rt_gpu_mode() { return g_gpuModeEff; }
+
+int rt_apply_gpu_config(int mode, float split) {
+    if (split < 0.25f) split = 0.25f;
+    if (split > 0.75f) split = 0.75f;
+    g_gpuMode = mode;
+    g_gpuSplit = split;
+    g_gpuModeEff = effectiveGpuMode(mode);
+    if (g_hostfb) configureDevices(); // live: realloc; caller re-uploads world
+    return g_gpuModeEff;
+}
+
 bool rt_init(int w, int h) {
     g_w = w; g_h = h;
-    CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_albedo, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_normal, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_scrA,   (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_scrB,   (size_t)w * h * sizeof(float3)));
     CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMalloc(&g_depth, (size_t)w * h * sizeof(float)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth, (size_t)w * h * sizeof(float)));
-    CUDA_CHECK(cudaMalloc(&g_large,  MAX_LARGE_CELLS));
-    CUDA_CHECK(cudaMalloc(&g_subdiv, MAX_LARGE_CELLS * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&g_subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
-    CUDA_CHECK(cudaMalloc(&g_spheres, MAX_SPHERES * sizeof(SphereObj)));
-    CUDA_CHECK(cudaMemset(g_large,  0, MAX_LARGE_CELLS));
-    CUDA_CHECK(cudaMemset(g_subdiv, 0xFF, MAX_LARGE_CELLS * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(g_subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
-    CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMemset(g_albedo, 0, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMemset(g_normal, 0, (size_t)w * h * sizeof(float3)));
-    return true;
+    return configureDevices();
 }
 
 bool rt_resize(int w, int h) {
     if (w == g_w && h == g_h) return true;
-    cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
-    cudaFree(g_albedo); cudaFree(g_normal);
-    cudaFree(g_scrA); cudaFree(g_scrB);
-    cudaFree(g_depth); cudaFreeHost(g_hostDepth);
-    g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
-    g_albedo = nullptr; g_normal = nullptr; g_scrA = nullptr; g_scrB = nullptr;
-    g_depth = nullptr; g_hostDepth = nullptr;
+    for (int i = 0; i < 2; ++i) devFreeFrame(g_devs[i]);
+    cudaFreeHost(g_hostfb); cudaFreeHost(g_hostDepth);
+    g_hostfb = nullptr; g_hostDepth = nullptr;
     g_w = w; g_h = h;
-    CUDA_CHECK(cudaMalloc(&g_fb,     (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMalloc(&g_accum,  (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_albedo, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_normal, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_scrA,   (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc(&g_scrB,   (size_t)w * h * sizeof(float3)));
+    layoutTiles(); // world buffers stay valid: no re-upload needed
     CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMalloc(&g_depth, (size_t)w * h * sizeof(float)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth, (size_t)w * h * sizeof(float)));
-    CUDA_CHECK(cudaMemset(g_accum,  0, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMemset(g_albedo, 0, (size_t)w * h * sizeof(float3)));
-    CUDA_CHECK(cudaMemset(g_normal, 0, (size_t)w * h * sizeof(float3)));
+    for (int i = 0; i < g_ndev; ++i)
+        if (!devAllocFrame(g_devs[i], w, h)) return false;
     return true;
 }
 
 void rt_shutdown() {
-    cudaFree(g_fb); cudaFree(g_accum); cudaFreeHost(g_hostfb);
-    cudaFree(g_albedo); cudaFree(g_normal); cudaFree(g_scrA); cudaFree(g_scrB);
-    cudaFree(g_large); cudaFree(g_subdiv); cudaFree(g_subpool); cudaFree(g_spheres);
-    cudaFree(g_depth); cudaFreeHost(g_hostDepth);
-    g_fb = nullptr; g_accum = nullptr; g_hostfb = nullptr;
-    g_albedo = nullptr; g_normal = nullptr; g_scrA = nullptr; g_scrB = nullptr;
-    g_large = nullptr; g_subdiv = nullptr; g_subpool = nullptr; g_spheres = nullptr;
-    g_depth = nullptr; g_hostDepth = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        devFreeFrame(g_devs[i]);
+        devFreeWorld(g_devs[i]);
+    }
+    cudaFreeHost(g_hostfb); cudaFreeHost(g_hostDepth);
+    g_hostfb = nullptr; g_hostDepth = nullptr;
 }
 
 void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                     const uint8_t* subpool, int chunksX, int chunksZ,
-                     int poolSlots) {
-    g_cX = chunksX; g_cZ = chunksZ;
+                      const uint8_t* subpool, int chunksX, int chunksZ,
+                      int poolSlots) {
     size_t cells = (size_t)chunksX * CHUNKS_Y * chunksZ * CHUNK_CELLS;
-    cudaMemcpy(g_large, large, cells, cudaMemcpyHostToDevice);
-    cudaMemcpy(g_subdiv, subdivIdx, cells * sizeof(int32_t), cudaMemcpyHostToDevice);
-    if (poolSlots > 0)
-        cudaMemcpy(g_subpool, subpool, (size_t)poolSlots * SUB_CELLS,
+    for (int i = 0; i < g_ndev; ++i) { // broadcast the full window mirror
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        d.cX = chunksX; d.cZ = chunksZ;
+        cudaMemcpy(d.large, large, cells, cudaMemcpyHostToDevice);
+        cudaMemcpy(d.subdiv, subdivIdx, cells * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
+        if (poolSlots > 0)
+            cudaMemcpy(d.subpool, subpool, (size_t)poolSlots * SUB_CELLS,
+                       cudaMemcpyHostToDevice);
+    }
 }
 
 void rt_set_trace_dist(float d) { g_traceDist = d; }
 
 void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
-                     const int32_t* subdivIdx) {
-    cudaMemcpy(g_large + (size_t)chunkIdx * CHUNK_CELLS, cells, CHUNK_CELLS,
-               cudaMemcpyHostToDevice);
-    cudaMemcpy(g_subdiv + (size_t)chunkIdx * CHUNK_CELLS, subdivIdx,
-               CHUNK_CELLS * sizeof(int32_t), cudaMemcpyHostToDevice);
+                      const int32_t* subdivIdx) {
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        cudaMemcpy(d.large + (size_t)chunkIdx * CHUNK_CELLS, cells,
+                   CHUNK_CELLS, cudaMemcpyHostToDevice);
+        cudaMemcpy(d.subdiv + (size_t)chunkIdx * CHUNK_CELLS, subdivIdx,
+                   CHUNK_CELLS * sizeof(int32_t), cudaMemcpyHostToDevice);
+    }
 }
 
 void rt_upload_pool_slot(int slot, const uint8_t* data) {
-    cudaMemcpy(g_subpool + (size_t)slot * SUB_CELLS, data, SUB_CELLS,
-               cudaMemcpyHostToDevice);
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        cudaMemcpy(d.subpool + (size_t)slot * SUB_CELLS, data, SUB_CELLS,
+                   cudaMemcpyHostToDevice);
+    }
 }
 
 void rt_upload_spheres(const SphereObj* s, int n) {
-    g_numSpheres = n < MAX_SPHERES ? n : MAX_SPHERES;
-    if (g_numSpheres > 0)
-        cudaMemcpy(g_spheres, s, g_numSpheres * sizeof(SphereObj), cudaMemcpyHostToDevice);
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        d.numSpheres = n < MAX_SPHERES ? n : MAX_SPHERES;
+        if (d.numSpheres > 0)
+            cudaMemcpy(d.spheres, s, d.numSpheres * sizeof(SphereObj),
+                       cudaMemcpyHostToDevice);
+    }
 }
 
 void rt_render(const CamParams& cam) {
-    WorldGPU w;
-    w.large      = g_large;
-    w.subdivIdx  = g_subdiv;
-    w.subpool    = g_subpool;
-    w.spheres    = g_spheres;
-    w.numSpheres = g_numSpheres;
-    w.cX = g_cX; w.cY = CHUNKS_Y; w.cZ = g_cZ;
-    w.traceDist  = g_traceDist;
     dim3 block(16, 16);
-    dim3 grid((g_w + 15) / 16, (g_h + 15) / 16);
-    renderKernel<<<grid, block>>>(cam, w, g_accum, g_albedo, g_normal, g_depth);
-    // ATrous denoise: denoise_radius progressive iterations (ping-pong),
-    // final writes fb. dilation 0 collapses every tap to the center pixel,
-    // so denoiseRadius 0 is just a tonemap of the raw accumulated buffer.
-    int iters = cam.denoise ? cam.denoiseRadius : 0;
-    if (iters < 0) iters = 0;
-    if (iters > 4) iters = 4;
-    const int dils[4] = { 1, 2, 4, 8 };
-    float3* src = g_accum;
-    float3* pingA = g_scrA;
-    float3* pingB = g_scrB;
-    for (int i = 0; i < iters; ++i) {
-        bool last = (i == iters - 1);
-        denoiseKernel<<<grid, block>>>(cam, src, g_albedo, g_normal,
-                                       last ? nullptr : pingA,
-                                       last ? g_fb : nullptr, dils[i]);
-        if (!last) {
-            src = pingA;
-            float3* tmp = pingA; pingA = pingB; pingB = tmp;
+    // queue each device's band (kernels + async readback), then sync all:
+    // the two GPUs run concurrently
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        CamParams c = cam;
+        c.tileY0 = d.tileY0;
+        c.tileH  = d.tileH;
+        WorldGPU w;
+        w.large      = d.large;
+        w.subdivIdx  = d.subdiv;
+        w.subpool    = d.subpool;
+        w.spheres    = d.spheres;
+        w.numSpheres = d.numSpheres;
+        w.cX = d.cX; w.cY = CHUNKS_Y; w.cZ = d.cZ;
+        w.traceDist  = g_traceDist;
+        dim3 grid((g_w + 15) / 16, (d.tileH + 15) / 16);
+        renderKernel<<<grid, block>>>(c, w, d.accum, d.albedo, d.normal,
+                                      d.depth);
+        // ATrous denoise: denoise_radius progressive iterations (ping-pong),
+        // final writes fb. dilation 0 collapses every tap to the center pixel,
+        // so denoiseRadius 0 is just a tonemap of the raw accumulated buffer.
+        int iters = c.denoise ? c.denoiseRadius : 0;
+        if (iters < 0) iters = 0;
+        if (iters > 4) iters = 4;
+        const int dils[4] = { 1, 2, 4, 8 };
+        float3* src = d.accum;
+        float3* pingA = d.scrA;
+        float3* pingB = d.scrB;
+        for (int k = 0; k < iters; ++k) {
+            bool last = (k == iters - 1);
+            denoiseKernel<<<grid, block>>>(c, src, d.albedo, d.normal,
+                                           last ? nullptr : pingA,
+                                           last ? d.fb : nullptr, dils[k]);
+            if (!last) {
+                src = pingA;
+                float3* tmp = pingA; pingA = pingB; pingB = tmp;
+            }
         }
+        if (iters == 0)
+            denoiseKernel<<<grid, block>>>(c, d.accum, d.albedo, d.normal,
+                                           nullptr, d.fb, 0);
+        // copy out only the owned rows (absolute offsets into the full frame)
+        cudaMemcpyAsync(g_hostfb + (size_t)d.ownY0 * g_w,
+                        d.fb + (size_t)d.ownY0 * g_w,
+                        (size_t)(d.ownY1 - d.ownY0) * g_w * sizeof(uchar4),
+                        cudaMemcpyDeviceToHost);
+        // depth rows are bottom-first: [ownY0,ownY1) maps to [g_h-ownY1, ...)
+        int dr0 = g_h - d.ownY1;
+        cudaMemcpyAsync(g_hostDepth + (size_t)dr0 * g_w,
+                        d.depth + (size_t)dr0 * g_w,
+                        (size_t)(d.ownY1 - d.ownY0) * g_w * sizeof(float),
+                        cudaMemcpyDeviceToHost);
     }
-    if (iters == 0)
-        denoiseKernel<<<grid, block>>>(cam, g_accum, g_albedo, g_normal,
-                                       nullptr, g_fb, 0);
-    cudaMemcpy(g_hostfb, g_fb, (size_t)g_w * g_h * sizeof(uchar4),
-               cudaMemcpyDeviceToHost);
-    cudaMemcpy(g_hostDepth, g_depth, (size_t)g_w * g_h * sizeof(float),
-               cudaMemcpyDeviceToHost);
+    for (int i = 0; i < g_ndev; ++i) {
+        cudaSetDevice(g_devs[i].id);
+        cudaDeviceSynchronize();
+    }
 }
 
 const unsigned char* rt_pixels() { return (const unsigned char*)g_hostfb; }

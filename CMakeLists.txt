@@ -18,12 +18,14 @@ add_executable(voxelrt
     src/config.cpp
     src/savegame.cpp
     src/particles.cpp
+    src/hwinfo.cpp
     src/renderer.cu
 )
 
 target_include_directories(voxelrt PRIVATE src third_party/gmp/include)
 # GMP (vendored static libs): arbitrary-precision absolute coordinates
-target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL
+# dl: NVML is dlopened at runtime for the Infra hardware monitor
+target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
     ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmpxx.a
     ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmp.a)
 
