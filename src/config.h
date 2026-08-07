@@ -39,23 +39,95 @@ enum RenderTemporal {
     TEMP_COUNT
 };
 
+// cloud rendering quality (renderer tab)
+enum CloudQuality {
+    CQ_OFF = 0,    // no clouds (fastest)
+    CQ_PLANAR,     // planar cirrus layer only
+    CQ_VOLUME,     // volumetric cloud slab (default)
+    CQ_COUNT
+};
+
+// tonemapping operator (renderer tab)
+enum TonemapCurve {
+    TM_REINHARD = 0, // original exponential soft-clip (default)
+    TM_ACES,         // ACES filmic fit
+    TM_AGX,          // AgX minimal look
+    TM_COUNT
+};
+
+// Config is grouped to match the Options UI tabs:
+//   Graphics tab - display & appearance (camera, tonemap, render window, UI)
+//   Renderer tab - path-tracing pipeline (preset, samples, ray budget,
+//                  temporal filtering, denoising)
+//   Keybind tab  - bind[] (see Action)
 struct Config {
-    float fov;              // degrees
-    float brightness;       // exposure multiplier
+    // ---- Graphics (display & appearance)
+    float fov;              // camera field of view (degrees)
+    float brightness;       // tonemap exposure multiplier
     float contrast;         // tonemap contrast (1 = neutral)
     float renderScale;      // internal render resolution scale
-    float renderDistChunks; // world window size in chunks (8 blocks each)
-    float traceDist;        // GPU ray trace distance (blocks)
+    float renderDistChunks; // the render window: world window size in chunks
+                            // (8 blocks each) that the GPU sees around the player
     float cursorThickness;  // voxel outline line width (px)
     float timeSpeed;        // day/night cycle speed multiplier
+    // ---- Renderer (path-tracing pipeline)
+    int   renderPreset;     // RenderPreset
     int   renderSamples;    // paths per pixel per frame
-    int   renderDenoise;    // 0/1 ATrous edge-aware denoiser
+    float traceDist;        // GPU ray trace distance (blocks)
+    int   renderBounces;    // max path bounce depth (>= 1)
+    int   shadowsEnabled;   // 0/1 sun shadow rays
+    int   giEnabled;        // 0/1 indirect ambient light
+    int   aoEnabled;        // 0/1 contact occlusion sampling
+    int   cloudQuality;     // CloudQuality
+    float cloudDensity;     // cloud density multiplier (0.2..1.6)
+    float windSpeed;        // cloud wind speed multiplier (0..3)
+    int   tonemapCurve;     // TonemapCurve
+    float denoiseStrength;  // ATrous edge sigma scale (0.4..2)
+    int   denoiseRadius;    // ATrous iterations (0..4)
+    unsigned rngSeed;       // 0 = animated per-frame seed, else fixed
+    float maxAccumFrames;   // caps the effective accumulated sample count
+                            // (230 = optimal; noise grows past it)
     int   renderTemporal;   // RenderTemporal
+    int   renderDenoise;    // 0/1 ATrous edge-aware denoiser
     int   renderBurst;      // burst samples before EMA (TEMP_FAST); 0 = off
     int   renderFreeze;     // 0/1 freeze frame when converged (TEMP_FAST)
-    int   renderPreset;     // RenderPreset
+    // ---- Keybind
     int   bind[ACT_COUNT];  // X11 keysyms
 };
+
+// ---------------------------------------------------------------------------
+// Implemented render options (config.cfg keys; see config.cpp):
+//   render_preset, render_samples, trace_distance, render_bounces,
+//   shadows_enabled, gi_enabled, ao_enabled, cloud_quality, cloud_density,
+//   wind_speed, tonemap_curve, denoise_strength, denoise_radius, rng_seed,
+//   max_accum_frames, render_temporal, render_denoise, render_burst,
+//   render_freeze
+//
+// Future render options (candidates, not implemented yet. Many already have
+// matching GLSL reference shaders under shader/.)
+//
+//   Renderer tab:
+//     render_bounces_gi       separate bounce budget for indirect light
+//     atmosphere_steps        atmospheric scattering integration steps
+//     clouds_step_count       volumetric cloud march steps (quality tiers)
+//     gi_bounces              true multi-bounce global illumination
+//     reflections_depth       specular recursion limit (reflection.glsl)
+//     refraction_depth        refraction recursion limit (refraction.glsl)
+//     water_waves             water wave animation (water/waves.glsl)
+//     water_fog               water depth fog (water/water_fog.glsl)
+//     rain_enabled            rain streaks / splash (surface/rain.glsl)
+//     parallax_enabled        parallax occlusion mapping (surface/parallax.glsl)
+//     dof_enabled, dof_focus  depth of field (post/dof.glsl)
+//     motion_blur_enabled     camera motion blur (post/motion_blur.glsl)
+//     aurora_enabled          night aurora (atmosphere/aurora.glsl)
+//
+//   Graphics tab:
+//     vsync, frame_limit      present rate control
+//     fullscreen, borderless  window mode
+//     window_width, window_height   window resolution
+//     hud_scale               HUD / text scale
+//     crosshair_style         crosshair shape
+// ---------------------------------------------------------------------------
 
 extern Config g_cfg;
 
@@ -67,3 +139,5 @@ const char* actionName(int a);
 void renderPresetApply(int p);
 const char* renderPresetName(int p);
 const char* renderTemporalName(int t);
+const char* cloudQualityName(int q);
+const char* tonemapCurveName(int t);

@@ -192,7 +192,8 @@ int  g_optionsFrom = SCR_MAIN; // where options was opened from (pause or main)
 int  g_optTab = TAB_GRAPHICS;
 int  g_bindWait = -1;
 int  g_dragSlider = -1;
-int  g_ddOpen = -1;   // open renderer dropdown: 0 = preset, 1 = temporal
+int  g_ddOpen = -1;   // open renderer dropdown: 0 = preset, 1 = temporal,
+                      // 2 = clouds, 3 = tonemap
 bool g_quitApp = false;
 bool g_backToMenu = false;
 bool g_openPending = false;
@@ -247,7 +248,7 @@ int pauseBtnX() { return (g_winW - PBTN_W) / 2; }
 int pauseBtnY(int i) { return g_winH / 2 + 40 - i * PBTN_GAP; }
 
 // options
-constexpr int OP_W = 780, OP_H = 560, OP_SIDE = 180;
+constexpr int OP_W = 780, OP_H = 660, OP_SIDE = 180;
 int opX() { return (g_winW - OP_W) / 2; }
 int opY() { return (g_winH - OP_H) / 2; }
 int opContentX() { return opX() + OP_SIDE + 24; }
@@ -266,8 +267,9 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
     x = scX() + 470; y = scNewY(); w = 140; h = 32;
 }
 
-// graphics sliders
-constexpr int SLIDERS = 8;
+// graphics sliders (display & appearance; the render-window size stays here,
+// pipeline options like the GPU trace distance live in the renderer tab)
+constexpr int SLIDERS = 7;
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
@@ -297,8 +299,7 @@ const SliderDef SLIDER_DEFS[SLIDERS] = {
     { "BRIGHTNESS",       0.25f, 2.5f, 0.05f, "Tone mapper exposure multiplier" },
     { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
     { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
-    { "RENDER DISTANCE",  16.f,  40.f, 8.f,   "World window around the player (blocks)" },
-    { "GPU TRACE DIST",   64.f, 1024.f, 64.f, "Maximum ray travel distance (blocks)" },
+    { "RENDER DISTANCE",  16.f,  40.f, 8.f,   "Render window around the player (blocks)" },
     { "CURSOR THICKNESS", 0.5f,  6.f,  0.5f,  "Voxel outline line width (pixels)" },
     { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
 };
@@ -310,8 +311,7 @@ float* sliderValuePtr(int i) {
         case 2: return &g_cfg.contrast;
         case 3: return &g_cfg.renderScale;
         case 4: return &g_cfg.renderDistChunks;
-        case 5: return &g_cfg.traceDist;
-        case 6: return &g_cfg.cursorThickness;
+        case 5: return &g_cfg.cursorThickness;
         default: return &g_cfg.timeSpeed;
     }
 }
@@ -345,8 +345,7 @@ void sliderDraw(int i) {
     else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
     else if (i == 4) snprintf(val, sizeof(val), "%d BLK", (int)(v * 8.f + 0.5f));
-    else if (i == 5) snprintf(val, sizeof(val), "%d BLK", (int)v);
-    else if (i == 6) snprintf(val, sizeof(val), "%.1fPX", v);
+    else if (i == 5) snprintf(val, sizeof(val), "%.1fPX", v);
     else             snprintf(val, sizeof(val), "%dX", (int)v);
     glColor4f(0.95f, 0.95f, 0.95f, 1.f);
     drawText((float)lx, (float)ly, 1.0f, d.label);
@@ -362,17 +361,21 @@ void sliderDraw(int i) {
 }
 
 // ---------------------------------------------------------------- renderer tab
-constexpr int RN_ROW = 46;
+// 17 rows (0..16); the panel is tall enough that the last row stays above
+// the tooltip line at opY()+20.
+constexpr int RN_ROW = 34;
 int rnRowY(int i) { return opY() + OP_H - 70 - i * RN_ROW; }
 constexpr int RN_LBL_W = 150;
 constexpr int RN_CTRL_W = 320;
 constexpr int RN_CTRL_H = 24;
 int rnCtrlX() { return opContentX() + RN_LBL_W; }
 
-// dropdown box rects: which 0 = preset (row 0), 1 = temporal (row 2)
+// dropdown box rects: which 0 = preset (row 0), 1 = temporal (row 3),
+//                     2 = clouds (row 11), 3 = tonemap (row 14)
 void ddBoxRect(int which, int& x, int& y, int& w, int& h) {
     x = rnCtrlX();
-    y = rnRowY(which == 0 ? 0 : 2) + 4;
+    int row = (which == 0) ? 0 : (which == 1) ? 3 : (which == 2) ? 11 : 14;
+    y = rnRowY(row) + 4;
     w = RN_CTRL_W; h = RN_CTRL_H;
 }
 
@@ -384,12 +387,14 @@ void ddOptionRect(int which, int opt, int& x, int& y, int& w, int& h) {
     y = by - opt * (h - 2);
 }
 
-// slider rows: 1 = SAMPLES, 4 = BURST SAMPLES
+// slider rows: 1 = SAMPLES, 2 = TRACE DIST, 5 = BURST, 7 = BOUNCES,
+//              12 = CLOUD DENSITY, 13 = WIND SPEED, 15 = DENOISE STRENGTH,
+//              16 = MAX ACCUM
 void rnSliderRect(int i, int& x, int& y, int& w, int& h) {
     x = rnCtrlX(); y = rnRowY(i) + 2; w = RN_CTRL_W; h = 12;
 }
 
-// toggle rows: 3 = DENOISER, 5 = FREEZE
+// toggle rows: 4 = DENOISER, 6 = FREEZE, 8 = SHADOWS, 9 = GI, 10 = AO
 void rnToggleRect(int i, int& x, int& y, int& w, int& h) {
     x = rnCtrlX(); y = rnRowY(i) + 4; w = 64; h = RN_CTRL_H;
 }
@@ -418,6 +423,58 @@ void rnSliderApplyMouse(int i, int mouseX) {
         int v = 1 + (int)(t * 63.f);
         if (v != g_cfg.renderSamples) {
             g_cfg.renderSamples = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 2) { // GPU ray trace distance 64..1024, step 64
+        int v = (int)roundf((64.f + t * (1024.f - 64.f)) / 64.f) * 64;
+        if (v < 64) v = 64;
+        if (v > 1024) v = 1024;
+        if ((int)g_cfg.traceDist != v) {
+            g_cfg.traceDist = (float)v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 7) { // max path bounce depth 1..16
+        int v = 1 + (int)(t * 15.f);
+        if (v != g_cfg.renderBounces) {
+            g_cfg.renderBounces = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 12) { // cloud density 0.2..1.6
+        float v = roundf((0.2f + t * 1.4f) / 0.05f) * 0.05f;
+        if (v < 0.2f) v = 0.2f;
+        if (v > 1.6f) v = 1.6f;
+        if (fabsf(v - g_cfg.cloudDensity) > 1e-4f) {
+            g_cfg.cloudDensity = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 13) { // cloud wind speed 0..3
+        float v = roundf(t * 3.f / 0.1f) * 0.1f;
+        if (v < 0.f) v = 0.f;
+        if (v > 3.f) v = 3.f;
+        if (fabsf(v - g_cfg.windSpeed) > 1e-4f) {
+            g_cfg.windSpeed = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 15) { // denoise strength 0.4..2.0
+        float v = roundf((0.4f + t * 1.6f) / 0.1f) * 0.1f;
+        if (v < 0.4f) v = 0.4f;
+        if (v > 2.0f) v = 2.0f;
+        if (fabsf(v - g_cfg.denoiseStrength) > 1e-4f) {
+            g_cfg.denoiseStrength = v;
+            markRenderCustom();
+            config_save();
+        }
+    } else if (i == 16) { // max accumulation frames 32..1024
+        int v = 32 + (int)(t * (1024.f - 32.f));
+        if (v < 32) v = 32;
+        if (v > 1024) v = 1024;
+        if ((int)g_cfg.maxAccumFrames != v) {
+            g_cfg.maxAccumFrames = (float)v;
             markRenderCustom();
             config_save();
         }
@@ -460,14 +517,20 @@ void ddDrawBox(int which, const char* cur, const char* tip) {
 
 // the open option list (drawn last, above all other option rows)
 void ddDrawList(int which) {
-    int n = (which == 0) ? (int)RP_CUSTOM : (int)TEMP_COUNT;
+    int n = (which == 0) ? (int)RP_CUSTOM : (which == 1) ? (int)TEMP_COUNT
+            : (which == 2) ? (int)CQ_COUNT : (int)TM_COUNT;
     for (int o = 0; o < n; ++o) {
         int ox, oy, ow, oh;
         ddOptionRect(which, o, ox, oy, ow, oh);
-        const char* lbl = (which == 0) ? renderPresetName(o) : renderTemporalName(o);
+        const char* lbl = (which == 0) ? renderPresetName(o)
+                        : (which == 1) ? renderTemporalName(o)
+                        : (which == 2) ? cloudQualityName(o)
+                        : tonemapCurveName(o);
         bool sel;
-        if (which == 0) sel = (o == g_cfg.renderPreset);
-        else            sel = (o == g_cfg.renderTemporal);
+        if (which == 0)      sel = (o == g_cfg.renderPreset);
+        else if (which == 1) sel = (o == g_cfg.renderTemporal);
+        else if (which == 2) sel = (o == g_cfg.cloudQuality);
+        else                 sel = (o == g_cfg.tonemapCurve);
         bool ohov = inRect(g_mx, g_my, ox, oy, ow, oh);
         if (ohov)   rect((float)ox, (float)oy, (float)ow, (float)oh,
                          0.35f, 0.55f, 0.85f, 0.95f);
@@ -498,46 +561,88 @@ void rnToggleDraw(int i, bool on, const char* tip) {
     drawTextCentered(x + w * 0.5f, y + h * 0.5f, 1.0f, on ? "ON" : "OFF");
 }
 
-void rnSliderDraw(int i, int value, int lo, int hi, const char* suffix,
-                  const char* tip) {
+// mark > 0 draws an "optimal" yellow tick on the track at that value
+void rnSliderDraw(int i, float value, float lo, float hi, const char* fmt,
+                  const char* tip, float mark = -1.f) {
     int x, y, w, h;
     rnSliderRect(i, x, y, w, h);
     if (inRect(g_mx, g_my, x - 6, y - 8, w + 12, h + 16)) setTip(tip);
     char val[32];
-    snprintf(val, sizeof(val), "%d%s", value, suffix);
+    snprintf(val, sizeof(val), fmt, value);
     rnValueText(i, val);
     rect((float)x, (float)y, (float)w, (float)h, 0.08f, 0.08f, 0.10f, 0.9f);
-    float t = (float)(value - lo) / (float)(hi - lo);
+    float t = (value - lo) / (hi - lo);
+    if (t < 0.f) t = 0.f;
+    if (t > 1.f) t = 1.f;
     rect((float)x, (float)y, w * t, (float)h, 0.30f, 0.55f, 0.90f, 1.f);
     borderRect((float)x, (float)y, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+    if (mark > lo && mark < hi) {
+        float mx = x + w * (mark - lo) / (hi - lo);
+        rect(mx - 1.f, (float)(y - 7), 2.f, h + 14.f, 0.95f, 0.75f, 0.20f, 1.f);
+    }
     float kx = x + w * t;
     rect(kx - 4.f, y - 4.f, 8.f, h + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
 }
 
 void rendererTabDraw() {
+    // ---- sampling
     rnLabel(0, "PRESET");
     rnLabel(1, "SAMPLES");
-    rnSliderDraw(1, g_cfg.renderSamples, 1, 64, "",
+    rnSliderDraw(1, (float)g_cfg.renderSamples, 1, 64, "%.0f",
                  "Paths per pixel per frame");
-
-    rnLabel(2, "TEMPORAL");
-    rnLabel(3, "DENOISER");
-    rnToggleDraw(3, g_cfg.renderDenoise != 0,
+    rnLabel(2, "TRACE DIST");
+    rnSliderDraw(2, g_cfg.traceDist, 64, 1024, "%.0f BLK",
+                 "Maximum GPU ray travel distance (blocks)");
+    rnLabel(7, "BOUNCES");
+    rnSliderDraw(7, (float)g_cfg.renderBounces, 1, 16, "%.0f",
+                 "Maximum path bounce depth (more = indirect detail)");
+    // ---- lighting
+    rnLabel(8, "SHADOWS");
+    rnToggleDraw(8, g_cfg.shadowsEnabled != 0,
+                 "Sun shadow rays (off = flat, unshadowed sun light)");
+    rnLabel(9, "GI");
+    rnToggleDraw(9, g_cfg.giEnabled != 0,
+                 "Indirect ambient light (off = darker, flatter interiors)");
+    rnLabel(10, "AO");
+    rnToggleDraw(10, g_cfg.aoEnabled != 0,
+                 "Contact occlusion sampling in corners and creases");
+    // ---- temporal
+    rnLabel(3, "TEMPORAL");
+    rnLabel(4, "DENOISER");
+    rnToggleDraw(4, g_cfg.renderDenoise != 0,
                  "Edge-aware A-Trous denoiser");
-
-    rnLabel(4, "BURST SAMPLES");
-    rnSliderDraw(4, g_cfg.renderBurst, 0, 1024, "",
+    rnLabel(5, "BURST SAMPLES");
+    rnSliderDraw(5, (float)g_cfg.renderBurst, 0, 1024, "%.0f",
                  "True accumulation samples after a camera move (FAST mode)");
-
-    rnLabel(5, "FREEZE");
-    rnToggleDraw(5, g_cfg.renderFreeze != 0,
+    rnLabel(6, "FREEZE");
+    rnToggleDraw(6, g_cfg.renderFreeze != 0,
                  "Freeze the frame once converged (time paused)");
+    // ---- atmosphere & output
+    rnLabel(11, "CLOUDS");
+    rnLabel(12, "CLOUD DENSITY");
+    rnSliderDraw(12, g_cfg.cloudDensity, 0.2f, 1.6f, "%.2f",
+                 "Cloud density multiplier (requires volumetric clouds)");
+    rnLabel(13, "WIND SPEED");
+    rnSliderDraw(13, g_cfg.windSpeed, 0.f, 3.f, "%.1fX",
+                 "Cloud wind drift speed multiplier");
+    rnLabel(14, "TONEMAP");
+    rnLabel(15, "DENOISE STRENGTH");
+    rnSliderDraw(15, g_cfg.denoiseStrength, 0.4f, 2.0f, "%.1fX",
+                 "Denoiser edge sensitivity (higher = smoother)");
+    rnLabel(16, "MAX ACCUM");
+    rnSliderDraw(16, g_cfg.maxAccumFrames, 32.f, 1024.f, "%.0f S",
+                 "Maximum accumulated samples; accumulation stops there "
+                 "(230 = optimal; noise grows beyond it)", 230.f);
 
     // dropdown boxes (the open list itself is drawn at the very end)
     ddDrawBox(0, renderPresetName(g_cfg.renderPreset),
               "Quality preset (manual changes switch to CUSTOM)");
     ddDrawBox(1, renderTemporalName(g_cfg.renderTemporal),
               "Temporal filtering strategy");
+    ddDrawBox(2, cloudQualityName(g_cfg.cloudQuality),
+              "Cloud rendering: off / planar cirrus / volumetric slab");
+    ddDrawBox(3, tonemapCurveName(g_cfg.tonemapCurve),
+              "Tonemapping operator (tone curve)");
 }
 
 // ---------------------------------------------------------------- key names
@@ -858,39 +963,80 @@ void uiClick(int x, int yTop) {
                 g_ddOpen = -1;
                 return;
             }
+            if (g_ddOpen == 2) { // cloud quality
+                for (int o = 0; o < CQ_COUNT; ++o) {
+                    int ox, oy, ow, oh;
+                    ddOptionRect(2, o, ox, oy, ow, oh);
+                    if (inRect(x, y, ox, oy, ow, oh)) {
+                        if (o != g_cfg.cloudQuality) {
+                            g_cfg.cloudQuality = o;
+                            markRenderCustom();
+                            config_save();
+                        }
+                        g_ddOpen = -1;
+                        return;
+                    }
+                }
+                g_ddOpen = -1;
+                return;
+            }
+            if (g_ddOpen == 3) { // tonemap curve
+                for (int o = 0; o < TM_COUNT; ++o) {
+                    int ox, oy, ow, oh;
+                    ddOptionRect(3, o, ox, oy, ow, oh);
+                    if (inRect(x, y, ox, oy, ow, oh)) {
+                        if (o != g_cfg.tonemapCurve) {
+                            g_cfg.tonemapCurve = o;
+                            markRenderCustom();
+                            config_save();
+                        }
+                        g_ddOpen = -1;
+                        return;
+                    }
+                }
+                g_ddOpen = -1;
+                return;
+            }
 
             int bx, by, bw, bh;
             ddBoxRect(0, bx, by, bw, bh);
             if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 0; return; }
             ddBoxRect(1, bx, by, bw, bh);
             if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 1; return; }
+            ddBoxRect(2, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 2; return; }
+            ddBoxRect(3, bx, by, bw, bh);
+            if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 3; return; }
 
-            rnSliderRect(1, bx, by, bw, bh);
-            if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
-                g_dragSlider = 1;
-                rnSliderApplyMouse(1, x);
-                return;
-            }
-            rnSliderRect(4, bx, by, bw, bh);
-            if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
-                g_dragSlider = 4;
-                rnSliderApplyMouse(4, x);
-                return;
+            // sliders: 1 samples, 2 trace dist, 5 burst, 7 bounces,
+            //          12 cloud density, 13 wind speed, 15 denoise strength,
+            //          16 max accum frames
+            const int sliders[8] = { 1, 2, 5, 7, 12, 13, 15, 16 };
+            for (int k = 0; k < 8; ++k) {
+                int i = sliders[k];
+                rnSliderRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
+                    g_dragSlider = i;
+                    rnSliderApplyMouse(i, x);
+                    return;
+                }
             }
 
-            rnToggleRect(3, bx, by, bw, bh);
-            if (inRect(x, y, bx, by, bw, bh)) {
-                g_cfg.renderDenoise = g_cfg.renderDenoise ? 0 : 1;
-                markRenderCustom();
-                config_save();
-                return;
-            }
-            rnToggleRect(5, bx, by, bw, bh);
-            if (inRect(x, y, bx, by, bw, bh)) {
-                g_cfg.renderFreeze = g_cfg.renderFreeze ? 0 : 1;
-                markRenderCustom();
-                config_save();
-                return;
+            // toggles: 4 denoiser, 6 freeze, 8 shadows, 9 gi, 10 ao
+            const int toggles[5] = { 4, 6, 8, 9, 10 };
+            for (int k = 0; k < 5; ++k) {
+                int i = toggles[k];
+                rnToggleRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx, by, bw, bh)) {
+                    if (i == 4)      g_cfg.renderDenoise = g_cfg.renderDenoise ? 0 : 1;
+                    else if (i == 6) g_cfg.renderFreeze = g_cfg.renderFreeze ? 0 : 1;
+                    else if (i == 8) g_cfg.shadowsEnabled = g_cfg.shadowsEnabled ? 0 : 1;
+                    else if (i == 9) g_cfg.giEnabled = g_cfg.giEnabled ? 0 : 1;
+                    else             g_cfg.aoEnabled = g_cfg.aoEnabled ? 0 : 1;
+                    markRenderCustom();
+                    config_save();
+                    return;
+                }
             }
             return;
         }
