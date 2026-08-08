@@ -94,6 +94,7 @@ float    g_prevEffFov = -1.f;
 double   g_dayTime = 210.0;   // world clock (s); 600 s per full day at 1X
 double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
+int      g_blockSize = BSIZE_LARGE; // block placement size (Shift+wheel)
 float3   g_prevEye { 0, 0, 0 }, g_prevFwd { 0, 0, 0 };
 float    g_prevExposure = -1.f; // frozen-frame invalidation
 float    g_prevContrast = -1.f;
@@ -130,6 +131,7 @@ WorldState collectState() {
     ws.selected = (uint8_t)uiSelectedSlot();
     ws.sphereRadius = g_sphereRadius;
     ws.zoomLevel = g_zoomLevel;
+    ws.blockSize = (uint8_t)g_blockSize;
     return ws;
 }
 
@@ -146,12 +148,15 @@ void applyState(const WorldState& ws) {
     Item slots[9];
     for (int i = 0; i < 9; ++i) {
         slots[i].mat = ws.slotMat[i];
-        slots[i].shape = ws.slotShape[i];
+        // legacy saves: SHAPE_LARGE (0) and SHAPE_SMALL (1) both load as blocks
+        slots[i].shape = ws.slotShape[i] == (uint8_t)SHAPE_SPHERE
+                             ? SHAPE_SPHERE : SHAPE_BLOCK;
     }
     uiSetSlots(slots);
     uiSelectSlot(ws.selected < 9 ? ws.selected : 0);
     if (ws.sphereRadius >= 0.1f) g_sphereRadius = ws.sphereRadius;
     if (ws.zoomLevel > 0.01f) g_zoomLevel = ws.zoomLevel;
+    if (ws.blockSize <= (uint8_t)BSIZE_LARGE) g_blockSize = ws.blockSize;
 }
 
 // ------------------------------------------------------------------ app flow
@@ -325,6 +330,14 @@ void maybeRecenter() {
 }
 
 // ------------------------------------------------------------------ HUD
+const char* blockSizeName(int s) {
+    switch (s) {
+        case BSIZE_SMALL:  return "SMALL 0.125";
+        case BSIZE_MEDIUM: return "MEDIUM 0.5";
+        default:           return "LARGE 1.0";
+    }
+}
+
 // Top-left overlay (F3): absolute coordinates (GMP infinite precision) plus
 // all the info that used to be in the window title.
 void drawHud(int fps) {
@@ -369,10 +382,13 @@ void drawHud(int fps) {
                  mins / 60, mins % 60, (int)g_cfg.timeSpeed, ph, pm, ps);
 
         const Item* sel = uiSelectedItem();
-        char extra[64] = "";
+        char extra[80] = "";
         if (sel && sel->shape == SHAPE_SPHERE)
             snprintf(extra, sizeof(extra), "   ball R %.2f (Shift+wheel)",
                      g_sphereRadius);
+        else if (sel)
+            snprintf(extra, sizeof(extra), "   %s (Shift+wheel)",
+                     blockSizeName(g_blockSize));
         snprintf(l5, sizeof(l5), "slot %d: %s%s   %s   [1-9]slot [E]items [ESC]menu",
                  uiSelectedSlot() + 1, uiSelectedLabel(), extra,
                  g_player.fly ? "FLY" : "WALK");
@@ -398,10 +414,84 @@ void drawHud(int fps) {
     }
 }
 
+// bottom-right overlay: the held item plus the current placement size (blocks)
+// or radius (spheres) — the size is what Shift+wheel adjusts
+void drawHeldItemInfo() {
+    const Item* sel = uiSelectedItem();
+    if (!sel) return;
+    char line2[80];
+    if (sel->shape == SHAPE_SPHERE)
+        snprintf(line2, sizeof(line2), "R %.2f   [Shift+wheel]", g_sphereRadius);
+    else
+        snprintf(line2, sizeof(line2), "%s   [Shift+wheel]",
+                 blockSizeName(g_blockSize));
+    const char* line1 = uiSelectedLabel();
+    const int lineH = uiHudLineH();
+    int w1 = uiHudTextW(line1, 1.f), w2 = uiHudTextW(line2, 1.f);
+    int maxW = w1 > w2 ? w1 : w2;
+    float boxW = (float)maxW + 16.f, boxH = (float)(2 * lineH) + 10.f;
+    float x0 = WIN_W - boxW - 8.f, y0 = 8.f; // y is up from the bottom edge
+    uiHudRect(x0 - 6.f, y0, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
+    uiHudText(x0 + 3.f, y0 + lineH + 5.f, 1.f, line1);
+    uiHudText(x0 + 3.f, y0 + 4.f, 1.f, line2);
+}
+
 // ------------------------------------------------------------------ editing
 void worldEdited() {
     g_world.syncGPU();
     g_needReset = true;
+}
+
+// small slots per edge of the placed block (1 / 4 / 8)
+inline int blockSpan(int size) {
+    return size == BSIZE_LARGE ? SUB_SCALE : (size == BSIZE_MEDIUM ? 4 : 1);
+}
+
+// floor-to-multiple-of-4 (arithmetic shift: correct for negative coords)
+inline int align4(int v) { return (v >> 2) << 2; }
+
+// Where a block of the current size would land for a given pick. tx/ty/tz is
+// the large cell for BSIZE_LARGE, else the small-slot origin (window-local,
+// aligned to the size's own grid); min/max give the target AABB.
+struct PlaceTarget {
+    int   tx, ty, tz;
+    float minx, miny, minz, maxx, maxy, maxz;
+};
+
+void blockPlaceTarget(const Pick& pk, int size, PlaceTarget& t) {
+    float3 n = f3(pk.nx, pk.ny, pk.nz);
+    if (size == BSIZE_LARGE) {
+        if (pk.sphereIdx >= 0 || pk.isSmall) {
+            float3 p = f3(pk.px, pk.py, pk.pz) + n * 0.51f;
+            t.tx = (int)floorf(p.x); t.ty = (int)floorf(p.y); t.tz = (int)floorf(p.z);
+        } else {
+            t.tx = pk.cx + (int)lrintf(n.x);
+            t.ty = pk.cy + (int)lrintf(n.y);
+            t.tz = pk.cz + (int)lrintf(n.z);
+        }
+        t.minx = (float)t.tx; t.miny = (float)t.ty; t.minz = (float)t.tz;
+        t.maxx = t.minx + 1.f; t.maxy = t.miny + 1.f; t.maxz = t.minz + 1.f;
+        return;
+    }
+    const int span = blockSpan(size);
+    float3 p = f3(pk.px, pk.py, pk.pz) + n * (span * SMALL_SIZE * 0.5f + 1e-3f);
+    int gx = (int)floorf(p.x * (float)SUB_SCALE);
+    int gy = (int)floorf(p.y * (float)SUB_SCALE);
+    int gz = (int)floorf(p.z * (float)SUB_SCALE);
+    if (size == BSIZE_MEDIUM) { gx = align4(gx); gy = align4(gy); gz = align4(gz); }
+    t.tx = gx; t.ty = gy; t.tz = gz;
+    t.minx = gx * SMALL_SIZE; t.miny = gy * SMALL_SIZE; t.minz = gz * SMALL_SIZE;
+    t.maxx = (gx + span) * SMALL_SIZE; t.maxy = (gy + span) * SMALL_SIZE;
+    t.maxz = (gz + span) * SMALL_SIZE;
+}
+
+// all target voxels free + not overlapping the player
+bool canPlaceBlock(const PlaceTarget& t, int size) {
+    if (blockOverlapsPlayer(g_player, t.minx, t.miny, t.minz,
+                            t.maxx, t.maxy, t.maxz))
+        return false;
+    if (size == BSIZE_LARGE) return g_world.largeCellEmpty(t.tx, t.ty, t.tz);
+    return g_world.smallRegionEmpty(t.tx, t.ty, t.tz, blockSpan(size));
 }
 
 inline float frand(uint32_t& s) {
@@ -483,16 +573,42 @@ void doBreak() {
     } else if (pk.isSmall) {
         int sx = pk.cx * 8 + pk.sx, sy = pk.cy * 8 + pk.sy, sz = pk.cz * 8 + pk.sz;
         uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
-        changed = g_world.setSmallLocal(sx, sy, sz, MAT_EMPTY);
-        if (changed) {
-            save_journal_small(g_world.originBlockX() * 8 + sx,
-                               g_world.originBlockY() * 8 + sy,
-                               g_world.originBlockZ() * 8 + sz, MAT_EMPTY);
-            float3 c = f3((float)sx * SMALL_SIZE + SMALL_SIZE * 0.5f,
-                          (float)sy * SMALL_SIZE + SMALL_SIZE * 0.5f,
-                          (float)sz * SMALL_SIZE + SMALL_SIZE * 0.5f);
-            spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 4,
-                                SMALL_SIZE, 0.02f, 0.5f, false);
+        // a complete aligned 4x4x4 same-material group is a medium block:
+        // break it as a unit; anything else breaks one small block at a time
+        int gx = align4(sx), gy = align4(sy), gz = align4(sz);
+        bool full = m != MAT_EMPTY;
+        for (int dz = 0; dz < 4 && full; ++dz)
+            for (int dy = 0; dy < 4 && full; ++dy)
+                for (int dx = 0; dx < 4 && full; ++dx)
+                    if (g_world.voxelAtSmall(gx + dx, gy + dy, gz + dz) != m)
+                        full = false;
+        if (full) {
+            for (int dz = 0; dz < 4; ++dz)
+                for (int dy = 0; dy < 4; ++dy)
+                    for (int dx = 0; dx < 4; ++dx) {
+                        g_world.setSmallLocal(gx + dx, gy + dy, gz + dz, MAT_EMPTY);
+                        save_journal_small(g_world.originBlockX() * 8 + gx + dx,
+                                           g_world.originBlockY() * 8 + gy + dy,
+                                           g_world.originBlockZ() * 8 + gz + dz,
+                                           MAT_EMPTY);
+                    }
+            changed = true;
+            float3 c = f3((gx + 2) * SMALL_SIZE, (gy + 2) * SMALL_SIZE,
+                          (gz + 2) * SMALL_SIZE);
+            spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 12,
+                                0.5f, 0.045f, 0.7f, false);
+        } else {
+            changed = g_world.setSmallLocal(sx, sy, sz, MAT_EMPTY);
+            if (changed) {
+                save_journal_small(g_world.originBlockX() * 8 + sx,
+                                   g_world.originBlockY() * 8 + sy,
+                                   g_world.originBlockZ() * 8 + sz, MAT_EMPTY);
+                float3 c = f3((float)sx * SMALL_SIZE + SMALL_SIZE * 0.5f,
+                              (float)sy * SMALL_SIZE + SMALL_SIZE * 0.5f,
+                              (float)sz * SMALL_SIZE + SMALL_SIZE * 0.5f);
+                spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 4,
+                                    SMALL_SIZE, 0.02f, 0.5f, false);
+            }
         }
     } else {
         uint8_t m = g_world.largeAtLocal(pk.cx, pk.cy, pk.cz);
@@ -529,38 +645,34 @@ void doPlace() {
         SphereD s{ ax, ay, az, r, item->mat };
         changed = g_world.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
         if (changed) save_journal_sphere_add(s);
-    } else if (item->shape == SHAPE_LARGE) {
-        int tx, ty, tz;
-        if (pk.sphereIdx >= 0 || pk.isSmall) {
-            float3 p = f3(pk.px, pk.py, pk.pz) + n * 0.51f;
-            tx = (int)floorf(p.x); ty = (int)floorf(p.y); tz = (int)floorf(p.z);
-        } else {
-            tx = pk.cx + (int)lrintf(n.x);
-            ty = pk.cy + (int)lrintf(n.y);
-            tz = pk.cz + (int)lrintf(n.z);
-        }
-        if (g_world.largeAtLocal(tx, ty, tz) == MAT_EMPTY &&
-            !blockOverlapsPlayer(g_player, (float)tx, (float)ty, (float)tz,
-                                 tx + 1.f, ty + 1.f, tz + 1.f)) {
-            changed = g_world.setLargeLocal(tx, ty, tz, item->mat);
-            if (changed)
-                save_journal_large(g_world.originBlockX() + tx,
-                                   g_world.originBlockY() + ty,
-                                   g_world.originBlockZ() + tz, item->mat);
-        }
-    } else { // small block
-        float3 p = f3(pk.px, pk.py, pk.pz) + n * (SMALL_SIZE * 0.5f + 1e-3f);
-        int sx = (int)floorf(p.x * 8.f), sy = (int)floorf(p.y * 8.f),
-            sz = (int)floorf(p.z * 8.f);
-        if (g_world.voxelAtSmall(sx, sy, sz) == MAT_EMPTY &&
-            !blockOverlapsPlayer(g_player, sx * SMALL_SIZE, sy * SMALL_SIZE,
-                                 sz * SMALL_SIZE, (sx + 1) * SMALL_SIZE,
-                                 (sy + 1) * SMALL_SIZE, (sz + 1) * SMALL_SIZE)) {
-            changed = g_world.setSmallLocal(sx, sy, sz, item->mat);
-            if (changed)
-                save_journal_small(g_world.originBlockX() * 8 + sx,
-                                   g_world.originBlockY() * 8 + sy,
-                                   g_world.originBlockZ() * 8 + sz, item->mat);
+    } else { // block: one item, size from Shift+wheel (large / medium / small)
+        PlaceTarget t;
+        blockPlaceTarget(pk, g_blockSize, t);
+        if (canPlaceBlock(t, g_blockSize)) {
+            if (g_blockSize == BSIZE_LARGE) {
+                changed = g_world.setLargeLocal(t.tx, t.ty, t.tz, item->mat);
+                if (changed)
+                    save_journal_large(g_world.originBlockX() + t.tx,
+                                       g_world.originBlockY() + t.ty,
+                                       g_world.originBlockZ() + t.tz, item->mat);
+            } else if (g_blockSize == BSIZE_MEDIUM) {
+                for (int dz = 0; dz < 4; ++dz)
+                    for (int dy = 0; dy < 4; ++dy)
+                        for (int dx = 0; dx < 4; ++dx)
+                            changed |= g_world.setSmallLocal(t.tx + dx, t.ty + dy,
+                                                             t.tz + dz, item->mat);
+                if (changed)
+                    save_journal_medium(g_world.originBlockX() * 8 + t.tx,
+                                        g_world.originBlockY() * 8 + t.ty,
+                                        g_world.originBlockZ() * 8 + t.tz,
+                                        item->mat);
+            } else {
+                changed = g_world.setSmallLocal(t.tx, t.ty, t.tz, item->mat);
+                if (changed)
+                    save_journal_small(g_world.originBlockX() * 8 + t.tx,
+                                       g_world.originBlockY() * 8 + t.ty,
+                                       g_world.originBlockZ() * 8 + t.tz, item->mat);
+            }
         }
     }
 
@@ -658,11 +770,15 @@ void processEvents() {
                 bool shiftB = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
                 const Item* selItem = uiSelectedItem();
                 bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
-                // wheel priority: Shift+wheel = sphere size (when a sphere item
-                // is selected) > zoom-wheel > hotbar cycle
+                bool blockSel = selItem && selItem->shape != SHAPE_SPHERE;
+                // wheel priority: Shift+wheel = sphere radius (when a sphere
+                // item is selected) or block size (when a block item is
+                // selected) > zoom-wheel > hotbar cycle
                 if (ev.xbutton.button == Button4) {
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fminf(2.0f, g_sphereRadius * 1.1f);
+                    else if (gameKeys && shiftB && blockSel)
+                        g_blockSize = (g_blockSize + 1) % 3; // up = larger
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
                     else if (gameKeys) uiCycleSlot(-1);
                     break;
@@ -670,6 +786,8 @@ void processEvents() {
                 if (ev.xbutton.button == Button5) {
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
+                    else if (gameKeys && shiftB && blockSel)
+                        g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
                     else if (gameKeys) uiCycleSlot(1);
                     break;
@@ -750,21 +868,57 @@ void blitFrame(const unsigned char* pixels) {
     glDisable(GL_TEXTURE_2D);
 }
 
-// 3D inverted outline around the voxel/sphere under the crosshair
-void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
+// Blit the ray-traced scene's per-pixel depth into the GL depth buffer so
+// world-space overlays (break debris, voxel outline, placement preview) are
+// occluded correctly by blocks. Called once per game frame, right after the
+// frame blit; the overlays then draw with a real depth test.
+// Two legacy-GL pitfalls: depth is only written while the depth test is
+// ENABLED (blit with GL_ALWAYS so every pixel passes), and glDrawPixels also
+// paints the current raster color into the color buffer, so color writes must
+// be masked off or the whole window gets overdrawn white.
+static void blitSceneDepth() {
+    glClearDepth(1.0);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glDepthMask(GL_TRUE);
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glPixelZoom((float)WIN_W / rt_width(), (float)WIN_H / rt_height());
+    glRasterPos2i(0, 0);
+    glDrawPixels(rt_width(), rt_height(), GL_DEPTH_COMPONENT, GL_FLOAT,
+                 rt_depth());
+    glPixelZoom(1.f, 1.f);
+    glPopAttrib(); // restores depth-test/color-mask state
+}
+
+// shared camera matrices for the world-space overlays (voxel outline,
+// placement preview, particle cubes); must match the rt_depth projection
+static void overlayCamMatrices(const CamParams& cam, float m[16], float pr[16]) {
     float3 r = cam.right, u = cam.up, f = cam.fwd;
-    float m[16] = {};
+    for (int i = 0; i < 16; ++i) { m[i] = 0.f; pr[i] = 0.f; }
     m[0] = r.x;  m[4] = r.y;  m[8]  = r.z;   m[12] = -dot3(r, cam.pos);
     m[1] = u.x;  m[5] = u.y;  m[9]  = u.z;   m[13] = -dot3(u, cam.pos);
     m[2] = -f.x; m[6] = -f.y; m[10] = -f.z;  m[14] =  dot3(f, cam.pos);
     m[15] = 1.f;
     const float nearP = GL_NEAR, farP = GL_FAR;
-    float pr[16] = {};
     pr[0] = 1.f / (cam.tanHalfFov * cam.aspect);
     pr[5] = 1.f / cam.tanHalfFov;
     pr[10] = (farP + nearP) / (nearP - farP);
     pr[11] = -1.f;
     pr[14] = 2.f * farP * nearP / (nearP - farP);
+}
+
+// 3D inverted outline around the voxel/sphere under the crosshair. Depth-tested
+// against the ray-traced scene depth (blitSceneDepth) so edges hidden behind
+// blocks are not drawn through them.
+void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
+    float m[16], pr[16];
+    overlayCamMatrices(cam, m, pr);
     glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
     glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
 
@@ -772,6 +926,9 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
     glDisable(GL_BLEND);
     glEnable(GL_COLOR_LOGIC_OP);
     glLogicOp(GL_INVERT);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
     glLineWidth(g_cfg.cursorThickness);
     glColor3f(1.f, 1.f, 1.f);
 
@@ -831,7 +988,78 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
     }
     glLineWidth(1.f);
     glDisable(GL_COLOR_LOGIC_OP);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
+}
+
+// placement preview: a translucent ghost of the block that would be placed at
+// the current size's grid position (material tint; red when the target is
+// blocked or overlaps the player). Depth-tested against the scene like the
+// voxel outline, so the ghost hides behind geometry.
+void drawPlacementPreview(const CamParams& cam, const Pick& pk) {
+    const Item* item = uiSelectedItem();
+    if (!item || item->shape == SHAPE_SPHERE) return;
+    PlaceTarget t;
+    blockPlaceTarget(pk, g_blockSize, t);
+    bool ok = canPlaceBlock(t, g_blockSize);
+
+    float m[16], pr[16];
+    overlayCamMatrices(cam, m, pr);
+    glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
+    glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
+
+    const float e = 0.002f;
+    float minx = t.minx - e, miny = t.miny - e, minz = t.minz - e;
+    float maxx = t.maxx + e, maxy = t.maxy + e, maxz = t.maxz + e;
+
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    // translucent fill
+    float3 c = breakColor(item->mat);
+    if (ok) glColor4f(c.x, c.y, c.z, 0.22f);
+    else    glColor4f(0.90f, 0.25f, 0.20f, 0.30f);
+    glBegin(GL_QUADS);
+    glVertex3f(maxx, miny, minz); glVertex3f(maxx, miny, maxz);
+    glVertex3f(maxx, maxy, maxz); glVertex3f(maxx, maxy, minz);
+    glVertex3f(minx, miny, maxz); glVertex3f(minx, miny, minz);
+    glVertex3f(minx, maxy, minz); glVertex3f(minx, maxy, maxz);
+    glVertex3f(minx, maxy, minz); glVertex3f(maxx, maxy, minz);
+    glVertex3f(maxx, maxy, maxz); glVertex3f(minx, maxy, maxz);
+    glVertex3f(minx, miny, maxz); glVertex3f(maxx, miny, maxz);
+    glVertex3f(maxx, miny, minz); glVertex3f(minx, miny, minz);
+    glVertex3f(minx, miny, maxz); glVertex3f(maxx, miny, maxz);
+    glVertex3f(maxx, maxy, maxz); glVertex3f(minx, maxy, maxz);
+    glVertex3f(maxx, miny, minz); glVertex3f(minx, miny, minz);
+    glVertex3f(minx, maxy, minz); glVertex3f(minx, miny, maxz);
+    glEnd();
+
+    // white/red wire border on top of the fill
+    if (ok) glColor4f(1.f, 1.f, 1.f, 0.85f);
+    else    glColor4f(1.f, 0.35f, 0.30f, 0.9f);
+    glLineWidth(2.f);
+    glBegin(GL_LINES);
+    glVertex3f(minx,miny,minz); glVertex3f(maxx,miny,minz);
+    glVertex3f(minx,miny,maxz); glVertex3f(maxx,miny,maxz);
+    glVertex3f(minx,maxy,minz); glVertex3f(maxx,maxy,minz);
+    glVertex3f(minx,maxy,maxz); glVertex3f(maxx,maxy,maxz);
+    glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz);
+    glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz);
+    glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz);
+    glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz);
+    glVertex3f(minx,miny,minz); glVertex3f(minx,maxy,minz);
+    glVertex3f(maxx,miny,minz); glVertex3f(maxx,maxy,minz);
+    glVertex3f(minx,miny,maxz); glVertex3f(minx,maxy,maxz);
+    glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz);
+    glEnd();
+    glLineWidth(1.f);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_DEPTH_TEST);
 }
 
 // ------------------------------------------------------------------ particles
@@ -932,19 +1160,8 @@ static void drawParticles(const CamParams& cam) {
         dist[j + 1] = di; idx[j + 1] = pi;
     }
 
-    float3 r = cam.right, u = cam.up, f = cam.fwd;
-    float m[16] = {};
-    m[0] = r.x;  m[4] = r.y;  m[8]  = r.z;   m[12] = -dot3(r, cam.pos);
-    m[1] = u.x;  m[5] = u.y;  m[9]  = u.z;   m[13] = -dot3(u, cam.pos);
-    m[2] = -f.x; m[6] = -f.y; m[10] = -f.z;  m[14] =  dot3(f, cam.pos);
-    m[15] = 1.f;
-    const float nearP = GL_NEAR, farP = GL_FAR;
-    float pr[16] = {};
-    pr[0] = 1.f / (cam.tanHalfFov * cam.aspect);
-    pr[5] = 1.f / cam.tanHalfFov;
-    pr[10] = (farP + nearP) / (nearP - farP);
-    pr[11] = -1.f;
-    pr[14] = 2.f * farP * nearP / (nearP - farP);
+    float m[16], pr[16];
+    overlayCamMatrices(cam, m, pr);
     // Save the caller's GL state: the ray-traced frame and every UI overlay
     // drawn after us assume the default state (GL_BLEND on, blend func
     // SRC_ALPHA/ONE_MINUS_SRC_ALPHA). Leaving our temporary additive/disabled
@@ -952,31 +1169,9 @@ static void drawParticles(const CamParams& cam) {
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
                  GL_CURRENT_BIT);
     glDisable(GL_TEXTURE_2D);
-
-    // Blit the ray-traced scene's per-pixel depth into the depth buffer so
-    // particles get occluded by blocks. Clear to far first: sky pixels carry
-    // no solid surface, so debris in front of the sky stays visible.
-    // Two legacy-GL pitfalls: depth is only written while the depth test is
-    // ENABLED (blit with GL_ALWAYS so every pixel passes), and glDrawPixels
-    // also paints the current raster color into the color buffer, so color
-    // writes must be masked off or the whole window gets overdrawn white.
-    glClearDepth(1.0);
-    glClear(GL_DEPTH_BUFFER_BIT);
-    glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    // the scene depth was already blitted by blitSceneDepth this frame
     glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_ALWAYS);
-    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glPixelZoom((float)WIN_W / rt_width(), (float)WIN_H / rt_height());
-    glRasterPos2i(0, 0);
-    glDrawPixels(rt_width(), rt_height(), GL_DEPTH_COMPONENT, GL_FLOAT,
-                 rt_depth());
-    glPixelZoom(1.f, 1.f);
-    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
-
-    // camera matrices for the particle cubes
+    glDepthMask(GL_FALSE);
     glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
     glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
     glDepthFunc(GL_LESS);
@@ -1385,15 +1580,20 @@ int main() {
         cam.frame = g_accumFrame;
         if (!g_frozen) rt_render(cam);
 
-        // display: frame + break-debris + voxel outline + HUD + UI overlay
+        // display: frame + scene depth + break-debris + voxel outline +
+        // placement preview + held-item info + HUD + UI overlay
         blitFrame(rt_pixels());
+        blitSceneDepth();
         drawParticles(cam);
         if (!uiAnyOverlayOpen()) {
             Pick pk;
-            if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk))
+            if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk)) {
                 drawVoxelOutline(cam, pk);
+                drawPlacementPreview(cam, pk);
+            }
             drawCrosshair();
         }
+        drawHeldItemInfo();
         if (g_showHud) drawHud(fpsShown);
         uiDraw();
         glXSwapBuffers(g_dpy, g_win);

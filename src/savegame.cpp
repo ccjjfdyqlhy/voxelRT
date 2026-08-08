@@ -14,12 +14,13 @@ namespace {
 
 const char* SAVE_ROOT = "saves";
 
-const uint32_t STATE_MAGIC = 0x33535756; // 'VWS3' (adds winCY)
+const uint32_t STATE_MAGIC = 0x34535756; // 'VWS4' (adds blockSize)
 const uint32_t SET_MAGIC   = 0x32535856; // 'VXS2'
 const uint32_t JRN_MAGIC   = 0x324A5756; // 'VWJ2'
 const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 
-enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3 };
+enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3,
+                         REC_MEDIUM = 4 }; // aligned 4x4x4 small-slot group
 
 const long JOURNAL_COMPACT_BYTES = 8L * 1024 * 1024;
 
@@ -260,6 +261,14 @@ void replayJournal(World& w) {
                 fread(&z, 8, 1, f) != 1 || fread(&m, 1, 1, f) != 1) break;
             if (type == REC_LARGE) w.setLargeAbs(x, y, z, m);
             else                   w.setSmallAbs(x, y, z, m);
+        } else if (type == REC_MEDIUM) {
+            int64_t x, y, z; uint8_t m;
+            if (fread(&x, 8, 1, f) != 1 || fread(&y, 8, 1, f) != 1 ||
+                fread(&z, 8, 1, f) != 1 || fread(&m, 1, 1, f) != 1) break;
+            for (int dz = 0; dz < 4; ++dz)
+                for (int dy = 0; dy < 4; ++dy)
+                    for (int dx = 0; dx < 4; ++dx)
+                        w.setSmallAbs(x + dx, y + dy, z + dz, m);
         } else if (type == REC_SPH_ADD || type == REC_SPH_DEL) {
             SphereD s;
             if (fread(&s.x, 8, 1, f) != 1 || fread(&s.y, 8, 1, f) != 1 ||
@@ -486,6 +495,12 @@ void save_journal_large(int64_t x, int64_t y, int64_t z, uint8_t mat) {
 
 void save_journal_small(int64_t sx, int64_t sy, int64_t sz, uint8_t mat) {
     jput((uint8_t)REC_SMALL);
+    jput(sx); jput(sy); jput(sz);
+    jput(mat);
+}
+
+void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat) {
+    jput((uint8_t)REC_MEDIUM);
     jput(sx); jput(sy); jput(sz);
     jput(mat);
 }

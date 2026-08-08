@@ -124,8 +124,6 @@ void drawIcon(uint8_t mat, int shape, float cx, float cy, float size) {
     float r, g, b;
     matColor(mat, r, g, b);
     if (shape == SHAPE_SPHERE)      circle(cx, cy, size * 0.5f, r, g, b, 1.f);
-    else if (shape == SHAPE_SMALL)  rect(cx - size * 0.25f, cy - size * 0.25f,
-                                         size * 0.5f, size * 0.5f, r, g, b, 1.f);
     else                            rect(cx - size * 0.5f, cy - size * 0.5f,
                                          size, size, r, g, b, 1.f);
 }
@@ -186,30 +184,25 @@ void glassButtonDisabled(float x, float y, float w, float h, const char* label,
 // ---------------------------------------------------------------- catalog
 struct CatEntry { uint8_t mat; int shape; const char* label; const char* name; };
 
+// One block item per material (placement size is a mode: Shift+wheel), plus a
+// sphere item for the decorative materials. Blocks of different sizes mix
+// freely inside a large cell, each snapped to its own grid.
 const CatEntry CATALOG[] = {
-    { MAT_QUARTZ,  SHAPE_LARGE,  "Quartz",      "QUARTZ BLOCK" },
-    { MAT_QUARTZ,  SHAPE_SMALL,  "Quartz S",    "QUARTZ SMALL BLOCK" },
+    { MAT_QUARTZ,  SHAPE_BLOCK,  "Quartz",      "QUARTZ BLOCK" },
+    { MAT_MIRROR,  SHAPE_BLOCK,  "Mirror",      "MIRROR BLOCK" },
+    { MAT_GOLD,    SHAPE_BLOCK,  "Gold",        "GOLD BLOCK" },
+    { MAT_GLASS,   SHAPE_BLOCK,  "Glass",       "GLASS BLOCK" },
+    { MAT_ACRYLIC, SHAPE_BLOCK,  "Acrylic",     "ACRYLIC BLOCK" },
+    { MAT_LIGHT,   SHAPE_BLOCK,  "Light",       "LIGHT BLOCK" },
+    { MAT_STONE,   SHAPE_BLOCK,  "Stone",       "STONE BLOCK" },
+    { MAT_DIRT,    SHAPE_BLOCK,  "Dirt",        "DIRT BLOCK" },
+    { MAT_PLANT,   SHAPE_BLOCK,  "Plant",       "PLANT BLOCK" },
     { MAT_QUARTZ,  SHAPE_SPHERE, "Quartz Ball", "QUARTZ SPHERE" },
-    { MAT_MIRROR,  SHAPE_LARGE,  "Mirror",      "MIRROR BLOCK" },
-    { MAT_MIRROR,  SHAPE_SMALL,  "Mirror S",    "MIRROR SMALL BLOCK" },
     { MAT_MIRROR,  SHAPE_SPHERE, "Mirror Ball", "MIRROR SPHERE" },
-    { MAT_GOLD,    SHAPE_LARGE,  "Gold",        "GOLD BLOCK" },
-    { MAT_GOLD,    SHAPE_SMALL,  "Gold S",      "GOLD SMALL BLOCK" },
     { MAT_GOLD,    SHAPE_SPHERE, "Gold Ball",   "GOLD SPHERE" },
-    { MAT_GLASS,   SHAPE_LARGE,  "Glass",       "GLASS BLOCK" },
-    { MAT_GLASS,   SHAPE_SMALL,  "Glass S",     "GLASS SMALL BLOCK" },
     { MAT_GLASS,   SHAPE_SPHERE, "Glass Ball",  "GLASS SPHERE" },
-    { MAT_ACRYLIC, SHAPE_LARGE,  "Acrylic",     "ACRYLIC BLOCK" },
-    { MAT_ACRYLIC, SHAPE_SMALL,  "Acrylic S",   "ACRYLIC SMALL BLOCK" },
     { MAT_ACRYLIC, SHAPE_SPHERE, "Acrylic Ball","ACRYLIC SPHERE" },
-    { MAT_LIGHT,   SHAPE_LARGE,  "Light",       "LIGHT BLOCK" },
-    { MAT_LIGHT,   SHAPE_SMALL,  "Light S",     "LIGHT SMALL BLOCK" },
     { MAT_LIGHT,   SHAPE_SPHERE, "Light Ball",  "LIGHT SPHERE" },
-    { MAT_STONE,   SHAPE_LARGE,  "Stone",       "STONE BLOCK" },
-    { MAT_STONE,   SHAPE_SMALL,  "Stone S",     "STONE SMALL BLOCK" },
-    { MAT_DIRT,    SHAPE_LARGE,  "Dirt",        "DIRT BLOCK" },
-    { MAT_DIRT,    SHAPE_SMALL,  "Dirt S",      "DIRT SMALL BLOCK" },
-    { MAT_PLANT,   SHAPE_SMALL,  "Plant",       "PLANT" },
 };
 const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
 
@@ -996,7 +989,7 @@ int uiSlotCount() { return 9; }
 int uiSelectedSlot() { return g_sel; }
 void uiSelectSlot(int i) { if (i >= 0 && i < 9) g_sel = i; }
 void uiCycleSlot(int dir) { g_sel = (g_sel + dir + 9) % 9; }
-void uiClearSlot() { g_slots[g_sel] = Item{ MAT_EMPTY, SHAPE_LARGE }; }
+void uiClearSlot() { g_slots[g_sel] = Item{ MAT_EMPTY, SHAPE_BLOCK }; }
 void uiGetSlots(Item* out) { for (int i = 0; i < 9; ++i) out[i] = g_slots[i]; }
 void uiSetSlots(const Item* in) { for (int i = 0; i < 9; ++i) g_slots[i] = in[i]; }
 
@@ -1564,7 +1557,7 @@ void uiDraw() {
         drawText(x + (CELL_W - tw) * 0.5f, y + 6.f, 1.0f, CATALOG[i].label);
     }
 
-    const char* foot = "E/Esc close   X clear slot   wheel select slot";
+    const char* foot = "E/Esc close   X clear slot   wheel select slot   Shift+wheel block size";
     for (int i = 0; i < CATALOG_N; ++i) {
         int x, y; cellRect(i, x, y);
         if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H)) { foot = CATALOG[i].name; break; }
