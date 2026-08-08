@@ -19,7 +19,13 @@ procedurally generated world and arbitrary-precision coordinates.
   World buffers are sized at runtime and grow with the render distance, so
   the 128-chunk maximum only costs memory when actually selected.
 - **Two-level voxel model**: 1.0-unit large blocks with optional nested 8×8×8
-  small-block sub-grids (0.125 units), plus analytic spheres.
+  small-block sub-grids (0.125 units), plus analytic spheres. Every block
+  material is a single item whose placement size is a mode (`Shift`+wheel):
+  large (1.0), medium (0.5) or small (0.125). A medium block fills an aligned
+  4×4×4 small-slot group, and all three sizes mix freely inside one large
+  cell, each snapped to its own grid (1.0 / 0.5 / 0.125). A large block can
+  be placed wherever its cell region is completely empty — including cells
+  whose sub-grid was fully broken out, which auto-collapses back to empty.
 - **9 materials**: Quartz, Mirror, Gold, Glass, Acrylic, emissive Light,
   and the natural Stone, Dirt, Plant. Glass and Acrylic are real
   dielectrics: they refract view rays *and* transmit sunlight and lamp
@@ -27,12 +33,16 @@ procedurally generated world and arbitrary-precision coordinates.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
   and moon, stars at night, and wind-driven clouds — planar cirrus and a
   volumetric slab, with three quality levels (off / planar / volumetric).
-- **Sandbox editing**: break and place large blocks, small blocks, and
-  resizable spheres; AABB physics with fly mode (double-tap jump).
+- **Sandbox editing**: one block item per material with a `Shift`+wheel
+  adjustable placement size (large / medium / small), plus resizable spheres;
+  a semi-transparent placement preview shows the exact target voxel (red when
+  blocked), and a full medium block breaks as a unit. AABB physics with fly
+  mode (double-tap jump).
 - **Break debris**: destroyed voxels burst into sun-lit particle cubes with
   real voxel collision (they fall, bounce and settle on whatever is below);
-  light blocks scatter glowing embers. Debris is occluded correctly by the
-  ray-traced scene via a per-pixel depth map.
+  light blocks scatter glowing embers. Debris, the voxel outline and the
+  placement preview are all occluded correctly by the ray-traced scene via a
+  per-pixel depth map.
 - **Dual-GPU rendering** (split-frame): two NVIDIA cards can render
   horizontal frame bands concurrently; the strategy (single GPU 0 / GPU 1 /
   dual + split ratio) is configurable in OPTIONS → INFRA and applies live.
@@ -101,7 +111,7 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | Left mouse | Break block |
 | Right mouse | Place block / sphere |
 | `V` (hold) | Zoom (telescope); wheel adjusts zoom depth |
-| `Shift` + wheel | Sphere radius (when a sphere is selected) |
+| `Shift` + wheel | Sphere radius when a sphere is held; block placement size (large 1.0 / medium 0.5 / small 0.125) when a block is held |
 | `F3` | Toggle the info HUD (absolute coordinates, FPS, day time, play time) |
 | `ESC` | Pause menu / back (scenes → options → pause hierarchy) |
 
@@ -112,7 +122,7 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 - **Scenes** live under `saves/<scene>/`:
   - `meta.bin` — scene metadata (name, created / last opened, play time)
   - `state.bin` — world clock, window origin + local player position,
-    velocity/view, hotbar
+    velocity/view, hotbar, block placement size
   - `journal.bin` — incremental edit journal (absolute coordinates),
     replayed on load; compacted into the set files when it grows large
   - `set_<sx>_<sy>_<sz>.bin` — snapshot of one *set* (8×8×8 chunks =
@@ -153,7 +163,15 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   precision.
 - **Two-level DDA**: the GPU traces 1-unit large blocks with a 3D DDA; cells
   marked `MAT_SUBDIV` recurse into an 8×8×8 small-block grid traced at
-  0.125-unit resolution, then analytic spheres are intersected.
+  0.125-unit resolution, then analytic spheres are intersected. Medium blocks
+  add no representation of their own: they are just 4×4×4 filled small slots,
+  which is exactly why different sizes mix and align naturally in one cell.
+- **Mixed-size editing**: `World::largeCellEmpty` lets a large block overwrite
+  a cell whose sub-grid is fully empty, and `Chunk::setSmall` auto-recycles
+  the pool slot of a sub-grid that empties out (reverting it to a plain empty
+  cell). A medium placement is journaled as one `REC_MEDIUM` record (the
+  aligned 4×4×4 group origin) and replayed as 64 small slots; breaking
+  detects a complete same-material group and clears it as a unit.
 - **Temporal filtering**: camera/world motion triggers a hard reset
   (blend = 1); the Classic mode uses a small EMA while time flows (blend =
   0.12) and true accumulation when paused (blend = 1/N); the Fast mode bursts
@@ -171,6 +189,8 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   halo so the ATrous denoiser is seam-free); each device keeps a full world
   mirror, uploads are broadcast, and both bands render concurrently with
   async readback into one host framebuffer.
-- **Particle occlusion**: the path tracer also outputs a per-pixel GL depth
-  map; the legacy-GL particle pass blits it into the depth buffer so debris
-  is correctly hidden behind blocks.
+- **GL overlay occlusion**: the path tracer outputs a per-pixel depth map
+  that is blitted into the GL depth buffer every frame; break debris, the
+  voxel outline and the placement preview draw against it with a real depth
+  test, so nothing bleeds through blocks (the outline used to ignore depth
+  and could be seen through geometry).

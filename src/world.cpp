@@ -95,12 +95,26 @@ bool Chunk::setSmall(int slx, int sly, int slz, uint8_t m) {
     int ci = ((slz >> 3) * CHUNK + (sly >> 3)) * CHUNK + (slx >> 3);
     if (cells[ci] != MAT_SUBDIV) {
         if (cells[ci] != MAT_EMPTY) return false; // solid large block
+        if (m == MAT_EMPTY) return true;          // already empty, nothing to do
         int slot = allocSlot();
         cells[ci] = MAT_SUBDIV;
         subdiv[ci] = slot;
     }
     sub[(size_t)subdiv[ci] * SUB_CELLS +
         ((slz & 7) * SUB_SCALE + (sly & 7)) * SUB_SCALE + (slx & 7)] = m;
+    // auto-cleanup: a fully emptied sub-grid reverts to a plain empty cell,
+    // recycling the pool slot and allowing large-block placement here again
+    if (m == MAT_EMPTY) {
+        const uint8_t* g = &sub[(size_t)subdiv[ci] * SUB_CELLS];
+        bool any = false;
+        for (int i = 0; i < SUB_CELLS; ++i)
+            if (g[i] != MAT_EMPTY) { any = true; break; }
+        if (!any) {
+            freeSlot(subdiv[ci]);
+            subdiv[ci] = -1;
+            cells[ci] = MAT_EMPTY;
+        }
+    }
     return true;
 }
 
@@ -244,6 +258,26 @@ const uint8_t* World::subGridAtLocal(int x, int y, int z) {
              CHUNK + (int)floorMod(ax, CHUNK);
     if (c->cells[ci] != MAT_SUBDIV || c->subdiv[ci] < 0) return nullptr;
     return &c->sub[(size_t)c->subdiv[ci] * SUB_CELLS];
+}
+
+bool World::largeCellEmpty(int x, int y, int z) {
+    uint8_t m = largeAtLocal(x, y, z);
+    if (m == MAT_EMPTY) return true;
+    if (m != MAT_SUBDIV) return false;
+    const uint8_t* sub = subGridAtLocal(x, y, z);
+    if (!sub) return true;
+    for (int i = 0; i < SUB_CELLS; ++i)
+        if (sub[i] != MAT_EMPTY) return false;
+    return true;
+}
+
+bool World::smallRegionEmpty(int sx, int sy, int sz, int span) {
+    for (int z = 0; z < span; ++z)
+        for (int y = 0; y < span; ++y)
+            for (int x = 0; x < span; ++x)
+                if (voxelAtSmall(sx + x, sy + y, sz + z) != MAT_EMPTY)
+                    return false;
+    return true;
 }
 
 uint8_t World::voxelAtSmall(int sx, int sy, int sz) {

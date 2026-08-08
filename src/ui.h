@@ -10,7 +10,15 @@
 #include "renderer.h"
 #include <cstddef>
 
-enum BlockShape { SHAPE_LARGE = 0, SHAPE_SMALL = 1, SHAPE_SPHERE = 2 };
+// Item shapes. All block materials are ONE item (SHAPE_BLOCK); the placement
+// size (large / medium / small) is a mode toggled with Shift+wheel, not part
+// of the item. Spheres stay separate items. Old saves used SHAPE_LARGE = 0 and
+// SHAPE_SMALL = 1 for blocks: both load as SHAPE_BLOCK (see applyState).
+enum BlockShape { SHAPE_BLOCK = 0, SHAPE_SPHERE = 2 };
+
+// block placement sizes (Shift+wheel): the medium block fills an aligned
+// 4x4x4 group of small slots (0.5 units); each size snaps to its own grid
+enum BlockSize { BSIZE_SMALL = 0, BSIZE_MEDIUM = 1, BSIZE_LARGE = 2 };
 
 struct Item {
     uint8_t mat;    // MAT_EMPTY = empty slot

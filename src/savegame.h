@@ -41,6 +41,7 @@ struct WorldState {
     uint8_t fly = 0, onGround = 0, selected = 0;
     uint8_t slotMat[9]   = {};     // MAT_EMPTY = empty slot
     uint8_t slotShape[9] = {};
+    uint8_t blockSize = 2;         // block placement size (BlockSize)
 };
 
 struct SceneMeta {
@@ -79,5 +80,8 @@ bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz);
 // journaling (call after each successful edit; absolute coordinates)
 void save_journal_large(int64_t x, int64_t y, int64_t z, uint8_t mat);
 void save_journal_small(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);
+// medium block = one record for an aligned 4x4x4 small-slot group (sx,sy,sz
+// is the group origin in absolute small coordinates)
+void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);
 void save_journal_sphere_add(const SphereD& s);
 void save_journal_sphere_remove(const SphereD& s); // matched by value

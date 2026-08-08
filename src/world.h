@@ -121,6 +121,11 @@ public:
     uint8_t voxelAtSmall(int sx, int sy, int sz);   // local small coords
     // pointer to the 512-byte small grid of a subdivided local cell (or null)
     const uint8_t* subGridAtLocal(int x, int y, int z);
+    // a large cell can host a new large block: plain empty, or a subdivided
+    // cell whose 512 small slots are all empty (mixed-size placement)
+    bool    largeCellEmpty(int x, int y, int z);
+    // all span^3 small slots starting at (sx,sy,sz) are empty (span 1 or 4)
+    bool    smallRegionEmpty(int sx, int sy, int sz, int span);
     bool    setLargeLocal(int x, int y, int z, uint8_t m);
     bool    setSmallLocal(int sx, int sy, int sz, uint8_t m);
 
