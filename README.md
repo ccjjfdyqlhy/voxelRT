@@ -54,8 +54,12 @@ procedurally generated world and arbitrary-precision coordinates.
   exploration: per-set chunk snapshots plus an incremental edit journal.
 - **Left-docked menus** with borderless translucent glass buttons (teal
   Continue/Resume, colourless otherwise, whitening on hover), rebindable
-  keys, and in-game options grouped in Graphics / Renderer / Infra / Keybind
-  tabs.
+  keys, and in-game options grouped in Graphics / Renderer / Overlay / Infra
+  / Keybind tabs. The Overlay tab tunes the crosshair, voxel outline and
+  placement preview (on/off, width, brightness, opacity).
+- **Scene loading with a progress bar**: opening a scene shows a progress UI
+  (over the animated menu world) while the edit journal replays incrementally
+  and the render window is rebuilt — no more frozen frame on world load.
 - **Render pipeline options**: quality presets (Low…Ultra), paths-per-pixel,
   trace distance, bounce depth, sun shadows, indirect GI, contact AO, cloud
   density / wind, tonemap curve (Reinhard / ACES / AgX), denoiser strength

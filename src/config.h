@@ -68,8 +68,20 @@ struct Config {
     float renderScale;      // internal render resolution scale
     float renderDistChunks; // the render window: world window size in chunks
                             // (8 blocks each) that the GPU sees around the player
-    float cursorThickness;  // voxel outline line width (px)
     float timeSpeed;        // day/night cycle speed multiplier
+    // ---- Overlay (screen-space crosshair + world-space outlines/previews)
+    int   crosshairEnabled;    // 0/1 draw the center crosshair
+    float crosshairSize;       // crosshair pixel size
+    float crosshairBrightness; // 0..1 crosshair colour scale
+    float crosshairOpacity;    // 0..1 crosshair alpha
+    int   outlineEnabled;      // 0/1 draw the aimed-voxel outline
+    float outlineThickness;    // voxel outline line width (px)
+    float outlineBrightness;   // 0..1 outline colour scale
+    float outlineOpacity;      // 0..1 outline alpha
+    int   previewEnabled;      // 0/1 draw the placement preview ghost
+    float previewThickness;    // preview wire border width (px)
+    float previewBrightness;   // 0..1 preview colour scale
+    float previewOpacity;      // 0..1 preview fill alpha
     // ---- Renderer (path-tracing pipeline)
     int   renderPreset;     // RenderPreset
     int   renderSamples;    // paths per pixel per frame

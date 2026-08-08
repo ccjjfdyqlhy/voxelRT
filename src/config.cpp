@@ -41,8 +41,20 @@ void setDefaults() {
     g_cfg.contrast = 1.0f;
     g_cfg.renderScale = 1.0f;
     g_cfg.renderDistChunks = 32.f; // render window (chunks)
-    g_cfg.cursorThickness = 2.0f;
     g_cfg.timeSpeed = 4.0f;
+    // ---- Overlay
+    g_cfg.crosshairEnabled = 1;
+    g_cfg.crosshairSize = 14.f;
+    g_cfg.crosshairBrightness = 1.0f;
+    g_cfg.crosshairOpacity = 1.0f;
+    g_cfg.outlineEnabled = 1;
+    g_cfg.outlineThickness = 2.0f; // was cursor_thickness in older configs
+    g_cfg.outlineBrightness = 1.0f;
+    g_cfg.outlineOpacity = 1.0f;
+    g_cfg.previewEnabled = 1;
+    g_cfg.previewThickness = 2.0f;
+    g_cfg.previewBrightness = 1.0f;
+    g_cfg.previewOpacity = 0.25f;
     // ---- Renderer
     renderPresetApply(RP_HIGH); // sets all render options to the default preset
     g_cfg.traceDist = 256.f;
@@ -82,8 +94,22 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "contrast"))     g_cfg.contrast = (float)v;
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
     else if (!strcmp(k, "render_distance")) g_cfg.renderDistChunks = (float)v;
-    else if (!strcmp(k, "cursor_thickness")) g_cfg.cursorThickness = (float)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
+    // ---- Overlay
+    else if (!strcmp(k, "crosshair_enabled"))    g_cfg.crosshairEnabled = (int)v;
+    else if (!strcmp(k, "crosshair_size"))       g_cfg.crosshairSize = (float)v;
+    else if (!strcmp(k, "crosshair_brightness")) g_cfg.crosshairBrightness = (float)v;
+    else if (!strcmp(k, "crosshair_opacity"))    g_cfg.crosshairOpacity = (float)v;
+    else if (!strcmp(k, "outline_enabled"))      g_cfg.outlineEnabled = (int)v;
+    else if (!strcmp(k, "outline_thickness"))    g_cfg.outlineThickness = (float)v;
+    else if (!strcmp(k, "outline_brightness"))   g_cfg.outlineBrightness = (float)v;
+    else if (!strcmp(k, "outline_opacity"))      g_cfg.outlineOpacity = (float)v;
+    else if (!strcmp(k, "preview_enabled"))      g_cfg.previewEnabled = (int)v;
+    else if (!strcmp(k, "preview_thickness"))    g_cfg.previewThickness = (float)v;
+    else if (!strcmp(k, "preview_brightness"))   g_cfg.previewBrightness = (float)v;
+    else if (!strcmp(k, "preview_opacity"))      g_cfg.previewOpacity = (float)v;
+    // legacy key: renamed to outline_thickness
+    else if (!strcmp(k, "cursor_thickness"))     g_cfg.outlineThickness = (float)v;
     // ---- Renderer
     else if (!strcmp(k, "render_preset"))  g_cfg.renderPreset = (int)v;
     else if (!strcmp(k, "render_samples")) g_cfg.renderSamples = (int)v;
@@ -141,8 +167,20 @@ void config_save() {
     fprintf(f, "contrast %.3f\n", g_cfg.contrast);
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
-    fprintf(f, "cursor_thickness %.2f\n", g_cfg.cursorThickness);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
+    // ---- Overlay
+    fprintf(f, "crosshair_enabled %d\n", g_cfg.crosshairEnabled);
+    fprintf(f, "crosshair_size %.0f\n", g_cfg.crosshairSize);
+    fprintf(f, "crosshair_brightness %.2f\n", g_cfg.crosshairBrightness);
+    fprintf(f, "crosshair_opacity %.2f\n", g_cfg.crosshairOpacity);
+    fprintf(f, "outline_enabled %d\n", g_cfg.outlineEnabled);
+    fprintf(f, "outline_thickness %.2f\n", g_cfg.outlineThickness);
+    fprintf(f, "outline_brightness %.2f\n", g_cfg.outlineBrightness);
+    fprintf(f, "outline_opacity %.2f\n", g_cfg.outlineOpacity);
+    fprintf(f, "preview_enabled %d\n", g_cfg.previewEnabled);
+    fprintf(f, "preview_thickness %.2f\n", g_cfg.previewThickness);
+    fprintf(f, "preview_brightness %.2f\n", g_cfg.previewBrightness);
+    fprintf(f, "preview_opacity %.2f\n", g_cfg.previewOpacity);
     // ---- Renderer
     fprintf(f, "render_preset %d\n", g_cfg.renderPreset);
     fprintf(f, "render_samples %d\n", g_cfg.renderSamples);

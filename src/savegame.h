@@ -73,6 +73,17 @@ bool save_world_exists();               // a state file exists in the scene
 bool save_load_world(World& w);         // journal replay (sets stream lazily)
 void save_flush(World& w, const WorldState& s); // also updates meta.bin
 
+// ---- incremental journal replay (scene-loading progress bar)
+struct JournalReader {
+    std::vector<uint8_t> data; // whole journal buffer (magic + records)
+    size_t pos = 0;            // next record offset
+};
+bool  save_journal_begin(JournalReader& r);  // loads journal.bin; false if none
+float save_journal_progress(const JournalReader& r); // 0..1 (1 when none/empty)
+// applies up to maxRecords records to the world; sets done when finished
+size_t save_journal_step(World& w, JournalReader& r, size_t maxRecords,
+                         bool& done);
+
 // pull one set file into the world's chunk cache (no-op if missing);
 // used by World::ensureChunk
 bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz);

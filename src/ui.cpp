@@ -208,7 +208,7 @@ const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
-enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND };
+enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_OVERLAY, TAB_INFRA, TAB_KEYBIND };
 
 int  g_winW = 0, g_winH = 0;
 Item g_slots[9] = {};
@@ -298,7 +298,7 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
 
 // graphics sliders (display & appearance; the render-window size stays here,
 // pipeline options like the GPU trace distance live in the renderer tab)
-constexpr int SLIDERS = 7;
+constexpr int SLIDERS = 6;
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
@@ -329,7 +329,6 @@ const SliderDef SLIDER_DEFS[SLIDERS] = {
     { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
     { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
     { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
-    { "CURSOR THICKNESS", 0.5f,  6.f,  0.5f,  "Voxel outline line width (pixels)" },
     { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
 };
 
@@ -340,7 +339,6 @@ float* sliderValuePtr(int i) {
         case 2: return &g_cfg.contrast;
         case 3: return &g_cfg.renderScale;
         case 4: return &g_cfg.renderDistChunks;
-        case 5: return &g_cfg.cursorThickness;
         default: return &g_cfg.timeSpeed;
     }
 }
@@ -374,7 +372,6 @@ void sliderDraw(int i) {
     else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
     else if (i == 4) snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
-    else if (i == 5) snprintf(val, sizeof(val), "%.1fPX", v);
     else             snprintf(val, sizeof(val), "%dX", (int)v);
     glColor4f(0.95f, 0.95f, 0.95f, 1.f);
     drawText((float)lx, (float)ly, 1.0f, d.label);
@@ -866,6 +863,89 @@ void infraTabDraw() {
     }
 }
 
+// ---------------------------------------------------------------- overlay tab
+// Row layout reuses the renderer tab rows (rnRowY / rnSliderRect /
+// rnToggleRect / rnLabel / rnValueText). Rows:
+//   0 CROSSHAIR toggle        1 size        2 brightness    3 opacity
+//   4 VOXEL OUTLINE toggle    5 width       6 brightness    7 opacity
+//   8 PLACEMENT PREVIEW toggle 9 width      10 brightness   11 opacity
+constexpr int OV_SLIDERS[8] = { 1, 2, 3, 5, 6, 7, 10, 11 };
+constexpr int OV_TOGGLES[3] = { 0, 4, 8 };
+
+void overlayToggleApply(int i) {
+    if (i == 0)      g_cfg.crosshairEnabled = g_cfg.crosshairEnabled ? 0 : 1;
+    else if (i == 4) g_cfg.outlineEnabled   = g_cfg.outlineEnabled   ? 0 : 1;
+    else             g_cfg.previewEnabled   = g_cfg.previewEnabled   ? 0 : 1;
+    config_save();
+}
+
+void overlaySliderApply(int i, int mouseX) {
+    int x, y, w, h;
+    rnSliderRect(i, x, y, w, h);
+    float t = (float)(mouseX - x) / (float)w;
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    float v = t;
+    if (i == 1)       v = roundf(4.f + t * 36.f);               // crosshair size 4..40
+    else if (i == 5)  v = roundf((1.f + t * 7.f) * 0.5f) * 0.5f; // outline width 1..8
+    else if (i == 9)  v = roundf((1.f + t * 5.f) * 0.5f) * 0.5f; // preview width 1..6
+    else if (i == 11) v = roundf((0.05f + t * 0.95f) / 0.05f) * 0.05f; // preview opacity 0.05..1
+    else              v = roundf((0.1f + t * 0.9f) / 0.05f) * 0.05f; // brightness/opacity 0.1..1
+    bool changed = false;
+    switch (i) {
+        case 1:  if (v != g_cfg.crosshairSize)       { g_cfg.crosshairSize = v; changed = true; } break;
+        case 2:  if (v != g_cfg.crosshairBrightness) { g_cfg.crosshairBrightness = v; changed = true; } break;
+        case 3:  if (v != g_cfg.crosshairOpacity)    { g_cfg.crosshairOpacity = v; changed = true; } break;
+        case 5:  if (v != g_cfg.outlineThickness)    { g_cfg.outlineThickness = v; changed = true; } break;
+        case 6:  if (v != g_cfg.outlineBrightness)   { g_cfg.outlineBrightness = v; changed = true; } break;
+        case 7:  if (v != g_cfg.outlineOpacity)      { g_cfg.outlineOpacity = v; changed = true; } break;
+        case 9:  if (v != g_cfg.previewThickness)    { g_cfg.previewThickness = v; changed = true; } break;
+        case 10: if (v != g_cfg.previewBrightness)   { g_cfg.previewBrightness = v; changed = true; } break;
+        case 11: if (v != g_cfg.previewOpacity)      { g_cfg.previewOpacity = v; changed = true; } break;
+    }
+    if (changed) config_save();
+}
+
+void overlayTabDraw() {
+    // ---- crosshair
+    rnLabel(0, "CROSSHAIR");
+    rnToggleDraw(0, g_cfg.crosshairEnabled != 0, "Center crosshair (on/off)");
+    rnLabel(1, "CROSSHAIR SIZE");
+    rnSliderDraw(1, g_cfg.crosshairSize, 4.f, 40.f, "%.0f PX",
+                 "Crosshair size in pixels");
+    rnLabel(2, "CROSSHAIR BRIGHTNESS");
+    rnSliderDraw(2, g_cfg.crosshairBrightness, 0.1f, 1.f, "%.2f",
+                 "Crosshair colour strength (white scale)");
+    rnLabel(3, "CROSSHAIR OPACITY");
+    rnSliderDraw(3, g_cfg.crosshairOpacity, 0.1f, 1.f, "%.2f",
+                 "Crosshair transparency (0.1 = faint)");
+    // ---- voxel outline
+    rnLabel(4, "VOXEL OUTLINE");
+    rnToggleDraw(4, g_cfg.outlineEnabled != 0,
+                 "Wire outline around the voxel under the crosshair");
+    rnLabel(5, "OUTLINE WIDTH");
+    rnSliderDraw(5, g_cfg.outlineThickness, 1.f, 8.f, "%.1f PX",
+                 "Outline line width (pixels)");
+    rnLabel(6, "OUTLINE BRIGHTNESS");
+    rnSliderDraw(6, g_cfg.outlineBrightness, 0.1f, 1.f, "%.2f",
+                 "Outline colour strength (white scale)");
+    rnLabel(7, "OUTLINE OPACITY");
+    rnSliderDraw(7, g_cfg.outlineOpacity, 0.1f, 1.f, "%.2f",
+                 "Outline transparency (0.1 = faint)");
+    // ---- placement preview
+    rnLabel(8, "PLACEMENT PREVIEW");
+    rnToggleDraw(8, g_cfg.previewEnabled != 0,
+                 "Ghost of the block that would be placed (Shift+wheel place size)");
+    rnLabel(9, "PREVIEW WIDTH");
+    rnSliderDraw(9, g_cfg.previewThickness, 1.f, 6.f, "%.1f PX",
+                 "Preview wire border width (pixels)");
+    rnLabel(10, "PREVIEW BRIGHTNESS");
+    rnSliderDraw(10, g_cfg.previewBrightness, 0.1f, 1.f, "%.2f",
+                 "Preview colour strength (white scale)");
+    rnLabel(11, "PREVIEW OPACITY");
+    rnSliderDraw(11, g_cfg.previewOpacity, 0.05f, 1.f, "%.2f",
+                 "Preview ghost transparency (0.05 = barely visible)");
+}
+
 // ---------------------------------------------------------------- key names
 void keyName(int ks, char* out, int outSize) {
     const char* s = XKeysymToString((KeySym)ks);
@@ -1090,6 +1170,7 @@ void uiSetMouse(int x, int yTop) {
     if (g_dragSlider >= 0 && g_lmbDown) {
         if (g_optTab == TAB_RENDERER) rnSliderApplyMouse(g_dragSlider, g_mx);
         else if (g_optTab == TAB_GRAPHICS) sliderApplyMouse(g_dragSlider, g_mx);
+        else if (g_optTab == TAB_OVERLAY) overlaySliderApply(g_dragSlider, g_mx);
         else if (g_optTab == TAB_INFRA && g_dragSlider == IF_DRAG_SPLIT)
             infraSplitApply(g_mx);
     }
@@ -1139,7 +1220,7 @@ void uiClick(int x, int yTop) {
     }
 
     if (g_screen == SCR_OPTIONS) {
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < 5; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             if (inRect(x, y, opX() + 12, ry, OP_SIDE - 24, 38)) {
                 g_optTab = i; g_bindWait = -1; g_ddOpen = -1;
@@ -1289,6 +1370,25 @@ void uiClick(int x, int yTop) {
                 if (inRect(x, y, tx - 6, ty - 8, tw + 12, th + 16)) {
                     g_dragSlider = i;
                     sliderApplyMouse(i, x);
+                    return;
+                }
+            }
+        } else if (g_optTab == TAB_OVERLAY) {
+            int bx, by, bw, bh;
+            for (int k = 0; k < 8; ++k) {
+                int i = OV_SLIDERS[k];
+                rnSliderRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
+                    g_dragSlider = i;
+                    overlaySliderApply(i, x);
+                    return;
+                }
+            }
+            for (int k = 0; k < 3; ++k) {
+                int i = OV_TOGGLES[k];
+                rnToggleRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx, by, bw, bh)) {
+                    overlayToggleApply(i);
                     return;
                 }
             }
@@ -1451,8 +1551,8 @@ void uiDraw() {
         rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-        const char* tabs[4] = { "Graphics", "Renderer", "Infra", "Keybind" };
-        for (int i = 0; i < 4; ++i) {
+        const char* tabs[5] = { "Graphics", "Renderer", "Overlay", "Infra", "Keybind" };
+        for (int i = 0; i < 5; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             bool selTab = (i == g_optTab);
             bool hover = inRect(g_mx, g_my, opX() + 12, ry, OP_SIDE - 24, 38);
@@ -1474,6 +1574,9 @@ void uiDraw() {
         } else if (g_optTab == TAB_RENDERER) {
             rendererTabDraw();
             defaultTip = "Preset switches to CUSTOM when you adjust options";
+        } else if (g_optTab == TAB_OVERLAY) {
+            overlayTabDraw();
+            defaultTip = "Crosshair / voxel outline / placement preview - changes apply instantly";
         } else if (g_optTab == TAB_INFRA) {
             infraTabDraw();
             defaultTip = "GPU strategy applies instantly (the world re-uploads)";
