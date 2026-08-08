@@ -174,32 +174,124 @@ void ensureMenuWorld() {
     g_menuAccum = 1;
 }
 
-void enterGame(const char* scene) {
-    save_set_scene(scene);
-    save_set_last_scene(scene);
-    g_world.init();
-    g_worldReady = true;
-    g_world.setWindowChunks((int)g_cfg.renderDistChunks);
-    if (!save_load_world(g_world)) g_world.buildDemo();
-    g_player = Player{};
-    g_player.pos = f3(64.f, 1.0f, 90.0f); // fresh world: window origin == 0
-    g_player.yaw = 0.f; g_player.pitch = -0.05f;
-    {
-        WorldState ws;
-        if (save_state_load(ws)) applyState(ws);
+// ------------------------------------------------------------------ loading
+// Scene loading runs as a state machine inside the main loop so a progress
+// bar can be shown while the journal replays and the window is uploaded:
+//   0 init world + start journal   1 incremental journal replay
+//   2 demo build (fresh) + GPU sync 3 hold bar (min display time) + finish
+bool   g_loading = false;
+int    g_loadStage = 0;
+float  g_loadProgress = 0.f;   // 0..1
+double g_loadStart = 0.0;
+bool   g_loadNeedDemo = false;
+char   g_loadScene[64] = "";
+JournalReader g_loadJournal;
+
+double nowSeconds(); // defined in the input section below
+
+void startLoadingScene(const char* scene) {
+    if (g_loading) return; // ignore re-entry (stray clicks during a load)
+    snprintf(g_loadScene, sizeof(g_loadScene), "%s", scene);
+    g_loading = true;
+    g_loadStage = 0;
+    g_loadProgress = 0.f;
+    g_loadStart = nowSeconds();
+    g_loadNeedDemo = false;
+    g_loadJournal = JournalReader{};
+}
+
+// advance the loading state machine; returns true once the game is entered
+bool stepLoading() {
+    switch (g_loadStage) {
+        case 0: { // init the world + decide demo vs journal replay
+            save_set_scene(g_loadScene);
+            save_set_last_scene(g_loadScene);
+            g_world.init();
+            g_worldReady = true;
+            g_world.setWindowChunks((int)g_cfg.renderDistChunks);
+            g_loadNeedDemo = !save_world_exists();
+            if (g_loadNeedDemo || !save_journal_begin(g_loadJournal)) {
+                g_loadStage = 2;
+                g_loadProgress = g_loadNeedDemo ? 0.05f : 0.85f;
+            } else {
+                g_loadStage = 1;
+                g_loadProgress = 0.05f;
+            }
+            return false;
+        }
+        case 1: { // incremental journal replay (time-budgeted per frame)
+            bool done = false;
+            double t0 = nowSeconds();
+            while (!done && nowSeconds() - t0 < 0.004)
+                save_journal_step(g_world, g_loadJournal, 512, done);
+            g_loadProgress = 0.05f + 0.80f * save_journal_progress(g_loadJournal);
+            if (done) g_loadStage = 2;
+            return false;
+        }
+        case 2: { // demo build (fresh world)
+            if (g_loadNeedDemo) {
+                g_world.buildDemo();
+                g_loadNeedDemo = false;
+                g_loadProgress = 0.92f;
+                return false; // one extra frame so the bar visibly fills
+            }
+            g_loadProgress = 0.94f;
+            g_loadStage = 3;
+            return false;
+        }
+        case 3: { // apply the saved player/window state, THEN upload to the
+                  // GPU so the mirror is built for the restored window origin
+            g_player = Player{};
+            g_player.pos = f3(64.f, 1.0f, 90.0f); // fresh world: window origin 0
+            g_player.yaw = 0.f; g_player.pitch = -0.05f;
+            WorldState ws;
+            if (save_state_load(ws)) applyState(ws); // restores winCX/CY/CZ
+            g_world.windowDirty = true;
+            g_world.syncGPU();
+            g_loadProgress = 1.f;
+            g_loadStage = 4;
+            return false;
+        }
+        default: { // hold the full bar a beat, then enter the game
+            g_loadProgress = 1.f;
+            if (nowSeconds() - g_loadStart < 0.30) return false;
+            g_accumFrame = 1;
+            g_accumSamples = 0;
+            g_frozen = false;
+            g_needReset = true;
+            g_zoom = 1.f;
+            g_prevExposure = -1.f; // force invalidation-state refresh
+            g_lastSpaceTap = -1.0;
+            g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
+            uiResume();
+            g_app = APP_GAME;
+            g_loading = false;
+            return true;
+        }
     }
-    g_world.windowDirty = true;
-    g_world.syncGPU();
-    g_accumFrame = 1;
-    g_accumSamples = 0;
-    g_frozen = false;
-    g_needReset = true;
-    g_zoom = 1.f;
-    g_prevExposure = -1.f; // force invalidation-state refresh
-    g_lastSpaceTap = -1.0;
-    g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
-    uiResume();
-    g_app = APP_GAME;
+    return true;
+}
+
+// full-screen loading overlay: dark veil + title + progress bar + percent
+void drawLoadingScreen() {
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    uiHudRect(0.f, 0.f, (float)WIN_W, (float)WIN_H, 0.f, 0.f, 0.f, 0.60f);
+    char title[96];
+    snprintf(title, sizeof(title), "Loading %s", g_loadScene);
+    float tw = (float)uiHudTextW(title, 2.f);
+    uiHudText((WIN_W - tw) * 0.5f, WIN_H * 0.5f + 34.f, 2.f, title);
+    const float barW = 480.f, barH = 16.f;
+    float bx = (WIN_W - barW) * 0.5f, by = WIN_H * 0.5f - 60.f;
+    uiHudRect(bx, by, barW, barH, 0.10f, 0.10f, 0.14f, 0.9f);
+    uiHudRect(bx, by, barW * g_loadProgress, barH, 0.13f, 0.72f, 0.62f, 1.f);
+    char pct[16];
+    snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadProgress * 100.f));
+    float pw = (float)uiHudTextW(pct, 1.f);
+    uiHudText((WIN_W - pw) * 0.5f, by - 28.f, 1.f, pct);
 }
 
 void backToMenu() {
@@ -913,24 +1005,26 @@ static void overlayCamMatrices(const CamParams& cam, float m[16], float pr[16]) 
     pr[14] = 2.f * farP * nearP / (nearP - farP);
 }
 
-// 3D inverted outline around the voxel/sphere under the crosshair. Depth-tested
+// Colour-tinted outline around the voxel/sphere under the crosshair
+// (brightness/opacity/width configurable in OPTIONS → OVERLAY). Depth-tested
 // against the ray-traced scene depth (blitSceneDepth) so edges hidden behind
 // blocks are not drawn through them.
 void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
+    if (!g_cfg.outlineEnabled) return;
     float m[16], pr[16];
     overlayCamMatrices(cam, m, pr);
     glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
     glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
 
     glDisable(GL_TEXTURE_2D);
-    glDisable(GL_BLEND);
-    glEnable(GL_COLOR_LOGIC_OP);
-    glLogicOp(GL_INVERT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glEnable(GL_DEPTH_TEST);
     glDepthFunc(GL_LEQUAL);
     glDepthMask(GL_FALSE);
-    glLineWidth(g_cfg.cursorThickness);
-    glColor3f(1.f, 1.f, 1.f);
+    glLineWidth(g_cfg.outlineThickness);
+    float b = g_cfg.outlineBrightness;
+    glColor4f(b, b, b, g_cfg.outlineOpacity);
 
     if (pk.sphereIdx >= 0 && pk.sphereIdx < (int)g_world.spheres.size()) {
         const SphereD& sd = g_world.spheres[pk.sphereIdx];
@@ -987,10 +1081,8 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
         glEnd();
     }
     glLineWidth(1.f);
-    glDisable(GL_COLOR_LOGIC_OP);
     glDepthMask(GL_TRUE);
     glDisable(GL_DEPTH_TEST);
-    glEnable(GL_BLEND);
 }
 
 // placement preview: a translucent ghost of the block that would be placed at
@@ -999,7 +1091,7 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
 // voxel outline, so the ghost hides behind geometry.
 void drawPlacementPreview(const CamParams& cam, const Pick& pk) {
     const Item* item = uiSelectedItem();
-    if (!item || item->shape == SHAPE_SPHERE) return;
+    if (!item || item->shape == SHAPE_SPHERE || !g_cfg.previewEnabled) return;
     PlaceTarget t;
     blockPlaceTarget(pk, g_blockSize, t);
     bool ok = canPlaceBlock(t, g_blockSize);
@@ -1020,10 +1112,11 @@ void drawPlacementPreview(const CamParams& cam, const Pick& pk) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    // translucent fill
+    // translucent fill (alpha scaled by preview opacity, tint by brightness)
     float3 c = breakColor(item->mat);
-    if (ok) glColor4f(c.x, c.y, c.z, 0.22f);
-    else    glColor4f(0.90f, 0.25f, 0.20f, 0.30f);
+    float br = g_cfg.previewBrightness, op = g_cfg.previewOpacity;
+    if (ok) glColor4f(c.x * br, c.y * br, c.z * br, 0.22f * op);
+    else    glColor4f(0.90f * br, 0.25f * br, 0.20f * br, 0.30f * op);
     glBegin(GL_QUADS);
     glVertex3f(maxx, miny, minz); glVertex3f(maxx, miny, maxz);
     glVertex3f(maxx, maxy, maxz); glVertex3f(maxx, maxy, minz);
@@ -1039,10 +1132,11 @@ void drawPlacementPreview(const CamParams& cam, const Pick& pk) {
     glVertex3f(minx, maxy, minz); glVertex3f(minx, miny, maxz);
     glEnd();
 
-    // white/red wire border on top of the fill
-    if (ok) glColor4f(1.f, 1.f, 1.f, 0.85f);
-    else    glColor4f(1.f, 0.35f, 0.30f, 0.9f);
-    glLineWidth(2.f);
+    // white/red wire border on top of the fill (brightness/width configurable)
+    float br2 = g_cfg.previewBrightness;
+    if (ok) glColor4f(br2, br2, br2, 0.85f);
+    else    glColor4f(br2, 0.35f * br2, 0.30f * br2, 0.9f);
+    glLineWidth(g_cfg.previewThickness);
     glBegin(GL_LINES);
     glVertex3f(minx,miny,minz); glVertex3f(maxx,miny,minz);
     glVertex3f(minx,miny,maxz); glVertex3f(maxx,miny,maxz);
@@ -1203,23 +1297,24 @@ static void drawParticles(const CamParams& cam) {
 
 // small cross at screen center, always drawn with color inversion
 void drawCrosshair() {
+    if (!g_cfg.crosshairEnabled) return;
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_TEXTURE_2D);
-    glDisable(GL_BLEND);
-    glEnable(GL_COLOR_LOGIC_OP);
-    glLogicOp(GL_INVERT);
-    float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
-    glColor3f(1.f, 1.f, 1.f);
-    glBegin(GL_QUADS);
-    glVertex2f(cx - 7, cy - 1); glVertex2f(cx + 7, cy - 1);
-    glVertex2f(cx + 7, cy + 1); glVertex2f(cx - 7, cy + 1);
-    glVertex2f(cx - 1, cy - 7); glVertex2f(cx + 1, cy - 7);
-    glVertex2f(cx + 1, cy + 7); glVertex2f(cx - 1, cy + 7);
-    glEnd();
-    glDisable(GL_COLOR_LOGIC_OP);
     glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
+    float half = g_cfg.crosshairSize * 0.5f;
+    float th = fmaxf(1.f, g_cfg.crosshairSize / 7.f);
+    float b = g_cfg.crosshairBrightness;
+    glColor4f(b, b, b, g_cfg.crosshairOpacity);
+    glBegin(GL_QUADS);
+    glVertex2f(cx - half, cy - th); glVertex2f(cx + half, cy - th);
+    glVertex2f(cx + half, cy + th); glVertex2f(cx - half, cy + th);
+    glVertex2f(cx - th, cy - half); glVertex2f(cx + th, cy - half);
+    glVertex2f(cx + th, cy + half); glVertex2f(cx - th, cy + half);
+    glEnd();
 }
 
 // menu background: static camera over the demo world, time flowing
@@ -1322,7 +1417,7 @@ int main() {
         {
             char sceneName[64];
             if (uiTakeOpenScene(sceneName, sizeof(sceneName)))
-                enterGame(sceneName);
+                startLoadingScene(sceneName);
         }
         if (uiTakeBackToMenu()) backToMenu();
 
@@ -1364,6 +1459,16 @@ int main() {
             }
             g_needReset = true;
             g_menuAccum = 1;
+        }
+
+        // ============================== scene loading (progress bar UI)
+        if (g_loading) {
+            renderMenuFrame(); // animated menu world as the backdrop
+            blitFrame(rt_pixels());
+            stepLoading();
+            drawLoadingScreen();
+            glXSwapBuffers(g_dpy, g_win);
+            continue;
         }
 
         // ============================== main menu frame

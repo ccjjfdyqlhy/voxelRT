@@ -245,43 +245,92 @@ void truncateJournal() {
     fclose(f);
 }
 
-void replayJournal(World& w) {
-    char path[320];
-    scenePath(path, sizeof(path), "journal.bin");
-    FILE* f = fopen(path, "rb");
-    if (!f) return;
-    uint32_t magic = 0;
-    if (fread(&magic, 4, 1, f) != 1 || magic != JRN_MAGIC) { fclose(f); return; }
-    for (;;) {
-        uint8_t type;
-        if (fread(&type, 1, 1, f) != 1) break;
-        if (type == REC_LARGE || type == REC_SMALL) {
-            int64_t x, y, z; uint8_t m;
-            if (fread(&x, 8, 1, f) != 1 || fread(&y, 8, 1, f) != 1 ||
-                fread(&z, 8, 1, f) != 1 || fread(&m, 1, 1, f) != 1) break;
-            if (type == REC_LARGE) w.setLargeAbs(x, y, z, m);
-            else                   w.setSmallAbs(x, y, z, m);
-        } else if (type == REC_MEDIUM) {
-            int64_t x, y, z; uint8_t m;
-            if (fread(&x, 8, 1, f) != 1 || fread(&y, 8, 1, f) != 1 ||
-                fread(&z, 8, 1, f) != 1 || fread(&m, 1, 1, f) != 1) break;
+// apply one record at *p (which must hold type + payload); returns bytes
+// consumed (>= 1) or 0 when the record is truncated/invalid
+size_t applyJournalRecord(World& w, uint8_t type, const uint8_t* p,
+                          size_t remaining) {
+    auto take = [&](size_t n) -> bool { return remaining >= n; };
+    if (type == REC_LARGE || type == REC_SMALL || type == REC_MEDIUM) {
+        if (!take(25)) return 0;
+        int64_t x, y, z; uint8_t m;
+        std::memcpy(&x, p, 8);      p += 8;
+        std::memcpy(&y, p, 8);      p += 8;
+        std::memcpy(&z, p, 8);      p += 8;
+        m = *p;                     p += 1;
+        if (type == REC_LARGE)      w.setLargeAbs(x, y, z, m);
+        else if (type == REC_MEDIUM)
             for (int dz = 0; dz < 4; ++dz)
                 for (int dy = 0; dy < 4; ++dy)
                     for (int dx = 0; dx < 4; ++dx)
                         w.setSmallAbs(x + dx, y + dy, z + dz, m);
-        } else if (type == REC_SPH_ADD || type == REC_SPH_DEL) {
-            SphereD s;
-            if (fread(&s.x, 8, 1, f) != 1 || fread(&s.y, 8, 1, f) != 1 ||
-                fread(&s.z, 8, 1, f) != 1 || fread(&s.r, 4, 1, f) != 1 ||
-                fread(&s.mat, 4, 1, f) != 1) break;
-            if (type == REC_SPH_ADD) w.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
-            else                     w.removeSphereNear(s);
-        } else break;
+        else                        w.setSmallAbs(x, y, z, m);
+        return 25;
     }
-    fclose(f);
+    if (type == REC_SPH_ADD || type == REC_SPH_DEL) {
+        if (!take(32)) return 0;
+        SphereD s;
+        std::memcpy(&s.x, p, 8);   p += 8;
+        std::memcpy(&s.y, p, 8);   p += 8;
+        std::memcpy(&s.z, p, 8);   p += 8;
+        std::memcpy(&s.r, p, 4);   p += 4;
+        std::memcpy(&s.mat, p, 4); p += 4;
+        if (type == REC_SPH_ADD) w.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
+        else                     w.removeSphereNear(s);
+        return 32;
+    }
+    return 0; // unknown record type: stop
+}
+
+void replayJournal(World& w) {
+    JournalReader r;
+    if (!save_journal_begin(r)) return;
+    bool done = false;
+    while (!done) save_journal_step(w, r, (size_t)1 << 20, done);
 }
 
 } // namespace
+
+// ------------------------------------------------------------- journal replay
+bool save_journal_begin(JournalReader& r) {
+    char path[320];
+    scenePath(path, sizeof(path), "journal.bin");
+    long sz = fileSize(path);
+    if (sz <= 0) return false;
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    std::vector<uint8_t> buf((size_t)sz);
+    bool ok = fread(buf.data(), 1, (size_t)sz, f) == (size_t)sz;
+    fclose(f);
+    if (!ok || buf.size() < 4) return false;
+    r.data = std::move(buf);
+    // a compacted journal starts with the magic header; a fresh append-only
+    // journal holds raw records only - accept both
+    uint32_t magic = 0;
+    std::memcpy(&magic, r.data.data(), 4);
+    r.pos = (magic == JRN_MAGIC) ? 4 : 0;
+    return true;
+}
+
+float save_journal_progress(const JournalReader& r) {
+    if (r.data.empty()) return 1.f;
+    float t = (float)r.pos / (float)r.data.size();
+    return t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+}
+
+size_t save_journal_step(World& w, JournalReader& r, size_t maxRecords,
+                         bool& done) {
+    size_t applied = 0;
+    while (r.pos < r.data.size() && applied < maxRecords) {
+        uint8_t type = r.data[r.pos++];
+        size_t n = applyJournalRecord(w, type, r.data.data() + r.pos,
+                                      r.data.size() - r.pos);
+        if (n == 0) { r.pos = r.data.size(); break; } // corrupt tail: stop
+        r.pos += n;
+        ++applied;
+    }
+    done = (r.pos >= r.data.size());
+    return applied;
+}
 
 // ------------------------------------------------------------- scenes
 void save_set_scene(const char* name) {
