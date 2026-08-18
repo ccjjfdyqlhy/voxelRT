@@ -14,7 +14,24 @@ struct Hit {
     float3  pos;
     float3  n;
     uint8_t mat = MAT_EMPTY;
+    float2  uv  = make_float2(0.f, 0.f); // surface UV (texture sampling)
 };
+
+// face-local UV from an axis-aligned face hit: maps the face to [0,1]^2
+__device__ inline float2 faceUV(float3 p, float3 origin, float size, float3 n) {
+    float3 lp = (p - origin) / size;
+    if (fabsf(n.x) > 0.5f) return make_float2(lp.z, 1.f - lp.y);
+    if (fabsf(n.y) > 0.5f) return make_float2(lp.x, lp.z);
+    return make_float2(lp.x, 1.f - lp.y);
+}
+
+// equirectangular (spherical) UV from a unit sphere normal
+__device__ inline float2 sphereUV(float3 n) {
+    const float PI = 3.14159265358979323846f;
+    float u = 0.5f + atan2f(n.z, n.x) / (2.f * PI);
+    float v = 0.5f - asinf(clampf(n.y, -1.f, 1.f)) / PI;
+    return make_float2(u, v);
+}
 
 // ------------------------------------------------------------- rng (pcg)
 __device__ inline uint32_t pcg(uint32_t& s) {
@@ -100,6 +117,7 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
                 float3 cmin = base + f3(cx * S, cy * S, cz * S);
                 hit.n = closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
             }
+            hit.uv = faceUV(hit.pos, base + f3(cx * S, cy * S, cz * S), S, hit.n);
             return true;
         }
         if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
@@ -159,6 +177,7 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
             else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
             else hit.n = closestFace(hit.pos - f3((float)cx, (float)cy, (float)cz), 1.f,
                                      stepx, stepy, stepz);
+            hit.uv = faceUV(hit.pos, f3((float)cx, (float)cy, (float)cz), 1.f, hit.n);
             return true;
         }
         if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
@@ -182,6 +201,7 @@ __device__ bool traceScene(const WorldGPU& w, const Ray& ray, Hit& hit) {
             hit.pos = ray.o + ray.d * t;
             hit.n   = norm3(hit.pos - f3(s.x, s.y, s.z));
             hit.mat = (uint8_t)s.mat;
+            hit.uv  = sphereUV(hit.n);
             any = true;
         }
     }
@@ -536,8 +556,45 @@ __device__ float3 featureAlbedo(uint8_t m) {
         case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
         case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
         case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
+        case MAT_GRASS:   return f3(0.30f, 0.55f, 0.22f);
+        case MAT_SAND:    return f3(0.76f, 0.70f, 0.50f);
+        case MAT_SNOW:    return f3(0.92f, 0.94f, 0.97f);
+        case MAT_WATER:   return f3(0.80f, 0.90f, 1.00f);
         default:          return f3(0.92f, 0.91f, 0.89f); // quartz
     }
+}
+
+// bilinear sample of a per-voxel texture (wrapping UVs); texId must be valid
+__device__ float3 sampleTexture(const WorldGPU& w, int texId, float2 uv) {
+    int wpx = w.texSize[texId] & 0xffff;
+    int hpx = (w.texSize[texId] >> 16) & 0xffff;
+    int off = w.texOffset[texId];
+    float u = uv.x - floorf(uv.x);
+    float v = uv.y - floorf(uv.y);
+    float fx = u * (float)wpx - 0.5f;
+    float fy = v * (float)hpx - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    auto wrap = [](int c, int n) { int r = c % n; return r < 0 ? r + n : r; };
+    auto px = [&](int x, int y) {
+        int xx = wrap(x, wpx), yy = wrap(y, hpx);
+        uchar4 c = w.texData[off + yy * wpx + xx];
+        return f3((float)c.x, (float)c.y, (float)c.z) * (1.f / 255.f);
+    };
+    float3 a = px(x0, y0),       b = px(x0 + 1, y0);
+    float3 c = px(x0, y0 + 1),   d = px(x0 + 1, y0 + 1);
+    return lerp3(lerp3(a, b, tx), lerp3(c, d, tx), ty);
+}
+
+// surface albedo: texture materials sample their colour map (per-face UV for
+// blocks, spherical UV for spheres); built-in materials use their fixed colour
+__device__ float3 albedoFor(const WorldGPU& w, uint8_t m, float2 uv) {
+    if (matIsTexture(m)) {
+        int t = matTexId(m);
+        if (t < w.texCount) return sampleTexture(w, t, uv);
+        return f3(0.90f, 0.90f, 0.90f);
+    }
+    return featureAlbedo(m);
 }
 
 // ------------------------------------------------------------- path trace
@@ -575,11 +632,12 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             break;
         }
         uint8_t m = hit.mat;
-        if (b == 0 && m != MAT_GLASS && m != MAT_ACRYLIC) oPrimaryT = hit.t;
+        if (b == 0 && m != MAT_GLASS && m != MAT_ACRYLIC && m != MAT_WATER)
+            oPrimaryT = hit.t;
         if (first) {
             first = false;
             oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
-            oAlbedo = featureAlbedo(m);
+            oAlbedo = albedoFor(w, m, hit.uv);
         }
         if (m == MAT_LIGHT) { L += T * f3(1.0f, 0.92f, 0.78f) * 9.f; break; }
 
@@ -598,8 +656,9 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             ray.o = hit.pos + nl * 1e-4f;
             continue;
         }
-        if (m == MAT_GLASS || m == MAT_ACRYLIC) {
-            float ior = (m == MAT_GLASS) ? 1.52f : 1.49f;
+        if (m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER) {
+            float ior = (m == MAT_GLASS) ? 1.52f :
+                        (m == MAT_ACRYLIC) ? 1.49f : 1.33f;
             float eta = entering ? 1.f / ior : ior;
             float ci  = -dot3(ray.d, nl);
             float s2  = eta * eta * (1.f - ci * ci);
@@ -619,6 +678,9 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                         rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
                                      rnd(seed) - 0.5f) * 0.06f;
                         T = T * f3(1.0f, 0.80f, 0.55f);
+                    } else if (m == MAT_WATER && entering) {
+                        // simple water absorption: red is lost faster than blue
+                        T = T * f3(0.72f, 0.86f, 1.00f);
                     }
                 }
             }
@@ -631,21 +693,15 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             }
             continue;
         }
-        // diffuse materials (quartz / stone / dirt / plant)
-        float3 albedo;
-        switch (m) {
-            case MAT_STONE: albedo = f3(0.50f, 0.50f, 0.52f); break;
-            case MAT_DIRT:  albedo = f3(0.52f, 0.35f, 0.20f); break;
-            case MAT_PLANT: albedo = f3(0.20f, 0.58f, 0.16f); break;
-            default:        albedo = f3(0.92f, 0.91f, 0.89f); break; // quartz
-        }
+        // diffuse materials (quartz / stone / dirt / plant / textures)
+        float3 albedo = albedoFor(w, m, hit.uv);
         float ndl = dot3(nl, sky.sunDir);
         if (ndl > 0.f && sky.sunI > 0.01f) {
             if (!opts.shadows) {
                 // no shadow rays: unoccluded sun light everywhere
                 L += T * albedo * sky.sunCol * (ndl * sky.sunI);
             } else {
-                // translucent shadow march: glass / acrylic let the sun
+                // translucent shadow march: glass / acrylic / water let the sun
                 // through, dimming (and tinting) it per surface crossed
                 // instead of casting an opaque shadow; any other material
                 // along the ray still blocks the sun completely
@@ -657,7 +713,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                         L += T * albedo * sky.sunCol * (ndl * sky.sunI) * ts;
                         break;
                     }
-                    if (sh.mat != MAT_GLASS && sh.mat != MAT_ACRYLIC)
+                    if (sh.mat != MAT_GLASS && sh.mat != MAT_ACRYLIC &&
+                        sh.mat != MAT_WATER)
                         break; // opaque blocker: full shadow
                     ts = ts * featureAlbedo(sh.mat);
                     float3 sn = dot3(sr.d, sh.n) < 0.f ? sh.n : -sh.n;
@@ -907,6 +964,12 @@ struct DevCtx {
     uint8_t*  subpool = nullptr;
     SphereObj* spheres = nullptr;
     int       numSpheres = 0;
+    // per-voxel texture table (RGBA8, one file per texture material)
+    uchar4*   texData = nullptr;
+    int*      texOffset = nullptr;   // MAX_TEX + 1 entries
+    int*      texSize = nullptr;     // MAX_TEX entries
+    int       texCount = 0;
+    size_t    texDataCap = 0;        // pixels allocated for texData
     int       cX = 32, cY = 32, cZ = 32; // window size in chunks (runtime)
     size_t    worldCap = 0;        // cells the world buffers can hold
     // split geometry (absolute frame rows)
@@ -966,11 +1029,16 @@ bool devAllocWorld(DevCtx& d) {
     CUDA_CHECK(cudaMalloc(&d.subdiv, INITIAL_WORLD_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d.subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
+    CUDA_CHECK(cudaMalloc(&d.texOffset, (MAX_TEX + 1) * sizeof(int)));
+    CUDA_CHECK(cudaMalloc(&d.texSize, MAX_TEX * sizeof(int)));
     CUDA_CHECK(cudaMemset(d.large,  0, INITIAL_WORLD_CELLS));
     CUDA_CHECK(cudaMemset(d.subdiv, 0xFF,
                           INITIAL_WORLD_CELLS * sizeof(int32_t)));
     CUDA_CHECK(cudaMemset(d.subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMemset(d.texOffset, 0, (MAX_TEX + 1) * sizeof(int)));
     d.numSpheres = 0;
+    d.texCount = 0;
+    d.texDataCap = 0;
     d.worldCap = INITIAL_WORLD_CELLS;
     return true;
 }
@@ -1003,8 +1071,11 @@ void devFreeWorld(DevCtx& d) {
     cudaSetDevice(d.id);
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool);
     cudaFree(d.spheres);
+    cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
     d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr;
     d.spheres = nullptr; d.numSpheres = 0; d.worldCap = 0;
+    d.texData = nullptr; d.texOffset = nullptr; d.texSize = nullptr;
+    d.texCount = 0; d.texDataCap = 0;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -1181,6 +1252,36 @@ void rt_upload_spheres(const SphereObj* s, int n) {
     }
 }
 
+void rt_upload_textures(const unsigned char* data, const int* offset,
+                        const int* size, int count) {
+    if (count > MAX_TEX) count = MAX_TEX;
+    size_t pixels = (count > 0) ? (size_t)offset[count] : 0;
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        if (pixels > d.texDataCap) {
+            cudaFree(d.texData);
+            d.texData = nullptr;
+            d.texDataCap = 0;
+            if (cudaMalloc(&d.texData, pixels * sizeof(uchar4)) != cudaSuccess) {
+                d.texData = nullptr;
+                d.texCount = 0;
+                continue;
+            }
+            d.texDataCap = pixels;
+        }
+        if (pixels > 0 && d.texData)
+            cudaMemcpy(d.texData, data, pixels * sizeof(uchar4),
+                       cudaMemcpyHostToDevice);
+        cudaMemcpy(d.texOffset, offset, (count + 1) * sizeof(int),
+                   cudaMemcpyHostToDevice);
+        if (count > 0)
+            cudaMemcpy(d.texSize, size, count * sizeof(int),
+                       cudaMemcpyHostToDevice);
+        d.texCount = count;
+    }
+}
+
 void rt_render(const CamParams& cam) {
     dim3 block(16, 16);
     // queue each device's band (kernels + async readback), then sync all:
@@ -1197,6 +1298,10 @@ void rt_render(const CamParams& cam) {
         w.subpool    = d.subpool;
         w.spheres    = d.spheres;
         w.numSpheres = d.numSpheres;
+        w.texData    = d.texData;
+        w.texOffset  = d.texOffset;
+        w.texSize    = d.texSize;
+        w.texCount   = d.texCount;
         w.cX = d.cX; w.cY = d.cY; w.cZ = d.cZ;
         w.traceDist  = g_traceDist;
         dim3 grid((g_w + 15) / 16, (d.tileH + 15) / 16);

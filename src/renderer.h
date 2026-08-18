@@ -66,8 +66,24 @@ enum MatId : uint8_t {
     MAT_DIRT    = 8,  // brown diffuse (natural block)
     MAT_PLANT   = 9,  // green diffuse (natural block, small only)
     MAT_SUBDIV  = 10, // large cell subdivided into small blocks (not a real material)
+    MAT_GRASS   = 11, // green diffuse terrain surface
+    MAT_SAND    = 12, // light diffuse terrain surface
+    MAT_SNOW    = 13, // white diffuse terrain surface
+    MAT_WATER   = 14, // translucent blue dielectric (natural water)
     MAT_COUNT
 };
+
+// Texture materials: material ids reserved for per-voxel textures. Each id
+// MAT_TEX_BASE + i maps to the i-th loaded texture file (textures/*.ppm), so a
+// texture is a first-class material that flows through the existing uint8
+// storage (cells / sub-grids / spheres / journal) unchanged. Textures are
+// diffuse surfaces sampled via per-face UV (blocks) or spherical UV (spheres).
+static constexpr uint8_t MAT_TEX_BASE = 16;
+static constexpr uint8_t MAT_TEX_MAX  = 255; // last usable texture material id
+static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 240
+
+HD inline bool matIsTexture(uint8_t m) { return m >= MAT_TEX_BASE; }
+HD inline int  matTexId(uint8_t m)     { return (int)m - MAT_TEX_BASE; }
 
 inline const char* matName(uint8_t m) {
     switch (m) {
@@ -80,6 +96,10 @@ inline const char* matName(uint8_t m) {
         case MAT_STONE:   return "Stone";
         case MAT_DIRT:    return "Dirt";
         case MAT_PLANT:   return "Plant";
+        case MAT_GRASS:   return "Grass";
+        case MAT_SAND:    return "Sand";
+        case MAT_SNOW:    return "Snow";
+        case MAT_WATER:   return "Water";
         default:          return "?";
     }
 }
@@ -154,6 +174,11 @@ struct WorldGPU {
     int              numSpheres;
     int              cX, cY, cZ; // window size in chunks
     float            traceDist;  // max GPU ray travel distance (blocks)
+    // ---- per-voxel textures (RGBA8, one file per texture material)
+    const uchar4*    texData;    // concatenated texture pixels
+    const int*       texOffset;  // per-texture start offset (count + 1)
+    const int*       texSize;    // per-texture packed w | (h << 16)
+    int              texCount;
 };
 
 bool               rt_init(int w, int h);
@@ -169,6 +194,9 @@ void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                                    const int32_t* subdivIdx);
 void               rt_upload_pool_slot(int slot, const uint8_t* data);
 void               rt_upload_spheres(const SphereObj* s, int n);
+void               rt_upload_textures(const unsigned char* data,
+                                      const int* offset, const int* size,
+                                      int count);
 void               rt_render(const CamParams& cam);
 const unsigned char* rt_pixels(); // RGBA8, w*h*4, row 0 = top
 const float*         rt_depth();  // per-pixel scene depth for GL occlusion,

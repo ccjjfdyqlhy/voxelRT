@@ -42,6 +42,7 @@ void         uiSetSlots(const Item* in); // restore all 9 slots (loading)
 // ------------------------------------------------------------- catalog (E)
 bool uiMenuOpen();
 void uiSetMenuOpen(bool open);
+void uiCatalogScroll(int dir);   // scroll the catalog (wheel while open)
 
 // ------------------------------------------------------------- pause / options
 bool uiPauseOpen();        // pause screen visible

@@ -6,6 +6,7 @@
 #include <cmath>
 #include "renderer.h"
 #include "world.h"
+#include "textures.h"
 
 static void writePPM(const char* path, const unsigned char* px, int w, int h) {
     FILE* f = fopen(path, "wb");
@@ -41,6 +42,28 @@ int main() {
     w.windowDirty = true;
     w.syncGPU(); // rebuilds the window around the origin and uploads it
 
+    // per-voxel textures: load textures/*.ppm, upload, and place a showcase of
+    // textured large blocks / small blocks / spheres (material ids MAT_TEX_BASE+i)
+    tex_load_all();
+    tex_upload_gpu();
+    if (tex_count() > 0) {
+        int t0 = tex_mat(0);                 // checker
+        int t1 = tex_mat(1 < tex_count() ? 1 : 0); // brick
+        int t2 = tex_mat(2 < tex_count() ? 2 : 0); // rainbow
+        for (int x = 94; x <= 96; ++x)
+            for (int y = 3; y <= 5; ++y)
+                for (int z = 94; z <= 96; ++z)
+                    w.setLargeAbs(x, y, z, (uint8_t)t0);
+        for (int x = 97; x <= 99; ++x)
+            for (int y = 3; y <= 4; ++y)
+                w.setLargeAbs(x, y, 97, (uint8_t)t1);
+        w.addSphereAbs(100.0, 5.0, 100.0, 1.5f, t2);
+        for (int a = 0; a < 6; ++a)
+            w.setSmallAbs(94 * 8 + a, 6 * 8, 96 * 8 + 3, (uint8_t)t1);
+        w.windowDirty = true;
+        w.syncGPU();
+    }
+
     struct Shot { const char* name; float3 pos, target; };
     Shot shots[] = {
         { "mirror",  f3(52.0f, 3.0f, 50.0f), f3(36.0f, 3.0f, 40.0f) },
@@ -50,6 +73,7 @@ int main() {
         { "small",   f3(55.5f, 3.5f, 65.0f), f3(60.0f, 2.2f, 65.0f) },
         { "lights",  f3(64.0f, 3.0f, 62.0f), f3(64.0f, 5.5f, 55.0f) },
         { "overview",f3(64.0f, 9.0f, 88.0f), f3(52.0f, 1.0f, 40.0f) },
+        { "textures",f3(86.0f, 7.0f, 87.0f), f3(99.0f, 4.0f, 99.0f) },
     };
 
     for (auto& s : shots) {
