@@ -1,5 +1,6 @@
 #include "world.h"
 #include "savegame.h"
+#include "terrain.h"
 #include <cmath>
 #include <cstring>
 
@@ -14,51 +15,6 @@ inline int64_t floorMod(int64_t v, int64_t d) {
     return r < 0 ? r + d : r;
 }
 
-// deterministic 2D hash noise (int64 lattice) for terrain generation
-inline uint64_t ihash2(int64_t x, int64_t z) {
-    uint64_t h = (uint64_t)x * 0x9E3779B97F4A7C15ULL + 0xD1B54A32D192ED03ULL;
-    h ^= (uint64_t)z * 0xC2B2AE3D27D4EB4FULL + 0x165667B19E3779F9ULL;
-    h *= 0xBF58476D1CE4E5B9ULL;
-    h ^= h >> 29;
-    h *= 0x94D049BB133111EBULL;
-    h ^= h >> 32;
-    return h;
-}
-inline float hashf2(int64_t x, int64_t z) {
-    return (float)(ihash2(x, z) >> 40) * (1.0f / 16777216.0f); // 24 bits
-}
-inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-
-// double input: the lattice coordinate stays exact at any distance from the
-// origin (no precision seams a million blocks out)
-float vnoise2(double x, double z) {
-    int64_t ix = (int64_t)floor(x), iz = (int64_t)floor(z);
-    float fx = (float)(x - (double)ix), fz = (float)(z - (double)iz);
-    float ux = fx * fx * (3.f - 2.f * fx), uz = fz * fz * (3.f - 2.f * fz);
-    float h00 = hashf2(ix, iz),     h10 = hashf2(ix + 1, iz);
-    float h01 = hashf2(ix, iz + 1), h11 = hashf2(ix + 1, iz + 1);
-    return lerpf(lerpf(h00, h10, ux), lerpf(h01, h11, ux), uz);
-}
-
-// flat demo/spawn zone: Chebyshev radius (in blocks) around the spawn point
-constexpr int FLAT_CX = 64, FLAT_CZ = 90, FLAT_R = 240;
-
-inline bool flatZone(int64_t bx, int64_t bz) {
-    int64_t dx = bx > FLAT_CX ? bx - FLAT_CX : FLAT_CX - bx;
-    int64_t dz = bz > FLAT_CZ ? bz - FLAT_CZ : FLAT_CZ - bz;
-    return dx < FLAT_R && dz < FLAT_R;
-}
-
-// ground top height in blocks: 1 in the flat zone, 1..4 rolling hills outside
-int groundHeight(int64_t bx, int64_t bz) {
-    if (flatZone(bx, bz)) return 1;
-    float n = vnoise2((double)bx * 0.045, (double)bz * 0.045) * 0.7f +
-              vnoise2((double)bx * 0.13 + 7.3, (double)bz * 0.13 + 2.9) * 0.3f;
-    int h = 1 + (int)(n * 4.2f);
-    return h > 4 ? 4 : h;
-}
-
-// ------------------------------------------------------------------ chunk
 } // namespace
 
 Chunk::Chunk() {
@@ -129,47 +85,7 @@ bool Chunk::setLargeCell(int lx, int ly, int lz, uint8_t m) {
 }
 
 // ------------------------------------------------------------------ world
-namespace {
-
-// procedural chunk generation (deterministic in absolute chunk coords).
-// Content only exists for Y in [GEN_MIN_Y, GEN_MAX_Y] with the horizon at
-// Y = 1; everything outside that range generates as air/void.
-void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
-    for (int lx = 0; lx < CHUNK; ++lx)
-        for (int lz = 0; lz < CHUNK; ++lz) {
-            int64_t ax = cx * CHUNK + lx, az = cz * CHUNK + lz;
-            int  h    = groundHeight(ax, az);
-            bool flat = flatZone(ax, az);
-            for (int ly = 0; ly < CHUNK; ++ly) {
-                int64_t ay = cy * CHUNK + ly;
-                if (ay < GEN_MIN_Y || ay > GEN_MAX_Y) continue; // void / sky
-                uint8_t m = MAT_EMPTY;
-                if (ay < h - 1)          m = MAT_STONE;
-                else if (ay == h - 1)    m = flat ? MAT_QUARTZ : MAT_DIRT;
-                else if (ay == h && !flat &&
-                         hashf2(ax * 5 + 11, az * 5 + 3) < 0.02f)
-                    m = MAT_STONE; // scattered boulder
-                if (m != MAT_EMPTY)
-                    ch.cells[(lz * CHUNK + ly) * CHUNK + lx] = m;
-            }
-            // small plant blocks on the surface (outside the flat zone)
-            int64_t topY = h; // first empty large-block layer
-            if (!flat && topY >= cy * CHUNK && topY < cy * CHUNK + CHUNK &&
-                topY <= GEN_MAX_Y &&
-                hashf2(ax * 3 + 1, az * 3 + 7) < 0.10f) {
-                int sly = (int)(topY - cy * CHUNK) * SUB_SCALE;
-                int n = 1 + (int)(hashf2(ax + 99, az + 17) * 2.99f);
-                for (int i = 0; i < n; ++i) {
-                    int ox = 2 + (int)(hashf2(ax * 13 + i * 7, az * 11 + i * 5) * 4.99f);
-                    int oz = 2 + (int)(hashf2(ax * 7 + i * 3, az * 17 + i * 13) * 4.99f);
-                    ch.setSmall(lx * SUB_SCALE + ox, sly,
-                                lz * SUB_SCALE + oz, MAT_PLANT);
-                }
-            }
-        }
-}
-
-} // namespace
+// Terrain generation now lives in terrain.cpp (realistic terrain system).
 
 void World::init() {
     // host GPU-mirror buffers are sized for the CURRENT window (they grow
@@ -227,7 +143,7 @@ Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
         if (Chunk* c = findChunk(cx, cy, cz)) return c;
     }
     auto ch = std::make_unique<Chunk>();
-    generateChunk(cx, cy, cz, *ch);
+    terrainGenerateChunk(cx, cy, cz, *ch);
     Chunk* p = ch.get();
     m_cache.emplace(I64Key{cx, cy, cz}, std::move(ch));
     touchedSets.insert(set); // explored -> persist on flush (linear growth)

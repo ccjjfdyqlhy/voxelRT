@@ -46,6 +46,7 @@
 #include "config.h"
 #include "savegame.h"
 #include "particles.h"
+#include "textures.h"
 
 namespace {
 
@@ -596,6 +597,11 @@ inline float frand(uint32_t& s) {
 // acrylic) are just tinted plain solids here -- the debris particles carry
 // NO raytracing properties; only MAT_LIGHT marks the particles as emissive.
 static float3 breakColor(uint8_t m) {
+    if (tex_is_texture(m)) {
+        float r, g, b;
+        tex_color(m, r, g, b);
+        return f3(r, g, b);
+    }
     switch (m) {
         case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
         case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
@@ -605,6 +611,10 @@ static float3 breakColor(uint8_t m) {
         case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
         case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
         case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
+        case MAT_GRASS:   return f3(0.30f, 0.55f, 0.22f);
+        case MAT_SAND:    return f3(0.76f, 0.70f, 0.50f);
+        case MAT_SNOW:    return f3(0.92f, 0.94f, 0.97f);
+        case MAT_WATER:   return f3(0.25f, 0.50f, 0.75f);
         default:          return f3(0.92f, 0.91f, 0.89f); // quartz
     }
 }
@@ -872,6 +882,7 @@ void processEvents() {
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 1) % 3; // up = larger
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
+                    else if (uiMenuOpen()) uiCatalogScroll(-1);
                     else if (gameKeys) uiCycleSlot(-1);
                     break;
                 }
@@ -881,6 +892,7 @@ void processEvents() {
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
+                    else if (uiMenuOpen()) uiCatalogScroll(1);
                     else if (gameKeys) uiCycleSlot(1);
                     break;
                 }
@@ -1376,7 +1388,9 @@ int main() {
     int rh = (int)(WIN_H * g_cfg.renderScale);
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
     initGL(rw, rh);
+    tex_load_all();               // textures -> materials for the catalog
     uiInit(WIN_W, WIN_H);
+    tex_upload_gpu();             // upload the texture table to every device
 
     // start in the main menu over the demo background
     ensureMenuWorld();
@@ -1449,6 +1463,7 @@ int main() {
             g_appliedGpuMode = g_cfg.gpuMode; // requested
             g_appliedGpuSplit = g_cfg.gpuSplit;
             rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
+            tex_upload_gpu(); // device buffers were dropped by the reconfig
             if (g_menuReady) {
                 g_menuWorld.windowDirty = true;
                 g_menuWorld.syncGPU();

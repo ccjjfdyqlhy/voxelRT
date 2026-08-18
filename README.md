@@ -26,10 +26,12 @@ procedurally generated world and arbitrary-precision coordinates.
   cell, each snapped to its own grid (1.0 / 0.5 / 0.125). A large block can
   be placed wherever its cell region is completely empty — including cells
   whose sub-grid was fully broken out, which auto-collapses back to empty.
-- **9 materials**: Quartz, Mirror, Gold, Glass, Acrylic, emissive Light,
-  and the natural Stone, Dirt, Plant. Glass and Acrylic are real
-  dielectrics: they refract view rays *and* transmit sunlight and lamp
-  light, dimming/tinting shadows instead of blocking them.
+- **13 built-in materials + texture materials**: Quartz, Mirror, Gold, Glass,
+  Acrylic, emissive Light, and the natural Stone, Dirt, Plant, Grass, Sand,
+  Snow, Water. Glass, Acrylic and Water are real dielectrics: they refract
+  view rays *and* transmit sunlight and lamp light, dimming/tinting shadows
+  instead of blocking them. Every `textures/*.ppm` also registers as a
+  placeable texture material.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
   and moon, stars at night, and wind-driven clouds — planar cirrus and a
   volumetric slab, with three quality levels (off / planar / volumetric).
@@ -121,8 +123,14 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 
 ## World & persistence
 
-- **Terrain**: a flat zone around the spawn point, rolling hills outside —
-  generated deterministically per chunk (hash noise over int64 lattice).
+- **Terrain**: a flat spawn zone, then a **realistic procedural terrain
+  system** — multi-octave fBm value noise for continents, oceans, hills and
+  peaks; temperature/humidity/elevation biomes (plains, forest, desert,
+  savanna, snow, mountains); biome-specific surfaces (grass, sand, snow, dirt,
+  stone); translucent ocean/lake water; 3D-noise caves, caverns and
+  near-surface overhangs; deterministic plants and boulders. Generated per
+  chunk from int64-lattice hash noise, seamless at any distance and
+  persistable.
 - **Scenes** live under `saves/<scene>/`:
   - `meta.bin` — scene metadata (name, created / last opened, play time)
   - `state.bin` — world clock, window origin + local player position,
@@ -143,7 +151,8 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   main.cpp           app flow, X11 window, input, HUD, temporal filtering policy
   renderer.cu        CUDA path tracer (voxel DDA, sub-grids, spheres, sky, clouds,
                      tonemap, ATrous denoiser, multi-GPU split-frame)
-  world.cpp          infinite chunked world + terrain generation + picking
+  world.cpp          infinite chunked world + picking + savegame interface
+  terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
   physics.cpp        AABB player physics (large + small blocks + spheres)
   particles.cpp      break-debris particles (voxel collision, GL overlay)
   ui.cpp             hotbar, item catalog, menus/options, infra monitor, HUD

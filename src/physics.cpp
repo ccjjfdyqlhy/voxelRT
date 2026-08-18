@@ -15,7 +15,8 @@ constexpr float STEP_H = 0.5625f;
 constexpr float INSET = 1e-3f;
 
 inline bool solidAt(World& w, int sx, int sy, int sz) {
-    return w.voxelAtSmall(sx, sy, sz) != MAT_EMPTY;
+    uint8_t m = w.voxelAtSmall(sx, sy, sz);
+    return m != MAT_EMPTY && m != MAT_WATER; // water is passable (no swim yet)
 }
 
 // Move the player along one axis and resolve collisions at small-block

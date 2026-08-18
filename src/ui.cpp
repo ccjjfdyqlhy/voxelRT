@@ -2,6 +2,7 @@
 #include "config.h"
 #include "savegame.h"
 #include "hwinfo.h"
+#include "textures.h"
 #include "lanapixel_font.h"   // baked LanaPixel bitmap atlas (tools/bake_font.py)
 #include <GL/gl.h>
 #include <X11/Xlib.h>
@@ -106,6 +107,7 @@ void circle(float cx, float cy, float rad, float r, float g, float b, float a) {
 }
 
 void matColor(uint8_t m, float& r, float& g, float& b) {
+    if (tex_is_texture(m)) { tex_color(m, r, g, b); return; }
     switch (m) {
         case MAT_QUARTZ:  r = 0.92f; g = 0.91f; b = 0.88f; break;
         case MAT_MIRROR:  r = 0.78f; g = 0.82f; b = 0.88f; break;
@@ -116,6 +118,10 @@ void matColor(uint8_t m, float& r, float& g, float& b) {
         case MAT_STONE:   r = 0.50f; g = 0.50f; b = 0.52f; break;
         case MAT_DIRT:    r = 0.52f; g = 0.35f; b = 0.20f; break;
         case MAT_PLANT:   r = 0.20f; g = 0.58f; b = 0.16f; break;
+        case MAT_GRASS:   r = 0.30f; g = 0.55f; b = 0.22f; break;
+        case MAT_SAND:    r = 0.76f; g = 0.70f; b = 0.50f; break;
+        case MAT_SNOW:    r = 0.92f; g = 0.94f; b = 0.97f; break;
+        case MAT_WATER:   r = 0.25f; g = 0.50f; b = 0.75f; break;
         default:          r = g = b = 0.5f; break;
     }
 }
@@ -182,12 +188,14 @@ void glassButtonDisabled(float x, float y, float w, float h, const char* label,
 }
 
 // ---------------------------------------------------------------- catalog
-struct CatEntry { uint8_t mat; int shape; const char* label; const char* name; };
+struct CatEntry { uint8_t mat; int shape; std::string label; std::string name; };
+
+std::vector<CatEntry> g_catEntries;   // built once in uiInit (builtins + textures)
 
 // One block item per material (placement size is a mode: Shift+wheel), plus a
 // sphere item for the decorative materials. Blocks of different sizes mix
 // freely inside a large cell, each snapped to its own grid.
-const CatEntry CATALOG[] = {
+const CatEntry CATALOG_BUILTIN[] = {
     { MAT_QUARTZ,  SHAPE_BLOCK,  "Quartz",      "QUARTZ BLOCK" },
     { MAT_MIRROR,  SHAPE_BLOCK,  "Mirror",      "MIRROR BLOCK" },
     { MAT_GOLD,    SHAPE_BLOCK,  "Gold",        "GOLD BLOCK" },
@@ -197,6 +205,10 @@ const CatEntry CATALOG[] = {
     { MAT_STONE,   SHAPE_BLOCK,  "Stone",       "STONE BLOCK" },
     { MAT_DIRT,    SHAPE_BLOCK,  "Dirt",        "DIRT BLOCK" },
     { MAT_PLANT,   SHAPE_BLOCK,  "Plant",       "PLANT BLOCK" },
+    { MAT_GRASS,   SHAPE_BLOCK,  "Grass",       "GRASS BLOCK" },
+    { MAT_SAND,    SHAPE_BLOCK,  "Sand",        "SAND BLOCK" },
+    { MAT_SNOW,    SHAPE_BLOCK,  "Snow",        "SNOW BLOCK" },
+    { MAT_WATER,   SHAPE_BLOCK,  "Water",       "WATER BLOCK" },
     { MAT_QUARTZ,  SHAPE_SPHERE, "Quartz Ball", "QUARTZ SPHERE" },
     { MAT_MIRROR,  SHAPE_SPHERE, "Mirror Ball", "MIRROR SPHERE" },
     { MAT_GOLD,    SHAPE_SPHERE, "Gold Ball",   "GOLD SPHERE" },
@@ -204,7 +216,21 @@ const CatEntry CATALOG[] = {
     { MAT_ACRYLIC, SHAPE_SPHERE, "Acrylic Ball","ACRYLIC SPHERE" },
     { MAT_LIGHT,   SHAPE_SPHERE, "Light Ball",  "LIGHT SPHERE" },
 };
-const int CATALOG_N = sizeof(CATALOG) / sizeof(CATALOG[0]);
+const int CATALOG_BUILTIN_N = sizeof(CATALOG_BUILTIN) / sizeof(CATALOG_BUILTIN[0]);
+
+// each texture material contributes one block item and one sphere item
+void buildCatalog() {
+    g_catEntries.clear();
+    for (int i = 0; i < CATALOG_BUILTIN_N; ++i) g_catEntries.push_back(CATALOG_BUILTIN[i]);
+    for (int i = 0; i < tex_count(); ++i) {
+        const VoxelTexture* t = tex_get(i);
+        std::string n = t->name.empty() ? "Tex" : t->name;
+        g_catEntries.push_back({ tex_mat(i), SHAPE_BLOCK,  n,           n + " TEXTURE" });
+        g_catEntries.push_back({ tex_mat(i), SHAPE_SPHERE, n + " Ball", n + " TEXTURE SPHERE" });
+    }
+}
+
+int catalogN() { return (int)g_catEntries.size(); }
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
@@ -255,15 +281,27 @@ int hotbarY() { return 24; }
 void slotRect(int i, int& x, int& y) { x = hotbarX() + i * (SLOT + SGAP); y = hotbarY(); }
 
 constexpr int CELL_W = 104, CELL_H = 76, COLS = 6, PAD = 16, HEADER = 40, FOOTER = 30;
-int catRows() { return (CATALOG_N + COLS - 1) / COLS; }
+int g_catScroll = 0;   // catalog scroll offset (in rows)
+int catRows() { return (catalogN() + COLS - 1) / COLS; }
+int catVisibleRows() {
+    int total = catRows();
+    int maxVisible = (g_winH - PAD * 2 - HEADER - FOOTER) / CELL_H;
+    if (maxVisible < 1) maxVisible = 1;
+    return total < maxVisible ? total : maxVisible;
+}
+int catMaxScroll() { int m = catRows() - catVisibleRows(); return m < 0 ? 0 : m; }
 int panelW()  { return PAD * 2 + COLS * CELL_W; }
-int panelH()  { return PAD + HEADER + catRows() * CELL_H + FOOTER + PAD; }
+int panelH()  { return PAD + HEADER + catVisibleRows() * CELL_H + FOOTER + PAD; }
 int panelX()  { return (g_winW - panelW()) / 2; }
 int panelY()  { return (g_winH - panelH()) / 2; }
-void cellRect(int i, int& x, int& y) {
+// returns false when the cell is scrolled out of view
+bool cellRect(int i, int& x, int& y) {
     int col = i % COLS, row = i / COLS;
+    int vrow = row - g_catScroll;
+    if (vrow < 0 || vrow >= catVisibleRows()) return false;
     x = panelX() + PAD + col * CELL_W;
-    y = panelY() + PAD + FOOTER + (catRows() - 1 - row) * CELL_H;
+    y = panelY() + PAD + FOOTER + (catVisibleRows() - 1 - vrow) * CELL_H;
+    return true;
 }
 bool inRect(int px, int py, int x, int y, int w, int h) {
     return px >= x && px < x + w && py >= y && py < y + h;
@@ -1059,6 +1097,7 @@ void scenesClick(int x, int y) {
 void uiInit(int winW, int winH) {
     g_winW = winW; g_winH = winH;
     buildFont();
+    buildCatalog();
 }
 
 void uiShutdown() {
@@ -1079,15 +1118,22 @@ const Item* uiSelectedItem() {
 
 const char* uiSelectedLabel() {
     if (g_slots[g_sel].mat == MAT_EMPTY) return "EMPTY";
-    for (int i = 0; i < CATALOG_N; ++i)
-        if (CATALOG[i].mat == g_slots[g_sel].mat &&
-            CATALOG[i].shape == g_slots[g_sel].shape)
-            return CATALOG[i].name;
+    for (int i = 0; i < catalogN(); ++i)
+        if (g_catEntries[i].mat == g_slots[g_sel].mat &&
+            g_catEntries[i].shape == g_slots[g_sel].shape)
+            return g_catEntries[i].name.c_str();
     return "?";
 }
 
 bool uiMenuOpen() { return g_catalog; }
-void uiSetMenuOpen(bool open) { g_catalog = open; }
+void uiSetMenuOpen(bool open) { g_catalog = open; g_catScroll = 0; }
+
+void uiCatalogScroll(int dir) {
+    g_catScroll += dir;
+    int m = catMaxScroll();
+    if (g_catScroll < 0) g_catScroll = 0;
+    if (g_catScroll > m) g_catScroll = m;
+}
 
 bool uiPauseOpen()   { return g_screen == SCR_PAUSE; }
 bool uiOptionsOpen() { return g_screen == SCR_OPTIONS; }
@@ -1414,10 +1460,11 @@ void uiClick(int x, int yTop) {
         if (inRect(x, y, sx, sy, SLOT, SLOT)) { g_sel = i; return; }
     }
     if (!g_catalog) return;
-    for (int i = 0; i < CATALOG_N; ++i) {
-        int cx, cy; cellRect(i, cx, cy);
+    for (int i = 0; i < catalogN(); ++i) {
+        int cx, cy;
+        if (!cellRect(i, cx, cy)) continue;
         if (inRect(x, y, cx, cy, CELL_W, CELL_H)) {
-            g_slots[g_sel] = Item{ CATALOG[i].mat, CATALOG[i].shape };
+            g_slots[g_sel] = Item{ g_catEntries[i].mat, g_catEntries[i].shape };
             return;
         }
     }
@@ -1649,21 +1696,25 @@ void uiDraw() {
     glColor4f(1.f, 1.f, 1.f, 1.f);
     drawText(panelX() + PAD + 0.f, panelY() + panelH() - PAD - LP_EM, 1.0f, hdr);
 
-    for (int i = 0; i < CATALOG_N; ++i) {
-        int x, y; cellRect(i, x, y);
+    for (int i = 0; i < catalogN(); ++i) {
+        int x, y;
+        if (!cellRect(i, x, y)) continue;
         if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H))
             rect((float)x, (float)y, CELL_W, CELL_H, 1.f, 1.f, 1.f, 0.12f);
-        drawIcon(CATALOG[i].mat, CATALOG[i].shape,
+        drawIcon(g_catEntries[i].mat, g_catEntries[i].shape,
                  x + CELL_W * 0.5f, y + CELL_H - 30.f, 34.f);
-        int tw = textW(CATALOG[i].label, 1.0f);
+        int tw = textW(g_catEntries[i].label.c_str(), 1.0f);
         glColor4f(0.90f, 0.90f, 0.92f, 1.f);
-        drawText(x + (CELL_W - tw) * 0.5f, y + 6.f, 1.0f, CATALOG[i].label);
+        drawText(x + (CELL_W - tw) * 0.5f, y + 6.f, 1.0f, g_catEntries[i].label.c_str());
     }
 
     const char* foot = "E/Esc close   X clear slot   wheel select slot   Shift+wheel block size";
-    for (int i = 0; i < CATALOG_N; ++i) {
-        int x, y; cellRect(i, x, y);
-        if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H)) { foot = CATALOG[i].name; break; }
+    if (catMaxScroll() > 0)
+        foot = "wheel scroll   E/Esc close   X clear slot   Shift+wheel block size";
+    for (int i = 0; i < catalogN(); ++i) {
+        int x, y;
+        if (!cellRect(i, x, y)) continue;
+        if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H)) { foot = g_catEntries[i].name.c_str(); break; }
     }
     glColor4f(0.85f, 0.85f, 0.60f, 1.f);
     drawText(panelX() + PAD + 0.f, panelY() + PAD + 4.f, 1.0f, foot);
