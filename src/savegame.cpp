@@ -2,6 +2,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
+#include <string>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -107,6 +109,7 @@ void serializeChunk(const Chunk& c, std::vector<uint8_t>& out) {
 
 bool deserializeChunk(Chunk& c, const uint8_t*& p, const uint8_t* end) {
     if (end - p < CHUNK_CELLS) return false;
+    c.snapshot=true;
     std::memcpy(c.cells, p, CHUNK_CELLS);
     p += CHUNK_CELLS;
     for (int i = 0; i < CHUNK_CELLS; ++i) {
@@ -134,9 +137,10 @@ struct SetData {
     std::vector<SphereD> spheres;
 };
 
-bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out) {
+bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out,const char* directory=nullptr) {
     char path[256];
-    setPath(path, sizeof(path), sx, sy, sz);
+    if(directory)snprintf(path,sizeof(path),"%s/set_%lld_%lld_%lld.bin",directory,(long long)sx,(long long)sy,(long long)sz);
+    else setPath(path, sizeof(path), sx, sy, sz);
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t magic = 0;
@@ -181,7 +185,7 @@ bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out) {
 }
 
 // merged rewrite: old file chunks preserved unless the cache has a newer copy
-void writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
+bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
     SetData data;
     readSetFile(sx, sy, sz, data); // old content (if any)
 
@@ -204,10 +208,14 @@ void writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
             s.y < y0 + SET_LARGE && s.z >= z0 && s.z < z0 + SET_LARGE)
             data.spheres.push_back(s);
 
-    char path[256];
+    char path[512];
     setPath(path, sizeof(path), sx, sy, sz);
-    FILE* f = fopen(path, "wb");
-    if (!f) return;
+    // A far-LOD worker may read this set concurrently. Write a complete
+    // replacement, then atomically expose it without truncating the old one.
+    char temporary[576];
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    FILE* f=fopen(temporary,"wb");
+    if(!f)return false;
     fwrite(&SET_MAGIC, 4, 1, f);
     fwrite(&sx, 8, 1, f); fwrite(&sy, 8, 1, f); fwrite(&sz, 8, 1, f);
     uint8_t present[64] = {};
@@ -224,25 +232,35 @@ void writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
         fwrite(&s.x, 8, 1, f); fwrite(&s.y, 8, 1, f); fwrite(&s.z, 8, 1, f);
         fwrite(&s.r, 4, 1, f); fwrite(&s.mat, 4, 1, f);
     }
-    fclose(f);
+    bool complete=ferror(f)==0 && fflush(f)==0;
+    if(fclose(f)!=0)complete=false;
+    if(complete)complete=rename(temporary,path)==0;
+    if(!complete)unlink(temporary);
+    return complete;
 }
 
-void writeAllCachedSets(World& w) {
+bool writeAllCachedSets(World& w) {
     std::unordered_set<I64Key, I64Hash> keys = w.touchedSets;
     for (const auto& kv : w.cache())
         keys.insert(I64Key{floorDivS(kv.first.x, SET_CHUNKS),
                            floorDivS(kv.first.y, SET_CHUNKS),
                            floorDivS(kv.first.z, SET_CHUNKS)});
-    for (const I64Key& k : keys) writeSetMerged(w, k.x, k.y, k.z);
+    bool ok=true;
+    for (const I64Key& k : keys)if(!writeSetMerged(w,k.x,k.y,k.z))ok=false;
+    return ok;
 }
 
-void truncateJournal() {
-    char path[320];
-    scenePath(path, sizeof(path), "journal.bin");
-    FILE* f = fopen(path, "wb");
-    if (!f) return;
-    fwrite(&JRN_MAGIC, 4, 1, f);
-    fclose(f);
+bool truncateJournal() {
+    char path[320],temporary[352];
+    scenePath(path,sizeof(path),"journal.bin");
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    FILE* f=fopen(temporary,"wb");
+    if(!f)return false;
+    bool complete=fwrite(&JRN_MAGIC,4,1,f)==1 && fflush(f)==0;
+    if(fclose(f)!=0)complete=false;
+    if(complete)complete=rename(temporary,path)==0;
+    if(!complete)unlink(temporary);
+    return complete;
 }
 
 // apply one record at *p (which must hold type + payload); returns bytes
@@ -520,14 +538,15 @@ void save_flush(World& w, const WorldState& s) {
     char jpath[320];
     scenePath(jpath, sizeof(jpath), "journal.bin");
     if (fileSize(jpath) > JOURNAL_COMPACT_BYTES) {
-        writeAllCachedSets(w); // snapshots include journaled edits already
-        truncateJournal();
-        g_journal.clear();
-        w.touchedSets.clear();
-        return;
+        if(writeAllCachedSets(w)) { // only compact after every set committed
+            if(truncateJournal()) {g_journal.clear();w.touchedSets.clear();return;}
+        }
     }
-    for (const I64Key& k : w.touchedSets) writeSetMerged(w, k.x, k.y, k.z);
-    w.touchedSets.clear();
+    for(auto it=w.touchedSets.begin();it!=w.touchedSets.end();) {
+        const I64Key key=*it;
+        if(writeSetMerged(w,key.x,key.y,key.z))it=w.touchedSets.erase(it);
+        else ++it;
+    }
     if (g_journal.empty()) return;
     FILE* f = fopen(jpath, "ab");
     if (!f) return;
@@ -562,4 +581,36 @@ void save_journal_sphere_add(const SphereD& s) {
 void save_journal_sphere_remove(const SphereD& s) {
     jput((uint8_t)REC_SPH_DEL);
     jput(s.x); jput(s.y); jput(s.z); jput(s.r); jput(s.mat);
+}
+
+std::string save_scene_directory(){return std::filesystem::absolute(g_sceneDir).string();}
+void save_read_far_lod(FarLODData& grid,const std::string& directory) {
+    DIR* dir=opendir(directory.c_str());if(!dir)return;
+    while(dirent* entry=readdir(dir)) {
+        long long sx,sy,sz;char suffix;
+        if(sscanf(entry->d_name,"set_%lld_%lld_%lld.bin%c",&sx,&sy,&sz,&suffix)!=3)continue;
+        if(sx*SET_CHUNKS>=grid.cx+grid.size||(sx+1)*SET_CHUNKS<=grid.cx ||
+           sy*SET_CHUNKS>=grid.cy+grid.size||(sy+1)*SET_CHUNKS<=grid.cy ||
+           sz*SET_CHUNKS>=grid.cz+grid.size||(sz+1)*SET_CHUNKS<=grid.cz)continue;
+        SetData data;if(!readSetFile(sx,sy,sz,data,directory.c_str()))continue;
+        for(const auto& record:data.blobs) {
+            int i=record.first;int64_t x=sx*SET_CHUNKS+i%8-grid.cx,y=sy*SET_CHUNKS+(i/8)%8-grid.cy,z=sz*SET_CHUNKS+i/64-grid.cz;
+            if(x<0||y<0||z<0||x>=grid.size||y>=grid.size||z>=grid.size)continue;
+            const auto& blob=record.second;int counts[256]{};int best=0;size_t sub=CHUNK_CELLS;
+            for(int j=0;j<CHUNK_CELLS;++j) {
+                uint8_t m=blob[j];
+                if(m==MAT_SUBDIV) {
+                    int local[256]{};int representative=0;
+                    for(int k=0;k<SUB_CELLS&&sub<blob.size();++k){uint8_t sm=blob[sub++];if(sm && ++local[sm]>local[representative])representative=sm;}
+                    m=(uint8_t)representative;
+                    if(m==MAT_PLANT && local[MAT_PLANT]<SUB_CELLS/4)m=MAT_EMPTY;
+                }
+                if(m==MAT_LIGHT){best=MAT_LIGHT;break;}
+                if(m&&++counts[m]>counts[best])best=m;
+            }
+            grid.cells[((size_t)z*grid.size+y)*grid.size+x]=(uint8_t)best;
+            if(best)grid.includeY((int)y);
+        }
+    }
+    closedir(dir);
 }

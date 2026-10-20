@@ -16,8 +16,16 @@ procedurally generated world and arbitrary-precision coordinates.
 - **Window-relative rendering**: the GPU only ever sees a sliding **cubic**
   window centered (with hysteresis) on the player — the render distance
   (8–128 chunks = 64–1024 blocks) applies to all three axes, Y included.
-  World buffers are sized at runtime and grow with the render distance, so
-  the 128-chunk maximum only costs memory when actually selected.
+  The near-world buffers are sized at runtime. A ring of chunk slots reuses
+  the overlapping region when the window moves; only entering chunks upload.
+- **Distant chunk LOD**: fine voxels near the camera, 2/4-block proxies
+  farther into the near window, then one 8-block proxy per chunk outside it.
+  Coarse terrain is built asynchronously without allocating a full distant
+  voxel window. Resident/saved set edits are overlaid at coarse resolution;
+  caves, tiny standalone blocks and plants may be simplified or omitted.
+  Analytic spheres outside the fine window are not yet represented by LOD;
+  collision and picking still use exact near-world data. Configure LOD start/radius
+  under OPTIONS → GRAPHICS; set the far radius to 0 to disable it.
 - **Two-level voxel model**: 1.0-unit large blocks with optional nested 8×8×8
   small-block sub-grids (0.125 units), plus analytic spheres. Every block
   material is a single item whose placement size is a mode (`Shift`+wheel):
@@ -45,6 +53,12 @@ procedurally generated world and arbitrary-precision coordinates.
   light blocks scatter glowing embers. Debris, the voxel outline and the
   placement preview are all occluded correctly by the ray-traced scene via a
   per-pixel depth map.
+- **Rendering optimizations**: empty-chunk occupancy skip, sphere BVH,
+  batched edits, separate indirect-ray budget, depth/normal-validated
+  motion history, and optional lower-frequency cloud cache (default off;
+  faster but softer cloud edges). On compatible single-GPU systems CUDA
+  writes directly into GL pixel buffers; unsupported peer access uses a
+  safe host-readback fallback.
 - **Dual-GPU rendering** (split-frame): two NVIDIA cards can render
   horizontal frame bands concurrently; the strategy (single GPU 0 / GPU 1 /
   dual + split ratio) is configurable in OPTIONS → INFRA and applies live.
@@ -61,7 +75,8 @@ procedurally generated world and arbitrary-precision coordinates.
   placement preview (on/off, width, brightness, opacity).
 - **Scene loading with a progress bar**: opening a scene shows a progress UI
   (over the animated menu world) while the edit journal replays incrementally
-  and the render window is rebuilt — no more frozen frame on world load.
+  and CPU window preparation runs in the background. The final GPU upload
+  can still produce a brief pause.
 - **Render pipeline options**: quality presets (Low…Ultra), paths-per-pixel,
   trace distance, bounce depth, sun shadows, indirect GI, contact AO, cloud
   density / wind, tonemap curve (Reinhard / ACES / AgX), denoiser strength
@@ -78,15 +93,18 @@ Requirements:
 - GMP is **vendored** under `third_party/gmp` (static libs), no system install needed
 
 ```sh
-cmake -S . -B build
-cmake --build build
+./tools/build.sh
+ctest --test-dir build --output-on-failure
+# Optional: archive existing settings and saves before installing
+VOXELRT_BACKUP_SAVES=1 ./tools/deploy.sh /path/to/runtime
 ```
 
 This produces:
 
 - `build/voxelrt`  — the game (X11 + GLX window)
-- `build/voxeltest` — offline render test; no display needed, writes PPM
-  images of several demo camera shots to `/tmp/`
+- `build/voxeltest` — offline multi-view PPM renderer (no X11)
+- `build/voxelregress` — headless GPU regression tests (DDA, dual, OptiX)
+- `build/voxelbench` — reproducible image and timing benchmarks
 
 Run the game:
 
@@ -99,6 +117,36 @@ If your GPU is not Turing (sm_75), pass the right architecture:
 ```sh
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
+
+## Distant rendering and performance options
+
+Near chunks remain detailed. At the default 12-chunk distance, geometry
+progressively switches to 2/4-block proxies; the outside world uses one
+8-block proxy per chunk up to a 96-chunk radius. Set **LOD START** and
+**FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far radius disables
+both. The effective radius is at least the near-window half-width plus
+8 chunks. Distant caves and sparse small plants are omitted; saved block
+edits are represented coarsely, while physics/picking remain exact.
+
+**REPROJECT** (default on) validates moving history against depth, normals
+and a color neighborhood. **CLOUD CACHE** (default off) trades softer cloud
+edges for less volumetric-cloud work. GI off only dims the ambient term to
+15%: diffuse, specular and refraction bounces keep being traced, so the image
+gets slightly darker instead of losing its indirect light. For reproducible
+GPU-only (no GL/UI/physics) comparisons:
+
+```sh
+./build/voxelbench --scene demo --gi 1 --frames 61
+./build/voxelbench --scene demo --gi 0 --lod 1 --gpu 2 --frames 61
+./build/voxelbench --scene far --lod 1 --image /tmp/far-lod.ppm
+```
+
+For the optional single-GPU RT Core backend, keep
+`build/rt_optix_kernels.ptx` next to the executable and set
+`VOXELRT_BACKEND=optix`. Initial BLAS/TLAS construction for a large
+window can take several seconds, so CUDA remains the default. CUDA/GL
+interop falls back to host readback on
+unsupported hardware or when `VOXELRT_NO_INTEROP=1`.
 
 ## Controls
 
@@ -149,8 +197,13 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 ```
 src/                 game: main loop, world, physics, UI, renderer, config, savegame
   main.cpp           app flow, X11 window, input, HUD, temporal filtering policy
-  renderer.cu        CUDA path tracer (voxel DDA, sub-grids, spheres, sky, clouds,
-                     tonemap, ATrous denoiser, multi-GPU split-frame)
+  render_device.cuh  shared CUDA/OptiX integrator, materials, sky and far traversal
+  renderer.cu        CUDA kernels, denoising, history and GL interop
+  rt_optix.cpp       RT Core acceleration structures and pipeline
+  rt_optix_kernels.cu  RT intersection and shared raygen entry point
+  mesh.cpp           greedy large/small voxel meshing
+  bench_render.cpp   repeatable offline benchmark
+  test_optimizations.cpp  GPU regression suite
   world.cpp          infinite chunked world + picking + savegame interface
   terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
   physics.cpp        AABB player physics (large + small blocks + spheres)
@@ -161,6 +214,7 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   savegame.cpp       per-set snapshots + incremental journal + scene management
   config.cpp         config.cfg load/save, render presets, key bindings
   test_render.cpp    offline render test (PPM output, no X11)
+tools/build.sh       reproducible CUDA build (sm_75 default)
 shader/              GLSL reference shaders for the pipeline implemented in CUDA
 tools/bake_font.py   bakes the LanaPixel TTF into src/lanapixel_font.h
 third_party/gmp/     vendored GMP static libraries (arbitrary precision)
@@ -174,7 +228,8 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   when the player strays too far. Absolute position = window origin (int64,
   exact) + local offset (float), summed exactly with GMP `mpf` at 256-bit
   precision.
-- **Two-level DDA**: the GPU traces 1-unit large blocks with a 3D DDA; cells
+- **Hierarchical DDA**: chunk/group occupancy masks skip empty space,
+  then the GPU traces 1-unit large blocks with a 3D DDA; cells
   marked `MAT_SUBDIV` recurse into an 8×8×8 small-block grid traced at
   0.125-unit resolution, then analytic spheres are intersected. Medium blocks
   add no representation of their own: they are just 4×4×4 filled small slots,
@@ -185,12 +240,12 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   cell). A medium placement is journaled as one `REC_MEDIUM` record (the
   aligned 4×4×4 group origin) and replayed as 64 small slots; breaking
   detects a complete same-material group and clears it as a unit.
-- **Temporal filtering**: camera/world motion triggers a hard reset
-  (blend = 1); the Classic mode uses a small EMA while time flows (blend =
+- **Temporal filtering**: camera/world motion resets per-pixel accumulation,
+  but validated motion history can be reused (toggle in Renderer options); the Classic mode uses a small EMA while time flows (blend =
   0.12) and true accumulation when paused (blend = 1/N); the Fast mode bursts
   to convergence in a few frames, then uses a small EMA for the moving sun —
-  and can freeze the frame entirely once converged (zero noise, zero GPU
-  cost). `max_accum_frames` caps the effective sample count while the RNG
+  and can freeze path tracing once converged (zero sampling noise; GL UI
+  drawing still occurs). `max_accum_frames` caps the effective sample count while the RNG
   frame sequence grows independently so continued rendering never re-samples
   the same noise pattern.
 - **Translucent shadow march**: the sun shadow ray steps through glass and
@@ -198,12 +253,14 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   materials block the sun completely.
 - **ATrous denoiser**: edge-aware filtering driven by color, albedo and
   normal feature buffers, applied before tonemapping.
-- **Multi-GPU**: the frame is split into horizontal bands (with an 8-row
+- **Multi-GPU**: the frame is split into horizontal bands (with a 16-row
   halo so the ATrous denoiser is seam-free); each device keeps a full world
-  mirror, uploads are broadcast, and both bands render concurrently with
-  async readback into one host framebuffer.
+  mirror, uploads are broadcast, and both bands render concurrently.
+  Readback is used only when GL interop/peer access is unavailable.
 - **GL overlay occlusion**: the path tracer outputs a per-pixel depth map
   that is blitted into the GL depth buffer every frame; break debris, the
   voxel outline and the placement preview draw against it with a real depth
   test, so nothing bleeds through blocks (the outline used to ignore depth
   and could be seen through geometry).
+
+Implementation notes and reproducible measurements: [`docs/render-optimization.md`](docs/render-optimization.md).

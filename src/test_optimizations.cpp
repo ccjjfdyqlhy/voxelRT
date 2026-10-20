@@ -1,0 +1,184 @@
+// Deterministic GPU regressions and bounded performance tests. No X11/saves.
+#include "renderer.h"
+#include "world.h"
+#include "mesh.h"
+#include "savegame.h"
+#include <filesystem>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+static void require(bool condition,const char* text){if(!condition)throw std::runtime_error(text);}
+static CamParams camera(int w=160,int h=90) {
+    CamParams c{};c.pos=f3(32,17,50);c.fwd=norm3(f3(32,14,27)-c.pos);
+    c.right=norm3(cross3(c.fwd,f3(0,1,0)));c.up=norm3(cross3(c.right,c.fwd));
+    c.width=w;c.height=h;c.aspect=float(w)/h;c.tanHalfFov=tanf(.61086524f);
+    c.dayTime=210;c.exposure=1.15f;c.blend=1;c.frame=17;c.rngSeed=123;
+    c.spp=2;c.bounces=3;c.cloudQuality=0;c.gi=1;return c;
+}
+static void emptyWorld(World& w,int n=8) {
+    w.init();w.setWindowChunks(n);
+    for(int z=0;z<n;++z)for(int y=0;y<n;++y)for(int x=0;x<n;++x)
+        w.insertChunk(x,y,z,std::make_unique<Chunk>());
+}
+static void scene(World& w) {
+    for(int z=16;z<48;++z)for(int x=16;x<48;++x)w.setLargeAbs(x,10,z,MAT_GRASS);
+    for(int y=11;y<25;++y)for(int x=30;x<33;++x)w.setLargeAbs(x,y,26,MAT_STONE);
+    for(int y=11;y<17;++y)w.setLargeAbs(24,y,30,MAT_GLASS);
+    for(int z=0;z<4;++z)for(int y=0;y<4;++y)for(int x=0;x<4;++x)
+        w.setSmallAbs(34*8+x,11*8+y,32*8+z,MAT_QUARTZ);
+    // A single distant plant must not expand into a solid LOD cube; fine
+    // occupancy must still be conservative enough to hit it up close.
+    w.setSmallAbs(20*8,12*8,34*8,MAT_PLANT);
+    for(int i=0;i<32;++i)w.addSphereAbs(18+i%8*4,12+i/8*2,38,.35f,(i%3)?MAT_GOLD:MAT_LIGHT);
+}
+static void compareRays(World& w) {
+    std::mt19937 random(4283);std::uniform_real_distribution<float> p(-8,72),d(-1,1);
+    std::vector<TestRay> rays(12000);
+    for(size_t i=0;i<rays.size();++i) {
+        rays[i]={f3(p(random),p(random),p(random)),f3(d(random),d(random),d(random))};
+        if(i%7==0)rays[i].direction=f3(1,0,0);
+        if(i%11==0)rays[i].direction=f3(0,-1,0);
+        if(i%17==0)rays[i].direction=f3(-.001f,1,.0001f);
+    }
+    std::vector<TestHit> reference(rays.size()),accelerated(rays.size());
+    require(rt_debug_trace(rays.data(),reference.data(),(int)rays.size(),true),"reference ray launch");
+    require(rt_debug_trace(rays.data(),accelerated.data(),(int)rays.size()),"accelerated ray launch");
+    int differences=0;
+    for(size_t i=0;i<rays.size();++i)if(reference[i].material!=accelerated[i].material ||
+        (reference[i].material && fabsf(reference[i].t-accelerated[i].t)>2e-3f)) {
+        if(++differences<5)fprintf(stderr,"ray %zu: reference %d %.6f accelerated %d %.6f\n",i,reference[i].material,reference[i].t,accelerated[i].material,accelerated[i].t);
+    }
+    require(!differences,"conservative traversal differs from brute force");
+    for(int z=0;z<w.winChunksZ*8;++z)for(int y=0;y<w.winChunksY*8;++y)for(int x=0;x<w.winChunksX*8;++x)
+        require(w.winLarge[w.windowCellIndex(x,y,z)]==w.largeAtLocal(x,y,z),"ring CPU packing mismatch");
+}
+static void renderComparison(CamParams c) {
+    c.reference=1;rt_render(c);std::vector<unsigned char> ref(rt_pixels(),rt_pixels()+c.width*c.height*4);
+    c.reference=0;rt_render(c);int maxError=0;double error=0;
+    for(size_t i=0;i<ref.size();++i){int e=abs((int)ref[i]-(int)rt_pixels()[i]);maxError=std::max(maxError,e);error+=e;}
+    printf("image reference comparison: mean_abs=%.6f max=%d\n",error/ref.size(),maxError);
+    require(error/ref.size()<.35,"accelerated image regression");
+}
+static double benchmark(CamParams c,int frames) {
+    for(int i=0;i<12;++i){++c.frame;rt_render(c);}std::vector<double> t;
+    for(int i=0;i<frames;++i){++c.frame;auto start=std::chrono::steady_clock::now();rt_render(c);t.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
+    std::sort(t.begin(),t.end());return t[t.size()/2];
+}
+static void savedFarRegression() {
+    auto previous=std::filesystem::current_path();
+    char temporary[]="/tmp/voxelregress-save-XXXXXX";require(mkdtemp(temporary)!=nullptr,"save fixture directory");
+    struct Cleanup {std::filesystem::path previous,temp;~Cleanup(){std::filesystem::current_path(previous);std::error_code ec;std::filesystem::remove_all(temp,ec);}} cleanup{previous,temporary};
+    std::filesystem::current_path(temporary);require(save_scene_create("roundtrip"),"save fixture scene");save_set_scene("roundtrip");
+    {
+        World saved;emptyWorld(saved);saved.setLargeAbs(400,40,16,MAT_LIGHT);save_flush(saved,WorldState{});
+        World loaded;emptyWorld(loaded);loaded.setViewPosition(f3(32,44,20));loaded.setLOD(true,2,64);loaded.syncGPU();loaded.waitFarLOD();
+        require(loaded.findChunk(50,5,2)==nullptr,"distant saved chunks must not inflate the fine cache");
+        auto c=camera();c.pos=f3(32,44,20);c.fwd=f3(1,0,0);c.right=f3(0,0,1);c.up=f3(0,1,0);c.tanHalfFov=.05f;c.denoise=0;c.gi=0;rt_render(c);
+        require(rt_pixels()[(45*160+80)*4]>230,"far LOD must preserve saved edits without loading full distant chunks");
+    }
+    save_set_scene("");
+}
+
+int main(int argc,char** argv) {
+    int gpu=0;bool optix=false;
+    for(int i=1;i<argc;++i){if(!strcmp(argv[i],"--dual"))gpu=2;if(!strcmp(argv[i],"--optix"))optix=true;}
+    if(rt_gpu_count()<1 || (gpu==2&&rt_gpu_count()<2)){puts("SKIP: required CUDA devices unavailable");return 77;}
+    try {
+        rt_set_backend(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA);rt_apply_gpu_config(gpu,.7f);
+        require(rt_init(160,90),"renderer init");if(optix&&rt_backend()!=RT_BACKEND_OPTIX){rt_shutdown();puts("SKIP: OptiX unavailable");return 77;}
+        if(gpu==2 && !optix){
+            uint64_t before=rt_world_epoch();
+            require(rt_apply_gpu_config(2,.5f)==2 && rt_world_epoch()==before,
+                    "moving the split must preserve world storage");
+            require(rt_apply_gpu_config(2,.7f)==2 && rt_world_epoch()==before,
+                    "restoring the split must preserve world storage");
+        }
+        rt_set_trace_dist(128);World w;emptyWorld(w);scene(w);w.syncGPU();
+        require(w.lastUploadedChunks()==512 || optix,"initial upload size");
+        int slot=w.windowChunkIndex(20/8,12/8,34/8);
+        int cell=(((34&7)>>1)*4+((12&7)>>1))*4+((20&7)>>1);
+        require(w.winMeta[slot].lod2[cell]==MAT_EMPTY && (w.winMeta[slot].occupied2&(uint64_t(1)<<cell)),
+                "sparse plants are culled only by coarse LOD, never fine occupancy");
+        if(!optix){compareRays(w);renderComparison(camera());}
+        else {rt_render(camera());require(rt_pixels()[3]==255,"OptiX full path render");}
+        for(int z=0;z<4;++z)for(int y=0;y<4;++y)for(int x=0;x<4;++x)
+            w.setSmallAbs(40*8+x,22*8+y,32*8+z,MAT_LIGHT);
+        w.prepareWindow();require(w.pendingChunks().size()==1,"64 edits must repack one chunk");w.syncGPU();
+        if(!optix)require(w.lastUploadedChunks()==1,"edit uploads must be deduplicated");
+        w.winCX+=1;w.windowDirty=true;w.syncGPU();
+        if(!optix){require(w.lastUploadedChunks()==64,"one-chunk slide should only upload entering slab");compareRays(w);}
+        w.winCY-=1;w.winCZ-=2;w.windowDirty=true;w.syncGPU();
+        if(!optix)compareRays(w);
+        rt_render(camera());
+        // Dirty spheres must reach OptiX as well as the DDA BVH.
+        std::vector<unsigned char> beforeSphere(rt_pixels(),rt_pixels()+160*90*4);
+        require(w.addSphereAbs(w.originBlockX()+32,w.originBlockY()+17,w.originBlockZ()+40,3,MAT_LIGHT),"sphere addition");w.syncGPU();rt_render(camera());
+        require(!std::equal(beforeSphere.begin(),beforeSphere.end(),rt_pixels()),"sphere addition must change the rendered image");
+        require(w.removeSphere((int)w.spheres.size()-1),"sphere removal");w.syncGPU();rt_render(camera());
+        require(std::equal(beforeSphere.begin(),beforeSphere.end(),rt_pixels()),"sphere removal must restore the previous image");
+        w.setLOD(true,2,64);w.setLargeAbs(w.originBlockX()+400,w.originBlockY()+40,w.originBlockZ()+16,MAT_LIGHT);w.syncGPU();w.waitFarLOD();
+        require(w.farLOD().size>=128,"far LOD generation");
+        auto beforeFineEdit=w.renderVersion();
+        w.setSmallAbs(40*8,22*8,32*8,MAT_LIGHT);w.syncGPU();
+        require(w.renderVersion()==beforeFineEdit+1,"near edits must not re-upload the far proxy");
+        if(!optix) {
+            TestRay ray{f3(32,40,16.5f),f3(1,0,0)};TestHit hit{};
+            require(rt_debug_trace(&ray,&hit,1),"far trace launch");
+            printf("far LOD hit: mat=%d distance=%.3f\n",hit.material,hit.t);
+            require(hit.material==MAT_LIGHT&&hit.t>128,"far chunks must render beyond the fine window / trace budget");
+
+        }
+        auto farCamera=camera();farCamera.pos=f3(32,44,20);farCamera.fwd=f3(1,0,0);farCamera.right=f3(0,0,1);farCamera.up=f3(0,1,0);
+        farCamera.tanHalfFov=.05f;farCamera.denoise=0;farCamera.gi=0;farCamera.spp=1;rt_render(farCamera);
+        require(rt_pixels()[(45*160+80)*4]>230,"both backends must shade the distant emissive proxy");
+        // Edits above the procedural terrain must expand the coarse bounds.
+        w.setLargeAbs(w.originBlockX()+400,w.originBlockY()+160,w.originBlockZ()+16,MAT_LIGHT);
+        w.syncGPU();
+        auto high=farCamera;
+        high.fwd=norm3(f3(404,164,20)-f3(32,44,20));
+        high.right=norm3(cross3(high.fwd,f3(0,1,0)));
+        high.up=norm3(cross3(high.right,high.fwd));
+        rt_render(high);
+        require(rt_pixels()[(45*160+80)*4]>230,"far edited chunks above natural terrain must remain visible");
+        w.setLOD(false,2,64);w.syncGPU();rt_render(farCamera);
+        require(rt_pixels()[(45*160+80)*4]<230,"disabling LOD must remove distant geometry");
+        // Greedy sub-grid faces must survive physical ring-slot reuse.
+        {
+            World small;emptyWorld(small);
+            for(int z=0;z<4;++z)for(int y=0;y<4;++y)for(int x=0;x<4;++x)
+                small.setSmallAbs(8*8+x,8*8+y,8*8+z,MAT_LIGHT);
+            small.syncGPU();ChunkMesh mesh;meshBuildChunk(small,small.windowChunkIndex(1,1,1),mesh);
+            require(mesh.idx.size()==36,"4x4x4 sub-grid cube should merge into twelve triangles");
+            small.winCX+=1;small.winCY-=1;small.windowDirty=true;small.syncGPU();
+            meshBuildChunk(small,small.windowChunkIndex(0,2,1),mesh);
+            require(mesh.idx.size()==36,"sub-grid greedy mesh must use physical ring indices");
+            auto close=camera();close.pos=f3(.25f,16.25f,16);close.fwd=f3(0,0,-1);close.right=f3(1,0,0);close.up=f3(0,1,0);
+            close.tanHalfFov=.03f;close.denoise=0;close.gi=0;rt_render(close);
+            require(rt_pixels()[(45*160+80)*4]>230,"ring-shifted small geometry must remain visible");
+        }
+        w.syncGPU();
+        // Motion history is actually reused, and scene invalidations reject it.
+        auto moving=camera();moving.reproject=1;moving.resetHistory=1;rt_render(moving);
+        require(rt_debug_history_reuse()==0,"history reset must discard old samples");
+        moving.resetHistory=0;moving.pos.x+=.03f;++moving.frame;rt_render(moving);
+        int reused=rt_debug_history_reuse();printf("history reused_pixels=%d\n",reused);
+        require(reused>50,"camera motion should retain compatible history");
+        moving.resetHistory=1;rt_render(moving);require(rt_debug_history_reuse()==0,"scene edit history rejection");
+        moving.cloudQuality=2;moving.cloudCache=1;rt_render(moving);
+        require(rt_pixels()[3]==255,"cloud cache render");
+        // Postprocessing must preserve HDR history and allow parameter-only refresh.
+        auto c=camera();rt_render(c);std::vector<unsigned char> original(rt_pixels(),rt_pixels()+c.width*c.height*4);auto serial=rt_frame_serial();c.exposure=.5f;rt_postprocess(c);
+        require(rt_frame_serial()==serial+1,"postprocess serial");
+        c.exposure=1.15f;rt_postprocess(c);require(std::equal(original.begin(),original.end(),rt_pixels()),"tonemap changes must not discard HDR samples");
+        require(rt_resize(192,108),"frame resize");rt_render(camera(192,108));
+        double cost=benchmark(camera(192,108),21);printf("backend=%s gpu_mode=%d median_ms=%.4f\n",optix?"optix":"dda",rt_gpu_mode(),cost);
+        require(rt_resize(160,90),"save fixture frame resize");savedFarRegression();
+        rt_shutdown();puts("PASS optimization regressions");return 0;
+    } catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());rt_shutdown();return 1;}
+}

@@ -3,6 +3,8 @@
 #include "terrain.h"
 #include <cmath>
 #include <cstring>
+#include <algorithm>
+#include <chrono>
 
 // ------------------------------------------------------------------ helpers
 namespace {
@@ -88,9 +90,18 @@ bool Chunk::setLargeCell(int lx, int ly, int lz, uint8_t m) {
 // Terrain generation now lives in terrain.cpp (realistic terrain system).
 
 void World::init() {
+    if (m_farFuture.valid()) m_farFuture.wait();
+    m_farFuture = {}; m_far = {}; m_farDirty = true; m_farRefreshOnSlide = false;
+    m_sceneDirectory=save_scene_directory();m_viewPosition=f3(winChunksX*CHUNK*.5f,winChunksY*CHUNK*.5f,winChunksZ*CHUNK*.5f);m_viewChanged=false;m_viewSpecified=false;
+    m_packed = false; m_fullUpload = true;
+    m_preparedChunks.store(0,std::memory_order_relaxed);
+    m_pendingGpuShift=f3(0,0,0);
+    ringX = ringY = ringZ = 0;
+    m_dirtyChunks.clear(); m_pendingMesh.clear();
     // host GPU-mirror buffers are sized for the CURRENT window (they grow
     // with the render distance; the 128-chunk max is not pre-allocated)
     size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
+    winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
     winPool.assign((size_t)MAX_SUBDIV * SUB_CELLS, MAT_EMPTY);
@@ -113,11 +124,18 @@ void World::setWindowChunks(int c) {
     if (c < 8) c = 8;
     if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
     if (c == winChunksX && c == winChunksY && c == winChunksZ) return;
+    if(!m_viewSpecified)m_viewPosition=f3(c*CHUNK*.5f,c*CHUNK*.5f,c*CHUNK*.5f);
     winChunksX = winChunksY = winChunksZ = c; // cubic: Y follows X/Z
     size_t cells = (size_t)c * c * c * CHUNK_CELLS;
+    winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
     windowDirty = true;
+    m_packed = false; m_fullUpload = true;
+    m_preparedChunks.store(0,std::memory_order_relaxed);
+    m_pendingGpuShift=f3(0,0,0);
+    ringX = ringY = ringZ = 0;
+    m_dirtyChunks.clear(); m_pendingMesh.clear();
 }
 
 // ------------------------------------------------------------------ cache
@@ -229,7 +247,9 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)
-        rebuildWindowChunk((int)(((wz * winChunksY) + wy) * winChunksX + wx));
+        {markDirty(windowChunkIndex((int)wx, (int)wy, (int)wz));
+         m_farRefreshOnSlide = true;}
+    else m_farDirty = true; // a visible distant edit must update the proxy
     return true;
 }
 
@@ -248,7 +268,9 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)
-        rebuildWindowChunk((int)(((wz * winChunksY) + wy) * winChunksX + wx));
+        {markDirty(windowChunkIndex((int)wx, (int)wy, (int)wz));
+         m_farRefreshOnSlide = true;}
+    else m_farDirty = true; // a visible distant edit must update the proxy
     return true;
 }
 
@@ -339,93 +361,275 @@ int World::winPoolAlloc() {
 }
 
 // copy one cache chunk into the window arrays, (re)assigning pool slots
-void World::rebuildWindowChunk(int wci) {
-    int wx = wci % winChunksX;
-    int wy = (wci / winChunksX) % winChunksY;
-    int wz = wci / (winChunksX * winChunksY);
-    Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
-
-    uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
-    int32_t* dstSub   = &winSubdiv[(size_t)wci * CHUNK_CELLS];
-    // release the pool slots this window chunk currently holds
-    for (int i = 0; i < CHUNK_CELLS; ++i) {
-        if (dstSub[i] >= 0) {
-            winPoolFree.push_back(dstSub[i]);
-            dstSub[i] = -1;
-        }
-    }
-    std::memcpy(dstCells, c->cells, CHUNK_CELLS);
-    for (int i = 0; i < CHUNK_CELLS; ++i) {
-        if (c->cells[i] == MAT_SUBDIV && c->subdiv[i] >= 0) {
-            int slot = winPoolAlloc();
-            if (slot < 0) { // window pool exhausted: degrade to empty
-                dstCells[i] = MAT_EMPTY;
-                continue;
-            }
-            std::memcpy(&winPool[(size_t)slot * SUB_CELLS],
-                        &c->sub[(size_t)c->subdiv[i] * SUB_CELLS], SUB_CELLS);
-            dstSub[i] = slot;
-            m_pendingSlots.push_back(slot);
-        }
-    }
-    m_pendingChunks.push_back(wci);
+int World::windowChunkIndex(int wx, int wy, int wz) const {
+    wx = (wx + ringX) % winChunksX; wy = (wy + ringY) % winChunksY; wz = (wz + ringZ) % winChunksZ;
+    return (wz * winChunksY + wy) * winChunksX + wx;
 }
-
+void World::windowChunkCoords(int slot, int& wx, int& wy, int& wz) const {
+    wx = (slot % winChunksX - ringX + winChunksX) % winChunksX;
+    wy = ((slot / winChunksX) % winChunksY - ringY + winChunksY) % winChunksY;
+    wz = (slot / (winChunksX * winChunksY) - ringZ + winChunksZ) % winChunksZ;
+}
+int World::windowCellIndex(int x, int y, int z) const {
+    return windowChunkIndex(x >> 3, y >> 3, z >> 3) * CHUNK_CELLS + ((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7);
+}
+static void uniqueIndices(std::vector<int>& v) {
+    std::sort(v.begin(), v.end()); v.erase(std::unique(v.begin(), v.end()), v.end());
+}
+void World::markDirty(int slot) {
+    m_dirtyChunks.push_back(slot);
+    m_pendingMesh.push_back(slot);
+    int x, y, z; windowChunkCoords(slot, x, y, z);
+    const int dirs[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+    for (auto& d:dirs) {
+        int nx=x+d[0], ny=y+d[1], nz=z+d[2];
+        if ((unsigned)nx<(unsigned)winChunksX && (unsigned)ny<(unsigned)winChunksY && (unsigned)nz<(unsigned)winChunksZ)
+            m_pendingMesh.push_back(windowChunkIndex(nx,ny,nz));
+    }
+}
+// Majority among occupied cells; small emissive/user details stay visible.
+static uint8_t dominant(const uint8_t* data, int n) {
+    int counts[256]{}; int best=0;
+    for(int i=0;i<n;++i) if(data[i]) {
+        if(data[i]==MAT_LIGHT) return MAT_LIGHT;
+        if(++counts[data[i]]>counts[best]) best=data[i];
+    }
+    return (uint8_t)best;
+}
+// A few generated 1/8-block plants should not become solid 2/4/8-block
+// LOD proxies. Dense, deliberately constructed foliage is retained.
+static uint8_t lodSubMaterial(const uint8_t* sub) {
+    uint8_t mat=dominant(sub,SUB_CELLS);
+    if(mat==MAT_PLANT){int covered=0;for(int i=0;i<SUB_CELLS;++i)covered+=sub[i]==MAT_PLANT;
+        if(covered<SUB_CELLS/4)return MAT_EMPTY;}
+    return mat;
+}
+void World::buildMeta(int slot) {
+    ChunkMeta meta{}; const auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
+    uint8_t materials[CHUNK_CELLS],occupied[CHUNK_CELLS];
+    for(int i=0;i<CHUNK_CELLS;++i) {
+        materials[i]=cells[i];occupied[i]=cells[i]!=MAT_EMPTY;
+        if(cells[i]==MAT_SUBDIV) {
+            int pool=winSubdiv[(size_t)slot*CHUNK_CELLS+i];
+            const uint8_t* sub=pool>=0?&winPool[(size_t)pool*SUB_CELLS]:nullptr;
+            materials[i]=sub?lodSubMaterial(sub):MAT_EMPTY;
+            occupied[i]=sub&&dominant(sub,SUB_CELLS)!=MAT_EMPTY;
+        }
+        meta.nonempty |= occupied[i];
+    }
+    if(!meta.nonempty){winMeta[slot]=meta;return;}
+    meta.uniform=materials[0];
+    for(int i=1;i<CHUNK_CELLS;++i) if(materials[i]!=meta.uniform) {meta.uniform=0;break;}
+    for(int z=0;z<4;++z) for(int y=0;y<4;++y) for(int x=0;x<4;++x) {
+        uint8_t samples[8]; int k=0;bool any=false;
+        for(int dz=0;dz<2;++dz) for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx) {
+            int j=(((z*2+dz)*8)+(y*2+dy))*8+x*2+dx;
+            samples[k++]=materials[j];any|=occupied[j]!=0;
+        }
+        int i=(z*4+y)*4+x; meta.lod2[i]=dominant(samples,8);
+        if(any) meta.occupied2|=uint64_t(1)<<i;
+    }
+    for(int z=0;z<2;++z) for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+        uint8_t samples[64]; int k=0;
+        for(int dz=0;dz<4;++dz) for(int dy=0;dy<4;++dy) for(int dx=0;dx<4;++dx)
+            samples[k++]=materials[(((z*4+dz)*8)+(y*4+dy))*8+x*4+dx];
+        meta.lod4[(z*2+y)*2+x]=dominant(samples,64);
+    }
+    winMeta[slot]=meta;
+}
+void World::rebuildWindowChunk(int slot) {
+    int wx,wy,wz; windowChunkCoords(slot,wx,wy,wz);
+    Chunk* c=ensureChunk(winCX+wx,winCY+wy,winCZ+wz);
+    auto* dstCells=&winLarge[(size_t)slot*CHUNK_CELLS];
+    auto* dstSub=&winSubdiv[(size_t)slot*CHUNK_CELLS];
+    for(int i=0;i<CHUNK_CELLS;++i) {
+        if(dstSub[i]>=0) winPoolFree.push_back(dstSub[i]);
+        dstSub[i]=-1;
+    }
+    std::memcpy(dstCells,c->cells,CHUNK_CELLS);
+    for(int i=0;i<CHUNK_CELLS;++i) if(c->cells[i]==MAT_SUBDIV && c->subdiv[i]>=0) {
+        int pool=winPoolAlloc();
+        if(pool<0) {dstCells[i]=MAT_EMPTY;continue;}
+        std::memcpy(&winPool[(size_t)pool*SUB_CELLS],&c->sub[(size_t)c->subdiv[i]*SUB_CELLS],SUB_CELLS);
+        dstSub[i]=pool; m_pendingSlots.push_back(pool);
+    }
+    buildMeta(slot); m_pendingChunks.push_back(slot);
+}
 void World::rebuildWindow() {
-    winPoolNum = 0;
-    winPoolFree.clear();
-    m_pendingChunks.clear();
-    m_pendingSlots.clear();
-    for (int wz = 0; wz < winChunksZ; ++wz)
-        for (int wy = 0; wy < winChunksY; ++wy)
-            for (int wx = 0; wx < winChunksX; ++wx) {
-                int wci = (wz * winChunksY + wy) * winChunksX + wx;
-                Chunk* c = ensureChunk(winCX + wx, winCY + wy, winCZ + wz);
-                uint8_t* dstCells = &winLarge[(size_t)wci * CHUNK_CELLS];
-                int32_t* dstSub   = &winSubdiv[(size_t)wci * CHUNK_CELLS];
-                std::memcpy(dstCells, c->cells, CHUNK_CELLS);
-                for (int i = 0; i < CHUNK_CELLS; ++i) {
-                    dstSub[i] = -1;
-                    if (c->cells[i] == MAT_SUBDIV && c->subdiv[i] >= 0) {
-                        int slot = winPoolAlloc();
-                        if (slot < 0) { dstCells[i] = MAT_EMPTY; continue; }
-                        std::memcpy(&winPool[(size_t)slot * SUB_CELLS],
-                                    &c->sub[(size_t)c->subdiv[i] * SUB_CELLS],
-                                    SUB_CELLS);
-                        dstSub[i] = slot;
-                    }
-                }
-            }
-    rebuildWindowSpheres();
+    m_preparedChunks.store(0,std::memory_order_relaxed);
+    const int64_t dx=winCX-m_packedCX,dy=winCY-m_packedCY,dz=winCZ-m_packedCZ;
+    if(m_packed)m_viewPosition=m_viewPosition-f3((float)(dx*CHUNK),(float)(dy*CHUNK),(float)(dz*CHUNK));
+    const bool slide=m_packed && (dx||dy||dz) && std::abs(dx)<winChunksX && std::abs(dy)<winChunksY && std::abs(dz)<winChunksZ;
+    if(slide) {
+        if(m_farRefreshOnSlide)m_farDirty=true; // deferred near edits just left
+        auto mod=[](int64_t v,int n){return (int)((v%n+n)%n);};
+        ringX=mod(ringX+dx,winChunksX);ringY=mod(ringY+dy,winChunksY);ringZ=mod(ringZ+dz,winChunksZ);
+        for(int z=0;z<winChunksZ;++z) for(int y=0;y<winChunksY;++y) for(int x=0;x<winChunksX;++x) {
+            int64_t ax=winCX+x,ay=winCY+y,az=winCZ+z;
+            if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
+                int slot=windowChunkIndex(x,y,z);rebuildWindowChunk(slot);markDirty(slot);
+            } else if(x==0 || y==0 || z==0 || x==winChunksX-1 || y==winChunksY-1 || z==winChunksZ-1)
+                m_pendingMesh.push_back(windowChunkIndex(x,y,z));
+            if((x&31)==31)m_preparedChunks.store((z*winChunksY+y)*winChunksX+x+1,std::memory_order_relaxed);
+        }
+    } else {
+        ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
+        std::fill(winSubdiv.begin(),winSubdiv.end(),-1);
+        m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();
+        for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
+            rebuildWindowChunk(i);m_pendingMesh.push_back(i);
+            if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
+        }
+        m_fullUpload=true;
+        if(m_farRefreshOnSlide)m_farDirty=true;
+    }
+    // Defer CUDA state changes to syncGPU on the main thread. The CPU mirror
+    // can now be prepared while another World is displayed by the UI.
+    m_pendingGpuShift=f3(slide?(float)(dx*CHUNK):0.f,
+                         slide?(float)(dy*CHUNK):0.f,
+                         slide?(float)(dz*CHUNK):0.f);
+    m_packedCX=winCX;m_packedCY=winCY;m_packedCZ=winCZ;m_packed=true;
+    rebuildWindowSpheres();m_spheresDirty=true;
+    windowDirty=false;
+    m_preparedChunks.store(winChunksX*winChunksY*winChunksZ,std::memory_order_relaxed);
 }
-
+void World::prepareWindow() {
+    if(windowDirty || !m_packed) rebuildWindow();
+    uniqueIndices(m_dirtyChunks);uniqueIndices(m_pendingChunks);
+    const auto packed=m_pendingChunks;
+    for(int slot:m_dirtyChunks) {
+        if(!std::binary_search(packed.begin(),packed.end(),slot)) rebuildWindowChunk(slot);
+    }
+    m_dirtyChunks.clear();uniqueIndices(m_pendingChunks);uniqueIndices(m_pendingSlots);uniqueIndices(m_pendingMesh);
+}
+void World::setLOD(bool enabled,int start,int radius) {
+    start=std::max(2,std::min(128,start));radius=std::max(16,std::min(128,radius));
+    if(enabled==m_lodEnabled && start==m_lodStart && radius==m_farRadius)return;
+    bool levelChanged=enabled!=m_lodEnabled||start!=m_lodStart;
+    if(levelChanged && m_packed)for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);
+    m_lodEnabled=enabled;m_lodStart=start;m_farRadius=radius;m_farDirty=true;++m_renderVersion;
+    if(!enabled) {m_far={};rt_upload_far(nullptr,0,f3(0,0,0),0);}
+    rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,enabled?(float)start*CHUNK:0.f);
+}
+void World::setViewPosition(float3 position) {
+    m_viewSpecified=true;
+    position=f3(floorf(position.x/CHUNK)*CHUNK+4,floorf(position.y/CHUNK)*CHUNK+4,floorf(position.z/CHUNK)*CHUNK+4);
+    if(len3(position-m_viewPosition)>.01f){m_viewPosition=position;m_viewChanged=true;}
+}
+int World::chunkLODLevel(int slot) const {
+    if(!m_lodEnabled)return 0;
+    int x,y,z;windowChunkCoords(slot,x,y,z);
+    float distance=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),fabsf((y*CHUNK+4)-m_viewPosition.y),fabsf((z*CHUNK+4)-m_viewPosition.z)});
+    return distance>m_lodStart*CHUNK*2?2:distance>m_lodStart*CHUNK?1:0;
+}
+static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,std::string directory) {
+    FarLODData f;f.cx=cx;f.cy=cy;f.cz=cz;f.size=size;
+    f.cells.assign((size_t)size*size*size,0);
+    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);return f;}
+    for(int z=0;z<size;++z) for(int x=0;x<size;++x) {
+        int top;uint8_t surface;bool water;
+        terrainLODColumn((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,top,surface,water);
+        int minY=std::max<int64_t>(0,GEN_MIN_Y/CHUNK-cy),maxY=std::min<int64_t>(size-1,floorDiv(top,CHUNK)-cy);
+        for(int y=minY;y<=maxY;++y) f.cells[((size_t)z*size+y)*size+x]=y==maxY?surface:MAT_STONE;
+        if(minY<=maxY){f.includeY(minY);f.includeY(maxY);}
+        if(water) for(int64_t ay=floorDiv(top,CHUNK)+1;ay<=0;++ay) {
+            int64_t y=ay-cy;if(y>=0&&y<size){f.cells[((size_t)z*size+y)*size+x]=MAT_WATER;f.includeY((int)y);}
+        }
+    }
+    save_read_far_lod(f,directory);
+    return f;
+}
+void World::overlayFarEdits() {
+    if(!m_far.size)return;
+    for(auto& entry:m_cache) {
+        const auto& k=entry.first; const auto& c=*entry.second;
+        if(!c.dirty&&!c.snapshot) continue;
+        int64_t x=k.x-m_far.cx,y=k.y-m_far.cy,z=k.z-m_far.cz;
+        if(x<0||y<0||z<0||x>=m_far.size||y>=m_far.size||z>=m_far.size)continue;
+        uint8_t mats[CHUNK_CELLS];
+        for(int i=0;i<CHUNK_CELLS;++i) mats[i]=c.cells[i]==MAT_SUBDIV?(c.subdiv[i]>=0?lodSubMaterial(&c.sub[(size_t)c.subdiv[i]*SUB_CELLS]):0):c.cells[i];
+        uint8_t proxy=dominant(mats,CHUNK_CELLS);
+        m_far.cells[((size_t)z*m_far.size+y)*m_far.size+x]=proxy;
+        if(proxy)m_far.includeY((int)y);
+    }
+}
+void World::beginFarLOD() {
+    if(!m_lodEnabled || m_farFuture.valid())return;
+    const int radius=std::max(m_farRadius,std::max({winChunksX,winChunksY,winChunksZ})/2+8);
+    const int size=radius*2;
+    int64_t cx=winCX+(int64_t)floorf(m_viewPosition.x/CHUNK)-radius;
+    int64_t cy=winCY+(int64_t)floorf(m_viewPosition.y/CHUNK)-radius;
+    int64_t cz=winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK)-radius;
+    m_farFuture=std::async(std::launch::async,generateFar,cx,cy,cz,size,m_sceneDirectory);
+}
+void World::updateFarLOD(bool wait) {
+    if(!m_lodEnabled)return;
+    const int radius=std::max(m_farRadius,std::max({winChunksX,winChunksY,winChunksZ})/2+8);
+    const int size=radius*2;
+    int64_t cx=winCX+(int64_t)floorf(m_viewPosition.x/CHUNK)-radius,cy=winCY+(int64_t)floorf(m_viewPosition.y/CHUNK)-radius,cz=winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK)-radius;
+    bool moved=!m_far.size||m_far.size!=size||std::abs(cx-m_far.cx)>=8||std::abs(cy-m_far.cy)>=8||std::abs(cz-m_far.cz)>=8;
+    if(m_farFuture.valid() && (wait||m_farFuture.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
+        FarLODData ready=m_farFuture.get();
+        if(ready.size==size && std::abs(cx-ready.cx)<8 && std::abs(cy-ready.cy)<8 && std::abs(cz-ready.cz)<8) {
+            m_far=std::move(ready);overlayFarEdits();
+            rt_upload_far(m_far.cells.data(),m_far.size,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK,m_far.minY,m_far.maxY);
+            m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
+        }
+        moved=!m_far.size||m_far.size!=size||std::abs(cx-m_far.cx)>=8||std::abs(cy-m_far.cy)>=8||std::abs(cz-m_far.cz)>=8;
+    }
+    if(moved && !m_farFuture.valid()) {
+        beginFarLOD();
+        if(wait){updateFarLOD(true);return;}
+    } else if(m_farDirty && m_far.size && !m_farFuture.valid()) {
+        overlayFarEdits();rt_upload_far(m_far.cells.data(),m_far.size,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK,m_far.minY,m_far.maxY);
+        m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
+    }
+    if(m_far.size)rt_set_far_origin(f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)));
+}
+void World::waitFarLOD(){updateFarLOD(true);}
 void World::syncGPU() {
-    if (windowDirty) {
-        rebuildWindow();
-        rt_upload_world(winLarge.data(), winSubdiv.data(), winPool.data(),
-                        winChunksX, winChunksY, winChunksZ, winPoolNum);
-        rt_upload_spheres(winSpheres.data(), (int)winSpheres.size());
-        windowDirty = false;
-        m_pendingChunks.clear();
-        m_pendingSlots.clear();
-        m_spheresDirty = false;
-        return;
+    static World* active=nullptr;
+    bool switched=active!=this;
+    if(switched){m_fullUpload=true;active=this;}
+    if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() || m_spheresDirty || m_fullUpload || switched || (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
+    prepareWindow();
+    rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
+                  m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
+                  m_pendingGpuShift.x,m_pendingGpuShift.y,m_pendingGpuShift.z);
+    m_pendingGpuShift=f3(0,0,0);
+    if(rt_backend()==RT_BACKEND_OPTIX) {
+        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);uniqueIndices(m_pendingMesh);}
+        if(!rt_optix_sync(*this))return;
+    } else {
+        if(m_fullUpload) {
+            rt_upload_world(winLarge.data(),winSubdiv.data(),winPool.data(),winChunksX,winChunksY,winChunksZ,winPoolNum);
+            rt_upload_meta(winMeta.data(),(int)winMeta.size());m_lastUploadedChunks=winMeta.size();
+        } else {
+            rt_upload_updates(m_pendingChunks.data(),(int)m_pendingChunks.size(),winLarge.data(),winSubdiv.data(),winMeta.data(),m_pendingSlots.data(),(int)m_pendingSlots.size(),winPool.data());
+            m_lastUploadedChunks=m_pendingChunks.size();
+        }
     }
-    for (int wci : m_pendingChunks)
-        rt_upload_chunk(wci, &winLarge[(size_t)wci * CHUNK_CELLS],
-                        &winSubdiv[(size_t)wci * CHUNK_CELLS]);
-    m_pendingChunks.clear();
-    for (int slot : m_pendingSlots)
-        rt_upload_pool_slot(slot, &winPool[(size_t)slot * SUB_CELLS]);
-    m_pendingSlots.clear();
-    if (m_spheresDirty) {
-        rebuildWindowSpheres();
-        rt_upload_spheres(winSpheres.data(), (int)winSpheres.size());
-        m_spheresDirty = false;
+    if(m_spheresDirty||m_fullUpload) {
+        rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
     }
+    bool hadUpdates=m_fullUpload||!m_pendingChunks.empty()||m_spheresDirty;
+    m_viewChanged=false;
+    m_fullUpload=false;clearPending();
+    if(hadUpdates)++m_renderVersion;
+    if(switched) {
+        // Each World owns a different far grid. Never render another scene's
+        // proxies while this world's asynchronous terrain is still building.
+        if(m_lodEnabled && m_far.size) {
+            overlayFarEdits();
+            rt_upload_far(m_far.cells.data(),m_far.size,
+                f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),
+                (float)m_farRadius*CHUNK,m_far.minY,m_far.maxY);
+            m_farDirty=false;m_farRefreshOnSlide=false;
+        } else rt_upload_far(nullptr,0,f3(0,0,0),0);
+    }
+    updateFarLOD();
 }
 
-// ------------------------------------------------------------------ picking
 namespace {
 
 inline float3 closestFaceCPU(float3 local, float size) {

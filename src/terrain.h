@@ -21,3 +21,6 @@ struct Chunk;
 // cy is the chunk index along Y (each chunk is 8 blocks tall); only blocks
 // inside [GEN_MIN_Y, GEN_MAX_Y] are written, everything else stays empty.
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch);
+
+// Coarse distant terrain column; no full chunks are generated or cached.
+void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& water);

@@ -22,6 +22,10 @@
 #include "renderer.h"
 #include <cstdint>
 #include <memory>
+#include <future>
+#include <atomic>
+#include <climits>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -55,6 +59,7 @@ struct Chunk {
     int32_t              subdiv[CHUNK_CELLS];  // chunk-local sub slot or -1
     std::vector<uint8_t> sub;                  // N * SUB_CELLS bytes
     std::vector<int32_t> subFree;
+    bool                 snapshot = false; // read from a saved set
     bool                 dirty = false;        // edited by the player
 
     Chunk();
@@ -83,6 +88,13 @@ struct I64Hash {
 };
 
 // ------------------------------------------------------------------ world
+struct FarLODData {
+    int64_t cx = 0, cy = 0, cz = 0;
+    int size = 0;
+    int minY = INT_MAX, maxY = -1; // conservative occupied coarse Y slab
+    void includeY(int y) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
+    std::vector<uint8_t> cells;
+};
 class World {
 public:
     // window state (origin in absolute chunk coordinates)
@@ -91,6 +103,8 @@ public:
     // to all three axes, Y included
     int     winChunksX = 32, winChunksY = 32, winChunksZ = 32;
     // GPU mirrors, sized for the current window (grow with render distance)
+    int ringX = 0, ringY = 0, ringZ = 0;
+    std::vector<ChunkMeta> winMeta;
     std::vector<uint8_t> winLarge;    // winChunksX*winChunksY*winChunksZ*512
     std::vector<int32_t> winSubdiv;   // same cell count
     std::vector<uint8_t> winPool;     // MAX_SUBDIV * SUB_CELLS
@@ -139,9 +153,42 @@ public:
     bool removeSphereNear(const SphereD& s);   // nearest match (journal replay)
 
     // ---- streaming / GPU sync
+    void markGpuStale() { m_fullUpload=true; } // mirror was reallocated; CPU cache remains valid
     void syncGPU();   // rebuilds/uploads the window when dirty, else uploads
                       // only the chunks/pool slots touched since last call
     void buildDemo(); // demo structures around the spawn point (abs edits)
+
+    // ---- OptiX backend support (rt_optix.cpp)
+    // Rebuild the CPU-side window mirrors (large cells + subgrid pool + the
+    // window-local sphere list); the hardware-RT backend re-meshes from them.
+    void prepareWindow(); // CPU-only: safe for an inactive/loading World on a worker
+    float preparationProgress() const {
+        int n=winChunksX*winChunksY*winChunksZ;
+        return n?float(m_preparedChunks.load(std::memory_order_relaxed))/n:0.f;
+    }
+    int windowChunkIndex(int wx, int wy, int wz) const;
+    void windowChunkCoords(int slot, int& wx, int& wy, int& wz) const;
+    int windowCellIndex(int x, int y, int z) const;
+    const std::vector<int>& pendingMeshChunks() const { return m_pendingMesh; }
+    void setLOD(bool enabled, int startChunks, int farRadiusChunks);
+    int chunkLODLevel(int slot) const;
+    void setViewPosition(float3 position);
+    bool lodEnabled() const { return m_lodEnabled; }
+    bool viewChanged() const { return m_viewChanged; }
+    void beginFarLOD(); // CPU-only prefetch; safe during background window preparation
+    void waitFarLOD();
+    const FarLODData& farLOD() const { return m_far; }
+    uint64_t renderVersion() const { return m_renderVersion; }
+    size_t lastUploadedChunks() const { return m_lastUploadedChunks; }
+    void refreshWindowSpheres() { rebuildWindowSpheres(); }
+    const std::vector<int>& pendingChunks() const { return m_pendingChunks; }
+    bool spheresDirty() const { return m_spheresDirty; }
+    void clearPending() {
+        m_pendingChunks.clear();
+        m_pendingSlots.clear();
+        m_pendingMesh.clear();
+        m_spheresDirty = false;
+    }
 
     // ---- cache access (used by the save system)
     Chunk*       findChunk(int64_t cx, int64_t cy, int64_t cz);
@@ -158,6 +205,29 @@ public:
 private:
     std::unordered_map<I64Key, std::unique_ptr<Chunk>, I64Hash> m_cache;
     std::unordered_set<I64Key, I64Hash> m_loadedSets; // set files read already
+    std::vector<int> m_dirtyChunks;
+    std::vector<int> m_pendingMesh;
+    std::atomic<int> m_preparedChunks{0};
+    float3 m_pendingGpuShift{};
+    bool m_packed = false;
+    int64_t m_packedCX = 0, m_packedCY = 0, m_packedCZ = 0;
+    bool m_fullUpload = true;
+    std::string m_sceneDirectory;
+    float3 m_viewPosition{};
+    bool m_viewChanged=false,m_viewSpecified=false;
+    bool m_lodEnabled = false;
+    int m_lodStart = 12, m_farRadius = 96;
+    bool m_farDirty = true;
+    bool m_farRefreshOnSlide = false;
+    FarLODData m_far;
+    std::future<FarLODData> m_farFuture;
+    int64_t m_requestedCX = 0, m_requestedCY = 0, m_requestedCZ = 0;
+    uint64_t m_renderVersion = 0;
+    size_t m_lastUploadedChunks = 0;
+    void markDirty(int wci);
+    void buildMeta(int slot);
+    void updateFarLOD(bool wait = false);
+    void overlayFarEdits();
     std::vector<int> m_pendingChunks; // window chunk indices to upload
     std::vector<int> m_pendingSlots;  // pool slots to upload
     bool             m_spheresDirty = true;

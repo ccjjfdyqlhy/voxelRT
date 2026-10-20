@@ -68,6 +68,10 @@ struct Config {
     float renderScale;      // internal render resolution scale
     float renderDistChunks; // the render window: world window size in chunks
                             // (8 blocks each) that the GPU sees around the player
+    float lodStartChunks;   // full detail radius, then 2/4-unit chunk LOD
+    float farDistChunks;    // outer coarse radius (0 disables all LOD)
+    int historyReprojection;
+    int cloudCache;         // optional angular cloud cache
     float timeSpeed;        // day/night cycle speed multiplier
     // ---- Overlay (screen-space crosshair + world-space outlines/previews)
     int   crosshairEnabled;    // 0/1 draw the center crosshair

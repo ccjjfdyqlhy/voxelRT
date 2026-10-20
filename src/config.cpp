@@ -1,4 +1,5 @@
 #include "config.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <X11/keysym.h>
@@ -41,6 +42,8 @@ void setDefaults() {
     g_cfg.contrast = 1.0f;
     g_cfg.renderScale = 1.0f;
     g_cfg.renderDistChunks = 32.f; // render window (chunks)
+    g_cfg.lodStartChunks=12.f;g_cfg.farDistChunks=96.f;
+    g_cfg.historyReprojection=1;g_cfg.cloudCache=0;
     g_cfg.timeSpeed = 4.0f;
     // ---- Overlay
     g_cfg.crosshairEnabled = 1;
@@ -94,6 +97,10 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "contrast"))     g_cfg.contrast = (float)v;
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
     else if (!strcmp(k, "render_distance")) g_cfg.renderDistChunks = (float)v;
+    else if(!strcmp(k,"lod_start_chunks"))g_cfg.lodStartChunks=(float)v;
+    else if(!strcmp(k,"far_lod_radius"))g_cfg.farDistChunks=(float)v;
+    else if(!strcmp(k,"history_reprojection"))g_cfg.historyReprojection=(int)v;
+    else if(!strcmp(k,"cloud_cache"))g_cfg.cloudCache=(int)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
     // ---- Overlay
     else if (!strcmp(k, "crosshair_enabled"))    g_cfg.crosshairEnabled = (int)v;
@@ -153,6 +160,10 @@ void config_load() {
     double v;
     while (fscanf(f, "%63s %lf", k, &v) == 2) applyPair(k, v);
     fclose(f);
+    g_cfg.renderScale=std::max(.35f,std::min(1.5f,g_cfg.renderScale));
+    g_cfg.renderDistChunks=std::max(8.f,std::min(128.f,g_cfg.renderDistChunks));
+    g_cfg.lodStartChunks=std::max(2.f,std::min(128.f,g_cfg.lodStartChunks));
+    g_cfg.farDistChunks=std::max(0.f,std::min(128.f,g_cfg.farDistChunks));
     // a saved non-custom preset re-applies its full set of values
     if (g_cfg.renderPreset >= RP_LOW && g_cfg.renderPreset < RP_CUSTOM)
         renderPresetApply(g_cfg.renderPreset);
@@ -167,6 +178,7 @@ void config_save() {
     fprintf(f, "contrast %.3f\n", g_cfg.contrast);
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
+    fprintf(f,"lod_start_chunks %.0f\nfar_lod_radius %.0f\nhistory_reprojection %d\ncloud_cache %d\n",g_cfg.lodStartChunks,g_cfg.farDistChunks,g_cfg.historyReprojection,g_cfg.cloudCache);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
     // ---- Overlay
     fprintf(f, "crosshair_enabled %d\n", g_cfg.crosshairEnabled);
