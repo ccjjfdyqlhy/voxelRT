@@ -2,6 +2,7 @@
 
 > **状态**：骨架 / 待评审
 > **基线提交**：`c3584e2`（OptiX RT-core 后端 + 远景 LOD + 离线 bench + 回归套件），分支 `feat/rtx-hw-raytracing`，`main` 已 fast-forward 同步
+> **本次新增**：`7d20c2d`（子模块钉到 OptiX v9.0.0）+ `f72ad5d`（本文）
 > **硬件基线**：2× GeForce RTX 2080 Ti（sm_75，11 GiB），驱动 580.178.04，CUDA 12.8
 > **本文性质**：架构决策 + 里程碑的**骨架**。每节末尾的 `⛔ 待补` 标记该节尚未落地/尚未实测的部分。
 
@@ -16,7 +17,7 @@
 | 问题 | 现状（代码位置） | 后果 |
 |---|---|---|
 | BLAS 粒度太细 | `src/mesh.cpp` 按 chunk 产出网格，`src/rt_optix.cpp` 每 chunk 一个 BLAS | 48-chunk 窗口 = 110 592 个 chunk 槽位 → BLAS 以万计 |
-| 窗口滑动重建 TLAS | 实例存 chunk 局部坐标，窗口原点移动时整表重写 | 滑动 = 全量 TLAS 重建 + 重传（历史实测 145 ms） |
+| 窗口滑动重建 TLAS | 实例存 chunk 局部坐标，窗口原点移动时整表重写 | 滑动 = 全量 TLAS 重建 + 重传（历史实测全量重建/上传 ≈145 ms；本次实测单 chunk 滑动 269.9 ms） |
 | 网格在 CPU 生成 | `meshBuildChunk()` 单线程逐 chunk 遍历 | 加载/滑动卡顿主因 |
 | Turing RT Core 弱 | 1 代 RT Core | 每三角形求交成本显著高于 Ampere 及以后 |
 
@@ -27,9 +28,7 @@
 - **单 chunk 滑动**：DDA **42.7 ms**，OptiX **269.9 ms** —— 逐帧成本 OptiX 略优，但**流式开销劣化 6 倍**。
 
 > 结论：RT Core 求交本身在 Turing 上**不慢**（单帧甚至更快）；慢的是**加速结构的重建与重传**。
-> 因此新引擎要解决的是 AS 拓扑与网格管线，而不是换一个求交 API。
-
-因此新引擎重写的是 **AS 拓扑 + 网格管线**，不是把 `rt_optix.cpp` 修好。
+> 因此新引擎要解决的是 AS 拓扑与网格管线，而不是换一个求交 API —— 重写的是 **AS 拓扑 + 网格管线**，不是把 `rt_optix.cpp` 修好。
 
 ### 0.2 本次核实的前置事实（2026-10-20 实测）
 
@@ -288,6 +287,7 @@ ctest --test-dir build --output-on-failure
 | 子模块 | 上游 `v9.0.0`（`fff65c2`），工作树**零本地改动** |
 | 全新构建 | `./tools/build.sh` 干净通过（exit 0） |
 | 回归测试 | `ctest` **3/3 通过**（render_regression / render_dual_regression / render_optix_regression） |
+| **可复现性验证** | `git clone --recursive` 到干净目录 → 子模块自动检出 `fff65c2`（`OPTIX_VERSION 90000`）→ 构建通过 → `ctest` **3/3 通过** |
 
 **`voxelbench --scene demo --gi 1 --frames 61`（640×360 / 2 SPP / GI 开 / 48-chunk 窗口 / 110 592 chunk）**
 
