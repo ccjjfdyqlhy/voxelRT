@@ -75,20 +75,23 @@
 
 ```
 TLAS (IAS, 1 个)
- └─ instance: 4096 个 cell
+ └─ instance: 8 个（每个 cluster 一个）
      └─ child traversable
-         └─ Cluster IAS (8 个，每个含 512 个 instance)
+         └─ Cluster IAS（8 个，每个含 512 个 instance）
              └─ instance: 512 个 cell
                  └─ child traversable
-                     └─ Cell GAS (4096 个，每个含该 cell 的三角形)
+                     └─ Cell GAS（4096 个，每个含该 cell 的三角形）
 ```
+
+> 注：TLAS 层只有 **8 个实例**（指向 cluster），4096 个 cell 实例在 cluster 层。
+> 总实例数 = 8 + 4096 = 4104（对比现状单层 TLAS 的 110 592 个实例）。
 
 **代价对比**：
 
 | | VoxelRT2 现状 | RT3 目标 |
 |---|---|---|
 | 几何级 AS | 每 chunk 1 个 → 48³ = 110 592 | 每 cell 1 个 → 最多 4096 |
-| 实例级 AS | 1 TLAS（110 592 实例） | 1 TLAS + 8 cluster IAS（4096 实例） |
+| 实例级 AS | 1 TLAS（110 592 实例） | 1 TLAS（8 实例）+ 8 cluster IAS（4096 实例）= 4104 |
 | 编辑一次方块 | 重建 1 chunk BLAS | 重建 1 cell GAS（+ cluster IAS 更新） |
 | 相机滑动 | 全量 TLAS 重建 + 重传 | 仅周期性 rebase |
 | CPU 网格生成 | 全窗口单线程 | GPU compute，按 cell 增量 |
@@ -112,7 +115,7 @@ TLAS (IAS, 1 个)
 ### 1.4 LOD：多套 GAS + 实例替换
 
 - 每个 cell 建 2–3 级 LOD（64³ / 16³ / 4³ block 精度）。
-- LOD 切换 = **TLAS 重建**（只改实例引用，几何数据不动），目标 ≤ 1–3 ms。
+- LOD 切换 = **重建对应 cluster IAS**（cell 级 LOD）或 **重建 TLAS**（cluster 级 LOD）—— 只改实例引用，几何数据不动，目标 ≤ 1–3 ms。
 - 近场用 cell 级 LOD；远场用 **cluster 级**粗 LOD（一整个 cluster 一份粗 GAS），避免 4096 × 3 份 GAS 的显存爆炸。
 
 ⛔ 待补：近/远场分界的具体距离阈值 —— 由 §4 R1/R3 的实测数据决定。
