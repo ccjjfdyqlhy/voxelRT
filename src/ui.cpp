@@ -336,7 +336,7 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
 
 // graphics sliders (display & appearance; the render-window size stays here,
 // pipeline options like the GPU trace distance live in the renderer tab)
-constexpr int SLIDERS = 6;
+constexpr int SLIDERS = 8;
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
@@ -368,6 +368,8 @@ const SliderDef SLIDER_DEFS[SLIDERS] = {
     { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
     { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
     { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
+    { "LOD START",        2.f, 128.f, 2.f, "Full detail radius; beyond it chunks use 2 / 4 block LOD" },
+    { "FAR LOD RADIUS",   0.f, 128.f, 8.f, "Distant coarse chunk radius (0 disables LOD); caves and plants omitted" },
 };
 
 float* sliderValuePtr(int i) {
@@ -377,7 +379,9 @@ float* sliderValuePtr(int i) {
         case 2: return &g_cfg.contrast;
         case 3: return &g_cfg.renderScale;
         case 4: return &g_cfg.renderDistChunks;
-        default: return &g_cfg.timeSpeed;
+        case 5: return &g_cfg.timeSpeed;
+        case 6: return &g_cfg.lodStartChunks;
+        default: return &g_cfg.farDistChunks;
     }
 }
 
@@ -409,7 +413,7 @@ void sliderDraw(int i) {
     else if (i == 1) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
     else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 4) snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
+    else if (i == 4 || i >= 6) snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
     else             snprintf(val, sizeof(val), "%dX", (int)v);
     glColor4f(0.95f, 0.95f, 0.95f, 1.f);
     drawText((float)lx, (float)ly, 1.0f, d.label);
@@ -425,9 +429,9 @@ void sliderDraw(int i) {
 }
 
 // ---------------------------------------------------------------- renderer tab
-// 17 rows (0..16); the panel is tall enough that the last row stays above
+// 19 rows (0..18); the panel is tall enough that the last row stays above
 // the tooltip line at opY()+20.
-constexpr int RN_ROW = 34;
+constexpr int RN_ROW = 30;
 int rnRowY(int i) { return opY() + OP_H - 70 - i * RN_ROW; }
 constexpr int RN_LBL_W = 150;
 constexpr int RN_CTRL_W = 320;
@@ -656,7 +660,7 @@ void rendererTabDraw() {
                  "Paths per pixel per frame");
     rnLabel(2, "TRACE DIST");
     rnSliderDraw(2, g_cfg.traceDist, 64, 1024, "%.0f BLK",
-                 "Maximum GPU ray travel distance (blocks)");
+                 "Near ray budget; far LOD extends it to the outer radius");
     rnLabel(7, "BOUNCES");
     rnSliderDraw(7, (float)g_cfg.renderBounces, 1, 16, "%.0f",
                  "Maximum path bounce depth (more = indirect detail)");
@@ -666,7 +670,7 @@ void rendererTabDraw() {
                  "Sun shadow rays (off = flat, unshadowed sun light)");
     rnLabel(9, "GI");
     rnToggleDraw(9, g_cfg.giEnabled != 0,
-                 "Indirect ambient light (off = darker, flatter interiors)");
+                 "Indirect global illumination (off = dimmer ambient; indirect bounces stay enabled)");
     rnLabel(10, "AO");
     rnToggleDraw(10, g_cfg.aoEnabled != 0,
                  "Contact occlusion sampling in corners and creases");
@@ -698,6 +702,10 @@ void rendererTabDraw() {
                  "Maximum accumulated samples; accumulation stops there "
                  "(230 = optimal; noise grows beyond it)", 230.f);
 
+    rnLabel(17,"REPROJECT");
+    rnToggleDraw(17,g_cfg.historyReprojection!=0,"Reuse motion history with depth/normal rejection and neighborhood clipping");
+    rnLabel(18,"CLOUD CACHE");
+    rnToggleDraw(18,g_cfg.cloudCache!=0,"Faster low-frequency volumetric clouds; slightly softer edges (optional)");
     // dropdown boxes (the open list itself is drawn at the very end)
     ddDrawBox(0, renderPresetName(g_cfg.renderPreset),
               "Quality preset (manual changes switch to CUSTOM)");
@@ -1391,8 +1399,8 @@ void uiClick(int x, int yTop) {
             }
 
             // toggles: 4 denoiser, 6 freeze, 8 shadows, 9 gi, 10 ao
-            const int toggles[5] = { 4, 6, 8, 9, 10 };
-            for (int k = 0; k < 5; ++k) {
+            const int toggles[7] = {4,6,8,9,10,17,18};
+            for(int k=0;k<7;++k) {
                 int i = toggles[k];
                 rnToggleRect(i, bx, by, bw, bh);
                 if (inRect(x, y, bx, by, bw, bh)) {
@@ -1400,7 +1408,9 @@ void uiClick(int x, int yTop) {
                     else if (i == 6) g_cfg.renderFreeze = g_cfg.renderFreeze ? 0 : 1;
                     else if (i == 8) g_cfg.shadowsEnabled = g_cfg.shadowsEnabled ? 0 : 1;
                     else if (i == 9) g_cfg.giEnabled = g_cfg.giEnabled ? 0 : 1;
-                    else             g_cfg.aoEnabled = g_cfg.aoEnabled ? 0 : 1;
+                    else if(i==10)g_cfg.aoEnabled=!g_cfg.aoEnabled;
+                    else if(i==17)g_cfg.historyReprojection=!g_cfg.historyReprojection;
+                    else g_cfg.cloudCache=!g_cfg.cloudCache;
                     markRenderCustom();
                     config_save();
                     return;

@@ -12,8 +12,14 @@
   并显示在 HUD（F3 切换）中。
 - **窗口相对渲染**：GPU 只看到以玩家为中心（带滞回滑动）的**立方体**窗口——
   渲染距离（8–128 chunk，即 64–1024 格）同时作用于三个坐标轴，包括 Y。
-  世界缓冲按当前配置运行时分配、随渲染距离增长，只有真正选择 128 chunk 时
-  才会付出相应内存。
+  世界缓冲按当前配置运行时分配、随渲染距离增长。窗口采用环形 chunk 槽位，
+  滑动时只重新打包并上传进入窗口的区域。
+- **远景 chunk LOD**：窗口内根据距离渐进采用 1 / 2 / 4 格代理；窗口外
+  采用每 chunk 一格（8 格）的代理。远景按地形函数异步生成，不分配完整
+  远景体素窗口；已加载或保存在 set 文件中的编辑以粗粒度材质叠加。
+  远处的洞穴、独立小块与植物会简化或省略；精细窗口之外的球体目前
+  不进入代理，物理和拾取仍使用真实数据。
+  OPTIONS → GRAPHICS 可调整开始距离和远景半径，半径为 0 时关闭 LOD。
 - **两级体素模型**：1.0 单位的大方块，内部可选嵌套 8×8×8 小方块网格
   （0.125 单位），外加解析球体。每种方块材质都是单个物品，放置尺寸是
   一种模式（`Shift`+滚轮）：大（1.0）/ 中（0.5）/ 小（0.125）。中块
@@ -34,6 +40,11 @@
 - **破坏碎屑粒子**：方块碎裂为受太阳光照的小方块粒子，具有真实体素碰撞
   （下落、弹跳、停在支撑物上）；光源块会迸出发光余烬。碎屑、体素轮廓线与
   放置预览框都通过路径追踪器输出的逐像素深度图被场景正确遮挡。
+- **渲染优化**：占用位图跳过空 chunk、球体 BVH、编辑批量上传、镜面与
+  漫反射分级射线预算，平移相机时保留经过深度/法线校验的历史样本；
+  可选低频体积云缓存（速度更快，但云边缘更柔和，默认关闭）。
+  单卡且 CUDA/GL 互操作可用时直接向 GL 像素缓冲输出颜色和深度；
+  不支持设备间 peer 访问时自动回退到主机回读。
 - **双 GPU 渲染**（分帧）：两块 NVIDIA 显卡可并行渲染上下条带；策略
   （单卡 0 / 单卡 1 / 双卡 + 分配比例）在 OPTIONS → INFRA 中配置，即时生效。
 - **Infra 硬件监控**（OPTIONS → INFRA）：每块 GPU 的型号与占用率、
@@ -46,7 +57,8 @@
   图形 / 渲染器 / 覆盖层 / Infra / 按键 五个页签。覆盖层页签可调节准星、
   体素轮廓线与放置预览框（开关、粗细、亮度、透明度）。
 - **带进度条的场景加载**：打开场景时在（动画中的菜单世界）背景上显示
-  进度条 UI，同时增量回放编辑日志并重建渲染窗口——世界加载不再冻结画面。
+  进度条 UI，同时增量回放编辑日志并在后台准备 CPU 渲染窗口；末尾的
+  GPU 数据提交仍可能导致短暂停顿。
 - **渲染管线选项**：画质预设（Low…Ultra）、每像素路径数、追踪距离、弹射深度、
   太阳阴影、间接全局光照、接触环境光遮蔽、云密度/风速、色调映射曲线
   （Reinhard / ACES / AgX）、降噪强度与半径、固定 RNG 种子、累积帧数上限，
@@ -62,15 +74,18 @@
 - GMP 已**内置**在 `third_party/gmp`（静态库），无需系统安装
 
 ```sh
-cmake -S . -B build
-cmake --build build
+./tools/build.sh
+ctest --test-dir build --output-on-failure
+# 可选：部署到原运行目录前备份 config.cfg 和所有存档
+VOXELRT_BACKUP_SAVES=1 ./tools/deploy.sh /path/to/runtime
 ```
 
 生成产物：
 
 - `build/voxelrt`  — 游戏本体（X11 + GLX 窗口）
-- `build/voxeltest` — 离线渲染测试；无需显示器，向 `/tmp/` 输出多组
-  演示机位的 PPM 图像
+- `build/voxeltest` — 多机位离线渲染测试（PPM，无 X11）
+- `build/voxelregress` — 射线、窗口、远景存档、双卡及 OptiX 回归测试
+- `build/voxelbench` — 离线基准（可选 PNG 转换前的 PPM 输出）
 
 运行游戏：
 
@@ -83,6 +98,35 @@ cmake --build build
 ```sh
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
+
+## 远景与性能选项
+
+默认保留当前精细窗口，距相机约 12 chunk 后采用 2/4 格代理；窗口外的
+远景上限为 96 chunk 半径，以 8 格 / chunk 的低内存代理近似。范围以
+`OPTIONS → GRAPHICS` 的 **LOD START** 与 **FAR LOD RADIUS** 调整；
+`FAR LOD RADIUS=0` 关闭远景与窗口内 LOD。若设置的半径小于精细窗口，
+实际半径至少是精细窗口半径 + 8 chunk。远景省略洞穴、小型散布植物及
+细分体素精度；较远的存档编辑以代表材质显示，不影响真实物理/拾取。
+
+`OPTIONS → RENDERER` 中的 **REPROJECT** 默认为开：仅重用通过深度、
+法线及邻域颜色验证的移动历史；场景变化会清除旧样本。
+**CLOUD CACHE** 默认关，可降低大面积体积云的耗时，但边缘会变柔。
+关闭 GI 只把环境光降到 15%，间接弹射（漫反射、镜面与折射路径）仍然保留，
+因此画面会略微变暗，而不会失去灯光、反射与折射的间接贡献。
+
+离屏复现基准（不含 OpenGL、UI 和物理耗时）：
+
+```sh
+./build/voxelbench --scene demo --gi 1 --frames 61
+./build/voxelbench --scene demo --gi 0 --lod 1 --gpu 2 --frames 61
+./build/voxelbench --scene far --lod 1 --image /tmp/far-lod.ppm
+```
+
+OptiX 后端需将 `build/rt_optix_kernels.ptx` 与 `voxelrt` 可执行文件放在
+同一目录；使用 `VOXELRT_BACKEND=optix` 选择，目前只使用一块 GPU。
+大窗口内的 BLAS/TLAS 初次构建仍可能耗时数秒，因此默认继续使用 CUDA。
+默认的 CUDA 后端仍可双卡。CUDA/GL 互操作无法使用（例如两卡不支持
+peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对照。
 
 ## 操作
 
@@ -127,8 +171,13 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 src/                 game: 主循环、世界、物理、UI、渲染器、配置、存档
   main.cpp           app 流程、X11 窗口、输入、HUD、时间滤波策略
-  renderer.cu        CUDA 路径追踪器（体素 DDA、子网格、球体、天空、云、
-                     色调映射、ATrous 降噪、多 GPU 分帧）
+  render_device.cuh  CUDA/OptiX 共享的路径积分、材质、天空与远景求交
+  renderer.cu        CUDA 渲染、时间滤波、降噪、显存与 GL 互操作
+  rt_optix.cpp       RT Core BLAS/TLAS 与 GPU 管线
+  rt_optix_kernels.cu  OptiX 求交与共享路径积分器入口
+  mesh.cpp           贪婪合并近/中景体素面
+  bench_render.cpp   可复现的离屏基准
+  test_optimizations.cpp  GPU 回归测试
   world.cpp          无限分块世界 + 拾取 + 存档接口
   terrain.cpp        真实地形生成系统（高度图、生物群系、洞穴、地表装饰）
   physics.cpp        AABB 玩家物理（大方块 + 小方块 + 球体）
@@ -139,6 +188,7 @@ src/                 game: 主循环、世界、物理、UI、渲染器、配置
   savegame.cpp       per-set 快照 + 增量日志 + 场景管理
   config.cpp         config.cfg 读写、渲染预设、按键绑定
   test_render.cpp    离线渲染测试（PPM 输出，无需 X11）
+tools/build.sh        CUDA sm_75 默认构建与测试入口
 shader/              CUDA 实现的渲染管线所对应的 GLSL 参考着色器
 tools/bake_font.py   将 LanaPixel 字体烘焙为 src/lanapixel_font.h
 third_party/gmp/     内置 GMP 静态库（任意精度）
@@ -150,7 +200,8 @@ third_party/gmp/     内置 GMP 静态库（任意精度）
   以 int64 chunk 坐标为键的稀疏 chunk 缓存；玩家走远时渲染窗口按整 chunk
   重新居中。绝对位置 = 窗口原点（int64，精确）+ 局部偏移（float），
   用 256 位精度的 GMP `mpf` 精确相加。
-- **两级 DDA**：GPU 以 3D DDA 追踪 1 单位大方块；标记为 `MAT_SUBDIV` 的格子
+- **分层 DDA**：GPU 先跳过空 chunk / 2×2×2 组，再以 3D DDA 追踪
+  1 单位大方块；标记为 `MAT_SUBDIV` 的格子
   递归进入以 0.125 单位分辨率追踪的 8×8×8 小方块网格，最后与解析球体求交。
   中块不引入任何新的表示：它只是 4×4×4 个已填充的小槽位——这正是不同尺寸
   能在同一格子里自然混放并对齐的原因。
@@ -158,18 +209,21 @@ third_party/gmp/     内置 GMP 静态库（任意精度）
   格子；`Chunk::setSmall` 会在子网格清空时自动回收池槽位并还原为空格。
   中块放置以一条 `REC_MEDIUM` 日志记录（对齐的 4×4×4 组原点），回放时写
   64 个小槽；破坏时检测完整且同材质的组并整体清除。
-- **时间滤波**：相机/世界移动时硬重置（blend = 1）；经典模式在时间流动时用
+- **时间滤波**：相机/世界移动时重置逐像素累积，但可保留经验证的
+  历史重投影；经典模式在时间流动时用
   小 EMA（blend = 0.12）、暂停时真累积（blend = 1/N）；快速模式先在几帧内
   burst 收敛，再用小 EMA 跟随移动的太阳——收敛后还可完全冻结画面
-  （零噪声、零 GPU 开销）。`max_accum_frames` 限制有效采样数，而 RNG 帧序列
+  （停止路径采样，GL 界面仍需绘制）。`max_accum_frames` 限制有效采样数，而 RNG 帧序列
   独立增长，继续渲染时永远不会重复采样同一噪声模式。
 - **半透明阴影游走**：太阳阴影射线逐面穿过玻璃与亚克力表面、乘以每层染色，
   只有不透明材质才完全挡住太阳。
 - **ATrous 降噪**：由颜色、反照率、法线特征缓冲驱动的边缘感知滤波，
   在色调映射之前执行。
-- **多 GPU**：画面按水平条带分割（含 8 行 halo 使 ATrous 降噪无缝拼接）；
-  每块设备持有完整世界镜像，上传广播，两条带并发渲染并以异步回读合入
-  单一主机帧缓冲。
+- **多 GPU**：画面按水平条带分割（含 16 行 halo 覆盖 ATrous 四轮滤波）；
+  每块设备持有完整世界镜像，两条带并发渲染；仅在无法通过 GL 互操作
+  或设备间访问时使用主机回读。
 - **GL 叠加遮挡**：路径追踪器输出逐像素深度图，每帧灌入 GL 深度缓冲；
   破坏碎屑、体素轮廓线与放置预览框都带真实的深度测试绘制，任何元素都不会
   透过方块显示（修复了轮廓线原先忽略深度、可被透视看到的问题）。
+
+更多实现说明与基准数据见 [`docs/render-optimization.md`](docs/render-optimization.md)。

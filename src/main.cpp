@@ -28,15 +28,20 @@
 
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
+#define GL_GLEXT_PROTOTYPES
 #include <GL/gl.h>
 #include <GL/glx.h>
 
 #include <gmpxx.h>
 
 #include <array>
+#include <vector>
+#include <algorithm>
 #include <chrono>
+#include <future>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "renderer.h"
@@ -168,7 +173,10 @@ void ensureMenuWorld() {
     g_menuWorld.init();
     g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     g_menuWorld.winCX = 0; g_menuWorld.winCY = 0; g_menuWorld.winCZ = 0;
+    g_menuWorld.setViewPosition(f3(24,9,92));
+    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
     g_menuWorld.buildDemo();
+    g_menuWorld.beginFarLOD();
     g_menuWorld.windowDirty = true;
     g_menuWorld.syncGPU();
     g_menuReady = true;
@@ -187,8 +195,12 @@ double g_loadStart = 0.0;
 bool   g_loadNeedDemo = false;
 char   g_loadScene[64] = "";
 JournalReader g_loadJournal;
+std::future<void> g_loadWindowTask;
+bool g_loadPreparing=false;
+std::chrono::steady_clock::time_point g_loadWindowStarted;
 
 double nowSeconds(); // defined in the input section below
+void maybeRecenter(bool syncGPU = true);
 
 void startLoadingScene(const char* scene) {
     if (g_loading) return; // ignore re-entry (stray clicks during a load)
@@ -199,6 +211,7 @@ void startLoadingScene(const char* scene) {
     g_loadStart = nowSeconds();
     g_loadNeedDemo = false;
     g_loadJournal = JournalReader{};
+    g_loadPreparing=false;
 }
 
 // advance the loading state machine; returns true once the game is entered
@@ -208,8 +221,11 @@ bool stepLoading() {
             save_set_scene(g_loadScene);
             save_set_last_scene(g_loadScene);
             g_world.init();
+            g_particles.clear();
             g_worldReady = true;
             g_world.setWindowChunks((int)g_cfg.renderDistChunks);
+            g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
+            g_world.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             g_loadNeedDemo = !save_world_exists();
             if (g_loadNeedDemo || !save_journal_begin(g_loadJournal)) {
                 g_loadStage = 2;
@@ -240,17 +256,38 @@ bool stepLoading() {
             g_loadStage = 3;
             return false;
         }
-        case 3: { // apply the saved player/window state, THEN upload to the
-                  // GPU so the mirror is built for the restored window origin
-            g_player = Player{};
-            g_player.pos = f3(64.f, 1.0f, 90.0f); // fresh world: window origin 0
-            g_player.yaw = 0.f; g_player.pitch = -0.05f;
-            WorldState ws;
-            if (save_state_load(ws)) applyState(ws); // restores winCX/CY/CZ
-            g_world.windowDirty = true;
-            g_world.syncGPU();
-            g_loadProgress = 1.f;
-            g_loadStage = 4;
+        case 3: { // prepare the restored window while the menu keeps rendering
+            if(!g_loadPreparing) {
+                g_player=Player{};
+                g_player.pos=f3(64.f,1.f,90.f);
+                g_player.yaw=0.f;g_player.pitch=-.05f;
+                WorldState ws;
+                if(save_state_load(ws))applyState(ws);
+                // Center before preparing to avoid another large rebuild on
+                // the first gameplay frame. Only CPU data is touched below.
+                maybeRecenter(false);
+                g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
+                g_world.windowDirty=true;
+                g_world.beginFarLOD(); // overlaps the expensive CPU terrain build
+                g_loadWindowStarted=std::chrono::steady_clock::now();
+                g_loadWindowTask=std::async(std::launch::async,[]{g_world.prepareWindow();});
+                g_loadPreparing=true;
+                return false;
+            }
+            if(g_loadWindowTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
+                g_loadProgress=.94f+.05f*g_world.preparationProgress();
+                return false;
+            }
+            g_loadWindowTask.get();g_loadPreparing=false;
+            double cpuMs=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-g_loadWindowStarted).count();
+            auto uploadStarted=std::chrono::steady_clock::now();
+            g_world.syncGPU(); // GPU resource ownership stays on the main thread
+            double uploadMs=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-uploadStarted).count();
+            fprintf(stderr,"load: CPU window prepared in background %.1f ms; GPU submission %.1f ms; far grid %d³\n",
+                    cpuMs,uploadMs,g_world.farLOD().size);
+            g_loadProgress=1.f;g_loadStage=4;
             return false;
         }
         default: { // hold the full bar a beat, then enter the game
@@ -296,11 +333,15 @@ void drawLoadingScreen() {
 }
 
 void backToMenu() {
+    if(g_loading)return; // the preparing world is owned by the load worker
     save_flush(g_world, collectState());
     config_save();
     g_app = APP_MENU;
     uiEnterMenu();
-    g_menuWorld.windowDirty = true;
+    if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
+        g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
+    else g_menuWorld.markGpuStale();
+    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
     g_menuWorld.syncGPU();
     g_menuAccum = 1;
 }
@@ -339,7 +380,7 @@ bool createWindowGL() {
     g_ctx = glXCreateContext(g_dpy, vi, nullptr, GL_TRUE);
     if (!g_ctx) { fprintf(stderr, "glXCreateContext failed\n"); return false; }
     glXMakeCurrent(g_dpy, g_win, g_ctx);
-    XMapWindow(g_dpy, g_win);
+    if(!std::getenv("VOXELRT_HIDDEN_WINDOW"))XMapWindow(g_dpy,g_win);
 
     Pixmap empty = XCreatePixmap(g_dpy, g_win, 1, 1, 1);
     XColor black{};
@@ -361,6 +402,7 @@ void destroyWindowGL() {
 
 // keep the pointer grab in sync with UI overlay state (called every frame)
 void ensureGrabState() {
+    if(std::getenv("VOXELRT_HIDDEN_WINDOW")){g_grabbed=false;uiSetMouse(-1,-1);return;}
     bool wantFree = uiAnyOverlayOpen();
     if (wantFree == !g_grabbed) return; // already in the right state
     if (wantFree) {
@@ -385,7 +427,7 @@ void ensureGrabState() {
 // Re-center the render window when the player strays too far from its
 // center (all three axes). All coordinates shift by whole chunks, which is
 // exact in float.
-void maybeRecenter() {
+void maybeRecenter(bool syncGPU) {
     int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
     int64_t absBY = g_world.originBlockY() + (int64_t)floorf(g_player.pos.y);
     int64_t absBZ = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
@@ -419,7 +461,7 @@ void maybeRecenter() {
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
     g_world.windowDirty = true;
-    g_world.syncGPU();
+    if(syncGPU)g_world.syncGPU();
 }
 
 // ------------------------------------------------------------------ HUD
@@ -920,6 +962,9 @@ void processEvents() {
 }
 
 void pollMouse(float& dxOut, float& dyOut) {
+    if(std::getenv("VOXELRT_HIDDEN_WINDOW")){
+        dxOut=dyOut=0.f;return; // no phantom pointer motion in GL smoke tests
+    }
     Window root, child;
     int rx, ry, wx, wy;
     unsigned mask;
@@ -932,6 +977,17 @@ void pollMouse(float& dxOut, float& dyOut) {
 
 // ------------------------------------------------------------------ GL blit
 GLuint g_tex = 0;
+GLuint g_pixelBuffers[2]{};
+uint64_t g_uploadedSerial=~uint64_t(0),g_depthUploadSerial=~uint64_t(0);
+void refreshInterop(bool allocate=false) {
+    rt_gl_unregister_buffers();
+    if(!g_pixelBuffers[0])glGenBuffers(2,g_pixelBuffers);
+    if(allocate)for(auto buffer:g_pixelBuffers){glBindBuffer(GL_PIXEL_UNPACK_BUFFER,buffer);glBufferData(GL_PIXEL_UNPACK_BUFFER,(size_t)rt_width()*rt_height()*4,nullptr,GL_STREAM_DRAW);}
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
+    bool enabled=rt_gl_register_buffers(g_pixelBuffers[0],g_pixelBuffers[1]);
+    fprintf(stderr,"display: CUDA/GL interop %s\n",enabled?"enabled":"unavailable, using host readback");
+    g_uploadedSerial=g_depthUploadSerial=~uint64_t(0);
+}
 int    g_texW = 0, g_texH = 0;
 
 void ensureTexture(int w, int h) {
@@ -940,9 +996,11 @@ void ensureTexture(int w, int h) {
     glBindTexture(GL_TEXTURE_2D, g_tex);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, nullptr);
+    refreshInterop(true);
 }
 
 void initGL(int rw, int rh) {
+    fprintf(stderr,"display: GL renderer %s\n",(const char*)glGetString(GL_RENDERER));
     glViewport(0, 0, WIN_W, WIN_H);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -954,14 +1012,27 @@ void initGL(int rw, int rh) {
     ensureTexture(rw, rh);
 }
 
+void captureSmokeFrame() {
+    const char* path=std::getenv("VOXELRT_SMOKE_OUTPUT");if(!path)return;
+    std::vector<unsigned char> pixels((size_t)WIN_W*WIN_H*3);
+    glPixelStorei(GL_PACK_ALIGNMENT,1);glReadPixels(0,0,WIN_W,WIN_H,GL_RGB,GL_UNSIGNED_BYTE,pixels.data());
+    FILE* file=fopen(path,"wb");if(!file){perror(path);return;}
+    fprintf(file,"P6\n%d %d\n255\n",WIN_W,WIN_H);
+    for(int y=WIN_H-1;y>=0;--y)fwrite(pixels.data()+(size_t)y*WIN_W*3,1,WIN_W*3,file);
+    fclose(file);fprintf(stderr,"smoke: GL capture %s\n",path);
+}
+
 void blitFrame(const unsigned char* pixels) {
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 1, 0, 1, -1, 1);
     glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, g_tex);
     glColor4f(1, 1, 1, 1);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_texW, g_texH, GL_RGBA,
-                    GL_UNSIGNED_BYTE, pixels);
+    if(g_uploadedSerial!=rt_frame_serial()) {
+        if(rt_gl_active())glBindBuffer(GL_PIXEL_UNPACK_BUFFER,g_pixelBuffers[0]);
+        glTexSubImage2D(GL_TEXTURE_2D,0,0,0,g_texW,g_texH,GL_RGBA,GL_UNSIGNED_BYTE,rt_gl_active()?nullptr:pixels);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);g_uploadedSerial=rt_frame_serial();
+    }
     glClear(GL_COLOR_BUFFER_BIT);
     glBegin(GL_QUADS);
     glTexCoord2f(0, 0); glVertex2f(0, 1);
@@ -994,8 +1065,13 @@ static void blitSceneDepth() {
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
     glPixelZoom((float)WIN_W / rt_width(), (float)WIN_H / rt_height());
     glRasterPos2i(0, 0);
-    glDrawPixels(rt_width(), rt_height(), GL_DEPTH_COMPONENT, GL_FLOAT,
-                 rt_depth());
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,g_pixelBuffers[1]);
+    if(!rt_gl_active()&&g_depthUploadSerial!=rt_frame_serial()) {
+        glBufferSubData(GL_PIXEL_UNPACK_BUFFER,0,(size_t)rt_width()*rt_height()*sizeof(float),rt_depth());
+        g_depthUploadSerial=rt_frame_serial();
+    }
+    glDrawPixels(rt_width(),rt_height(),GL_DEPTH_COMPONENT,GL_FLOAT,nullptr);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
     glPixelZoom(1.f, 1.f);
     glPopAttrib(); // restores depth-test/color-mask state
 }
@@ -1331,6 +1407,11 @@ void drawCrosshair() {
 
 // menu background: static camera over the demo world, time flowing
 void renderMenuFrame() {
+    uint64_t previous=g_menuWorld.renderVersion();
+    g_menuWorld.setViewPosition(f3(24,9,92));
+    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+    g_menuWorld.syncGPU();
+    if(previous!=g_menuWorld.renderVersion())g_menuAccum=1;
     int rd = (int)g_cfg.renderDistChunks;
     if (g_menuWorld.winChunksX != rd) {
         g_menuWorld.setWindowChunks(rd);
@@ -1349,7 +1430,7 @@ void renderMenuFrame() {
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
     cam.dayTime = (float)g_menuDayTime;
-    cam.blend = 0.12f; // EMA: tracks the moving sun
+    cam.blend = g_menuAccum==1?1.f:0.12f; // EMA: tracks the moving sun
     cam.originX = (float)g_menuWorld.originX();
     cam.originY = (float)g_menuWorld.originY();
     cam.originZ = (float)g_menuWorld.originZ();
@@ -1367,6 +1448,7 @@ void renderMenuFrame() {
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
     cam.rngSeed = g_cfg.rngSeed;
+    cam.cloudCache=g_cfg.cloudCache;
     cam.frame = g_menuAccum;
     if (g_menuAccum < FRAME_CAP) g_menuAccum++; // keep RNG patterns fresh
     rt_render(cam);
@@ -1378,6 +1460,15 @@ void renderMenuFrame() {
 int main() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
+    // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
+    // switches to the hardware ray tracing (RT Core) path
+    {
+        int backend = RT_BACKEND_DDA;
+        const char* be = getenv("VOXELRT_BACKEND");
+        if (be && (strcmp(be, "optix") == 0 || strcmp(be, "1") == 0))
+            backend = RT_BACKEND_OPTIX;
+        rt_set_backend(backend);
+    }
     // pick the GPU strategy before any device allocation
     rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
     g_appliedGpuMode = g_cfg.gpuMode;
@@ -1387,6 +1478,9 @@ int main() {
     int rw = (int)(WIN_W * g_cfg.renderScale);
     int rh = (int)(WIN_H * g_cfg.renderScale);
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
+    fprintf(stderr,"renderer: backend %s, %d GPU(s)\n",
+            rt_backend()==RT_BACKEND_OPTIX?"OptiX":"CUDA DDA",
+            rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
     tex_load_all();               // textures -> materials for the catalog
     uiInit(WIN_W, WIN_H);
@@ -1395,16 +1489,31 @@ int main() {
     // start in the main menu over the demo background
     ensureMenuWorld();
     uiEnterMenu();
+    if(std::getenv("VOXELRT_SMOKE_GAME")){if(!save_scene_exists("_smoke"))save_scene_create("_smoke");startLoadingScene("_smoke");}
 
     auto tPrev = std::chrono::steady_clock::now();
     double fpsAccum = 0, saveAccum = 0;
     int fpsCount = 0, fpsShown = 0;
 
+    int smokeFrames=0;const char* smoke=std::getenv("VOXELRT_SMOKE_FRAMES");
+    const int smokeLimit=smoke?std::max(1,atoi(smoke)):0;
+    const char* gameSmoke=std::getenv("VOXELRT_SMOKE_GAME_FRAMES");
+    const int gameFrameLimit=gameSmoke?std::max(1,atoi(gameSmoke)):0;
+    int gameFrameCount=0;
     while (g_running) {
+        if(smokeLimit && ++smokeFrames>smokeLimit)break;
+        if(gameFrameLimit && gameFrameCount>=gameFrameLimit)break;
+        if(smokeLimit && std::getenv("VOXELRT_SMOKE_RECONFIGURE")) {
+            if(smokeFrames==12){g_cfg.gpuMode=2;g_cfg.gpuSplit=.65f;}
+            if(smokeFrames==24){g_cfg.renderScale=.5f;}
+            if(smokeFrames==36){g_cfg.gpuSplit=.4f;}
+            if(smokeFrames==48){g_cfg.gpuMode=1;g_cfg.renderScale=1.f;}
+            if(smokeFrames==60){g_cfg.gpuMode=0;}
+        }
         auto tNow = std::chrono::steady_clock::now();
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
         tPrev = tNow;
-        dt = fminf(dt, 0.033f);
+        dt = (smokeLimit||gameFrameLimit)?1.f/60.f:fminf(dt,0.033f);
         fpsAccum += dt; fpsCount++;
         if (fpsAccum >= 0.5) { fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
 
@@ -1456,42 +1565,42 @@ int main() {
             g_menuAccum = 1;
         }
 
-        // apply GPU strategy live (both modes): reconfiguring the devices
-        // drops their world mirrors, so every loaded world re-uploads
-        if (g_cfg.gpuMode != g_appliedGpuMode ||
-            fabsf(g_cfg.gpuSplit - g_appliedGpuSplit) > 1e-4f) {
-            g_appliedGpuMode = g_cfg.gpuMode; // requested
-            g_appliedGpuSplit = g_cfg.gpuSplit;
-            rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
-            tex_upload_gpu(); // device buffers were dropped by the reconfig
-            if (g_menuReady) {
-                g_menuWorld.windowDirty = true;
-                g_menuWorld.syncGPU();
+        // Changing only the split keeps all world buffers resident.
+        if(g_cfg.gpuMode!=g_appliedGpuMode || fabsf(g_cfg.gpuSplit-g_appliedGpuSplit)>1e-4f) {
+            uint64_t oldEpoch=rt_world_epoch();
+            g_appliedGpuMode=g_cfg.gpuMode;g_appliedGpuSplit=g_cfg.gpuSplit;
+            rt_apply_gpu_config(g_cfg.gpuMode,g_cfg.gpuSplit);
+            if(oldEpoch!=rt_world_epoch()) {
+                tex_upload_gpu();
+                if(g_menuReady)g_menuWorld.markGpuStale();
+                if(g_worldReady && !g_loading)g_world.markGpuStale();
+                if(g_app==APP_GAME && g_worldReady && !g_loading)g_world.syncGPU();
+                else if(g_menuReady)g_menuWorld.syncGPU();
             }
-            if (g_worldReady) {
-                g_world.windowDirty = true;
-                g_world.syncGPU();
-            }
-            g_needReset = true;
-            g_menuAccum = 1;
+            refreshInterop();g_needReset=true;g_menuAccum=1;
         }
 
         // ============================== scene loading (progress bar UI)
         if (g_loading) {
-            renderMenuFrame(); // animated menu world as the backdrop
-            blitFrame(rt_pixels());
+            // After the game upload, preserve the previous menu frame.
+            // Drawing the menu again would evict the game mirror, causing
+            // another full upload on the first gameplay frame.
+            if(g_loadStage!=4)renderMenuFrame();
+            blitFrame(rt_gl_active()?nullptr:rt_pixels());
             stepLoading();
             drawLoadingScreen();
-            glXSwapBuffers(g_dpy, g_win);
+            if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
+            glXSwapBuffers(g_dpy,g_win);
             continue;
         }
 
         // ============================== main menu frame
         if (g_app == APP_MENU) {
             renderMenuFrame();
-            blitFrame(rt_pixels());
+            blitFrame(rt_gl_active()?nullptr:rt_pixels());
             uiDraw();
-            glXSwapBuffers(g_dpy, g_win);
+            if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
+            glXSwapBuffers(g_dpy,g_win);
             continue;
         }
 
@@ -1558,7 +1667,11 @@ int main() {
                 g_world.setWindowChunks(rd);
                 g_needReset = true;
             }
-            if (g_world.windowDirty) g_world.syncGPU();
+            static uint64_t version=0;
+            g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
+            g_world.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+            g_world.syncGPU();
+            if(version!=g_world.renderVersion()){version=g_world.renderVersion();g_needReset=true;}
         }
 
         // temporal filtering (policy from the Renderer tab):
@@ -1582,29 +1695,19 @@ int main() {
         // invalidate a frozen frame and reset the accumulation
         float exposure = 1.15f * g_cfg.brightness;
         bool timeFlowing = g_cfg.timeSpeed > 0.01f;
-        if (g_prevExposure >= 0.f &&
-            (fabsf(exposure - g_prevExposure) > 1e-4f ||
-             fabsf(g_cfg.contrast - g_prevContrast) > 1e-4f ||
-             timeFlowing != g_prevTimeFlowing ||
-             spp != g_prevSpp ||
-             g_cfg.renderDenoise != g_prevDenoise ||
-             g_cfg.renderTemporal != g_prevTemporal ||
-             g_cfg.renderBurst != g_prevBurst ||
-             g_cfg.renderFreeze != g_prevFreeze ||
-             g_cfg.renderBounces != g_prevBounces ||
-             g_cfg.shadowsEnabled != g_prevShadows ||
-             g_cfg.giEnabled != g_prevGi ||
-             g_cfg.aoEnabled != g_prevAo ||
-             g_cfg.cloudQuality != g_prevCloudQ ||
-             fabsf(g_cfg.cloudDensity - g_prevCloudDensity) > 1e-4f ||
-             fabsf(g_cfg.windSpeed - g_prevWind) > 1e-4f ||
-             g_cfg.tonemapCurve != g_prevTonemap ||
-             fabsf(g_cfg.denoiseStrength - g_prevDenoiseS) > 1e-4f ||
-             g_cfg.denoiseRadius != g_prevDenoiseR ||
-             fabsf(g_cfg.maxAccumFrames - g_prevMaxAccum) > 1e-4f)) {
-            g_accumSamples = 0;
-            g_frozen = false;
-            g_needReset = true;
+        static int previousCloudCache=g_cfg.cloudCache;
+        if(previousCloudCache!=g_cfg.cloudCache){previousCloudCache=g_cfg.cloudCache;g_needReset=true;g_frozen=false;}
+        bool postChanged=g_prevExposure>=0 &&
+            (fabsf(exposure-g_prevExposure)>1e-4f || fabsf(g_cfg.contrast-g_prevContrast)>1e-4f ||
+             g_cfg.renderDenoise!=g_prevDenoise || g_cfg.tonemapCurve!=g_prevTonemap ||
+             fabsf(g_cfg.denoiseStrength-g_prevDenoiseS)>1e-4f || g_cfg.denoiseRadius!=g_prevDenoiseR);
+        if(g_prevExposure>=0 &&
+            (timeFlowing!=g_prevTimeFlowing || spp!=g_prevSpp || g_cfg.renderTemporal!=g_prevTemporal ||
+             g_cfg.renderBurst!=g_prevBurst || g_cfg.renderFreeze!=g_prevFreeze || g_cfg.renderBounces!=g_prevBounces ||
+             g_cfg.shadowsEnabled!=g_prevShadows || g_cfg.giEnabled!=g_prevGi || g_cfg.aoEnabled!=g_prevAo ||
+             g_cfg.cloudQuality!=g_prevCloudQ || fabsf(g_cfg.cloudDensity-g_prevCloudDensity)>1e-4f ||
+             fabsf(g_cfg.windSpeed-g_prevWind)>1e-4f || fabsf(g_cfg.maxAccumFrames-g_prevMaxAccum)>1e-4f)) {
+            g_accumSamples=0;g_frozen=false;g_needReset=true;
         }
         g_prevExposure = exposure;
         g_prevContrast = g_cfg.contrast;
@@ -1625,6 +1728,7 @@ int main() {
         g_prevDenoiseS = g_cfg.denoiseStrength;
         g_prevDenoiseR = g_cfg.denoiseRadius;
         g_prevMaxAccum = g_cfg.maxAccumFrames;
+        const bool resetHistory=g_needReset;
         bool moved = g_needReset || len3(eye - g_prevEye) > 1e-5f ||
                      len3(cfwd - g_prevFwd) > 1e-5f;
         g_prevEye = eye; g_prevFwd = cfwd;
@@ -1698,11 +1802,12 @@ int main() {
         cam.denoiseRadius = g_cfg.denoiseRadius;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
-        if (!g_frozen) rt_render(cam);
+        cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
+        if(!g_frozen)rt_render(cam);else if(postChanged)rt_postprocess(cam);
 
         // display: frame + scene depth + break-debris + voxel outline +
         // placement preview + held-item info + HUD + UI overlay
-        blitFrame(rt_pixels());
+        blitFrame(rt_gl_active()?nullptr:rt_pixels());
         blitSceneDepth();
         drawParticles(cam);
         if (!uiAnyOverlayOpen()) {
@@ -1716,9 +1821,12 @@ int main() {
         drawHeldItemInfo();
         if (g_showHud) drawHud(fpsShown);
         uiDraw();
-        glXSwapBuffers(g_dpy, g_win);
+        if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();
+        else if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
+        glXSwapBuffers(g_dpy,g_win);
     }
 
+    if(g_loadWindowTask.valid())g_loadWindowTask.wait();
     uiShutdown();
     rt_shutdown();
     destroyWindowGL();

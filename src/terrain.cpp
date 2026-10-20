@@ -284,3 +284,10 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     generateChunk(cx, cy, cz, ch);
 }
+
+void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& water) {
+    float h = terrainHeight(bx, bz);
+    top = (int)floorf(h) - 1;
+    surface = surfaceGrass(flatMask(bx, bz) >= 0.5f ? BIOME_PLAINS : biomeAt(bx, bz, h));
+    water = flatMask(bx, bz) < 0.5f && top < SEA_LEVEL - 1;
+}

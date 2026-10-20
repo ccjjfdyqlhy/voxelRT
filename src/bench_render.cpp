@@ -1,0 +1,72 @@
+// Reproducible offline workloads. Run from a scratch directory: no save writes.
+#include "renderer.h"
+#include "world.h"
+#include "terrain.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+using Clock=std::chrono::steady_clock;
+static double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
+static void ppm(const char* path,const unsigned char* p,int w,int h) {
+    FILE* f=fopen(path,"wb");if(!f){perror(path);return;}fprintf(f,"P6\n%d %d\n255\n",w,h);
+    for(int i=0;i<w*h;++i)fwrite(p+i*4,1,3,f);fclose(f);
+}
+int main(int argc,char** argv) {
+    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0;
+    const char* workload="demo";const char* image=nullptr;
+    for(int i=1;i<argc;++i) {
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --scene demo|sky|terrain|far --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
+        if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
+        else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
+        else if(!strcmp(key,"--spp"))spp=atoi(v);else if(!strcmp(key,"--gi"))gi=atoi(v);
+        else if(!strcmp(key,"--cloud-cache"))cache=atoi(v);else if(!strcmp(key,"--history"))history=atoi(v);
+        else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
+        else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
+        else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
+        else if(!strcmp(key,"--image"))image=v;else {fprintf(stderr,"unknown option %s\n",key);return 2;}
+    }
+    if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
+    rt_set_backend(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA);rt_apply_gpu_config(gpu,.7f);
+    if(!rt_init(width,height))return 1;rt_set_trace_dist(192);
+    World w;w.init();w.setWindowChunks(!strcmp(workload,"far")?16:48);
+    CamParams c{};c.pos=f3(64,9,88);float3 target=f3(52,1,40);
+    c.width=width;c.height=height;c.aspect=float(width)/height;c.tanHalfFov=tanf(.61086524f);
+    c.exposure=1.15f;c.contrast=1.2f;c.dayTime=210;c.blend=1;c.frame=1;c.rngSeed=123;
+    c.spp=spp;c.bounces=6;c.gi=gi;c.cloudQuality=2;c.cloudCache=cache;c.reproject=history;c.reference=reference;
+    if(!strcmp(workload,"demo")||!strcmp(workload,"sky")) {
+        w.buildDemo();if(!strcmp(workload,"sky"))target=f3(64,70,87);
+    } else {
+        w.winCX=48;w.winCZ=48;int top;uint8_t material;bool water;
+        int center=w.winChunksX*CHUNK/2;terrainLODColumn(w.originBlockX()+center,w.originBlockZ()+center,top,material,water);
+        w.winCY=(int64_t)floorf((top+12)/8.f)-w.winChunksY/2;
+        c.pos=f3(center,(float)(top+(!strcmp(workload,"far")?35:12)-w.originBlockY()),center);
+        target=c.pos+f3(160,!strcmp(workload,"far")?-12:-20,30);c.cloudQuality=0;
+        if(!strcmp(workload,"far")) {
+            lod=1;int64_t tx=w.originBlockX()+center+400,tz=w.originBlockZ()+center+40;
+            for(int z=0;z<16;++z)for(int y=0;y<32;++y)for(int x=0;x<16;++x)
+                w.setLargeAbs(tx+x,top+y,tz+z,MAT_LIGHT);
+        }
+    }
+    c.fwd=norm3(target-c.pos);c.right=norm3(cross3(c.fwd,f3(0,1,0)));c.up=norm3(cross3(c.right,c.fwd));
+    c.originX=(float)w.originX();c.originY=(float)w.originY();c.originZ=(float)w.originZ();
+    w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
+    auto t=Clock::now();w.syncGPU();rt_wait();printf("initial_sync_ms=%.3f chunks=%zu\n",elapsed(t),w.cache().size());
+    if(lod){t=Clock::now();w.waitFarLOD();printf("far_build_wait_ms=%.3f grid=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().cells.size());}
+    for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
+    for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
+    std::sort(times.begin(),times.end());double sum=0;for(auto ms:times)sum+=ms;
+    printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d cache=%d history=%d lod=%d reference=%d median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":"dda",rt_gpu_mode(),width,height,spp,gi,cache,history,lod,reference,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
+    if(image)ppm(image,rt_pixels(),width,height);
+    if(golden&&image) {
+        c.spp=64;c.reproject=0;c.cloudCache=0;c.resetHistory=1;c.blend=1;rt_render(c);
+        std::string path=std::string(image)+".golden.ppm";ppm(path.c_str(),rt_pixels(),width,height);
+    }
+    t=Clock::now();w.winCX+=1;w.windowDirty=true;w.syncGPU();rt_wait();
+    printf("one_chunk_slide_ms=%.3f uploaded_chunks=%zu\n",elapsed(t),w.lastUploadedChunks());
+    rt_shutdown();return 0;
+}

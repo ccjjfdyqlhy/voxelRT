@@ -4,873 +4,97 @@
 
 #include "renderer.h"
 #include <cstdio>
+#include <algorithm>
+#include <vector>
+#include <functional>
+#include <cstdlib>
+#include <cstring>
+#include <cuda_gl_interop.h>
 
 // ------------------------------------------------------------------ device
+#include "render_device.cuh"
+
 namespace {
 
-struct Ray { float3 o, d; };
-struct Hit {
-    float   t   = 1e30f;
-    float3  pos;
-    float3  n;
-    uint8_t mat = MAT_EMPTY;
-    float2  uv  = make_float2(0.f, 0.f); // surface UV (texture sampling)
-};
-
-// face-local UV from an axis-aligned face hit: maps the face to [0,1]^2
-__device__ inline float2 faceUV(float3 p, float3 origin, float size, float3 n) {
-    float3 lp = (p - origin) / size;
-    if (fabsf(n.x) > 0.5f) return make_float2(lp.z, 1.f - lp.y);
-    if (fabsf(n.y) > 0.5f) return make_float2(lp.x, lp.z);
-    return make_float2(lp.x, 1.f - lp.y);
-}
-
-// equirectangular (spherical) UV from a unit sphere normal
-__device__ inline float2 sphereUV(float3 n) {
-    const float PI = 3.14159265358979323846f;
-    float u = 0.5f + atan2f(n.z, n.x) / (2.f * PI);
-    float v = 0.5f - asinf(clampf(n.y, -1.f, 1.f)) / PI;
-    return make_float2(u, v);
-}
-
-// ------------------------------------------------------------- rng (pcg)
-__device__ inline uint32_t pcg(uint32_t& s) {
-    s = s * 747796405u + 2891336453u;
-    uint32_t w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u;
-    return (w >> 22u) ^ w;
-}
-__device__ inline float rnd(uint32_t& s) { return (pcg(s) >> 8) * (1.0f / 16777216.0f); }
-
-__device__ inline float3 sanitizeDir(float3 d) {
-    if (fabsf(d.x) < 1e-9f) d.x = d.x < 0.f ? -1e-9f : 1e-9f;
-    if (fabsf(d.y) < 1e-9f) d.y = d.y < 0.f ? -1e-9f : 1e-9f;
-    if (fabsf(d.z) < 1e-9f) d.z = d.z < 0.f ? -1e-9f : 1e-9f;
-    return d;
-}
-
-// ------------------------------------------------------------- helpers
-__device__ inline bool rayBox(const Ray& r, float3 bmin, float3 bmax,
-                              float& t0, float& t1) {
-    float3 inv = f3(1.f / r.d.x, 1.f / r.d.y, 1.f / r.d.z);
-    float3 ta = (bmin - r.o) * inv;
-    float3 tb = (bmax - r.o) * inv;
-    float3 tmin = fmin3(ta, tb), tmax = fmax3(ta, tb);
-    t0 = fmaxf(fmaxf(tmin.x, tmin.y), tmin.z);
-    t1 = fminf(fminf(tmax.x, tmax.y), tmax.z);
-    return t1 >= t0 && t1 > 0.f;
-}
-
-__device__ inline float sphereIntersect(const Ray& r, float3 c, float rad) {
-    float3 oc = r.o - c;
-    float  b  = dot3(oc, r.d);
-    float  cc = dot3(oc, oc) - rad * rad;
-    float  disc = b * b - cc;
-    if (disc < 0.f) return -1.f;
-    float sd = sqrtf(disc);
-    float t = -b - sd;
-    if (t < 1e-4f) t = -b + sd;
-    return t < 1e-4f ? -1.f : t;
-}
-
-// normal of the cell face closest to a local point (fallback normal)
-__device__ inline float3 closestFace(float3 local, float size, int sx, int sy, int sz) {
-    float dx = fminf(local.x, size - local.x);
-    float dy = fminf(local.y, size - local.y);
-    float dz = fminf(local.z, size - local.z);
-    if (dx <= dy && dx <= dz) return f3(local.x < size * 0.5f ? -1.f : 1.f, 0, 0);
-    if (dy <= dz)             return f3(0, local.y < size * 0.5f ? -1.f : 1.f, 0);
-    return f3(0, 0, local.z < size * 0.5f ? -1.f : 1.f);
-}
-
-// ------------------------------------------------------------- sub-cell DDA
-// Trace an 8x8x8 small-block grid inside one large cell. tEnter/tExit bound
-// the ray segment inside the parent cell.
-__device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
-                             const uint8_t* sub, float tEnter, float tExit,
-                             Hit& hit) {
-    const float S = SMALL_SIZE;
-    float3 base = f3((float)px, (float)py, (float)pz);
-    float3 p = ray.o + ray.d * (tEnter + 1e-4f);
-    float3 local = (p - base) * (float)SUB_SCALE;
-    int cx = (int)clampf(floorf(local.x), 0.f, 7.f);
-    int cy = (int)clampf(floorf(local.y), 0.f, 7.f);
-    int cz = (int)clampf(floorf(local.z), 0.f, 7.f);
-    int stepx = ray.d.x > 0 ? 1 : -1;
-    int stepy = ray.d.y > 0 ? 1 : -1;
-    int stepz = ray.d.z > 0 ? 1 : -1;
-    float tdx = fabsf(S / ray.d.x), tdy = fabsf(S / ray.d.y), tdz = fabsf(S / ray.d.z);
-    float tmx = ((base.x + (float)(cx + (stepx > 0 ? 1 : 0)) * S) - ray.o.x) / ray.d.x;
-    float tmy = ((base.y + (float)(cy + (stepy > 0 ? 1 : 0)) * S) - ray.o.y) / ray.d.y;
-    float tmz = ((base.z + (float)(cz + (stepz > 0 ? 1 : 0)) * S) - ray.o.z) / ray.d.z;
-    float t = tEnter;
-    int lastAxis = -1;
-    for (int i = 0; i < 26; ++i) {
-        uint8_t m = sub[(cz * SUB_SCALE + cy) * SUB_SCALE + cx];
-        if (m != MAT_EMPTY) {
-            hit.t   = t;
-            hit.pos = ray.o + ray.d * t;
-            hit.mat = m;
-            if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
-            else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
-            else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
-            else {
-                float3 cmin = base + f3(cx * S, cy * S, cz * S);
-                hit.n = closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
-            }
-            hit.uv = faceUV(hit.pos, base + f3(cx * S, cy * S, cz * S), S, hit.n);
-            return true;
-        }
-        if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
-        else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
-        else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
-        if (t > tExit) return false;
-        if ((unsigned)cx > 7u || (unsigned)cy > 7u || (unsigned)cz > 7u) return false;
-    }
-    return false;
-}
-
-// chunk-linear cell index (must match the CPU-side window packing)
-__device__ inline int cellIndex(int x, int y, int z, int cX, int cY) {
-    int chunk = (((z >> 3) * cY) + (y >> 3)) * cX + (x >> 3);
-    return chunk * CHUNK_CELLS + (((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7));
-}
-
-// ------------------------------------------------------------- voxel DDA
-__device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit) {
-    const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
-    float t0, t1;
-    if (!rayBox(ray, f3(0, 0, 0), f3((float)dimX, (float)dimY, (float)dimZ), t0, t1))
-        return false;
-    t0 = fmaxf(t0, 0.f);
-    t1 = fminf(t1, w.traceDist); // GPU ray budget
-    float3 p = ray.o + ray.d * (t0 + 1e-5f);
-    int cx = (int)clampf(floorf(p.x), 0.f, (float)dimX - 1);
-    int cy = (int)clampf(floorf(p.y), 0.f, (float)dimY - 1);
-    int cz = (int)clampf(floorf(p.z), 0.f, (float)dimZ - 1);
-    int stepx = ray.d.x > 0 ? 1 : -1;
-    int stepy = ray.d.y > 0 ? 1 : -1;
-    int stepz = ray.d.z > 0 ? 1 : -1;
-    float tdx = fabsf(1.f / ray.d.x), tdy = fabsf(1.f / ray.d.y), tdz = fabsf(1.f / ray.d.z);
-    float tmx = ((float)(cx + (stepx > 0 ? 1 : 0)) - ray.o.x) / ray.d.x;
-    float tmy = ((float)(cy + (stepy > 0 ? 1 : 0)) - ray.o.y) / ray.d.y;
-    float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - ray.o.z) / ray.d.z;
-    float t = t0;
-    int lastAxis = -1;
-    for (int i = 0; i < 1024; ++i) {
-        if (t > t1) return false;
-        int idx = cellIndex(cx, cy, cz, w.cX, w.cY);
-        uint8_t m = w.large[idx];
-        if (m == MAT_SUBDIV) {
-            int slot = w.subdivIdx[idx];
-            if (slot >= 0) {
-                float tExit = fminf(fminf(tmx, tmy), tmz);
-                if (traceSubCell(ray, cx, cy, cz, w.subpool + (size_t)slot * SUB_CELLS,
-                                 t, tExit, hit))
-                    return true;
-            }
-        } else if (m != MAT_EMPTY) {
-            hit.t   = t;
-            hit.pos = ray.o + ray.d * t;
-            hit.mat = m;
-            if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
-            else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
-            else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
-            else hit.n = closestFace(hit.pos - f3((float)cx, (float)cy, (float)cz), 1.f,
-                                     stepx, stepy, stepz);
-            hit.uv = faceUV(hit.pos, f3((float)cx, (float)cy, (float)cz), 1.f, hit.n);
-            return true;
-        }
-        if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
-        else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
-        else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
-        if ((unsigned)cx >= (unsigned)dimX || (unsigned)cy >= (unsigned)dimY ||
-            (unsigned)cz >= (unsigned)dimZ)
-            return false;
-    }
-    return false;
-}
-
-// ------------------------------------------------------------- scene trace
-__device__ bool traceScene(const WorldGPU& w, const Ray& ray, Hit& hit) {
-    bool any = traceVoxels(w, ray, hit);
-    for (int i = 0; i < w.numSpheres; ++i) {
-        SphereObj s = w.spheres[i];
-        float t = sphereIntersect(ray, f3(s.x, s.y, s.z), s.r);
-        if (t > 0.f && t < hit.t && t <= w.traceDist) {
-            hit.t   = t;
-            hit.pos = ray.o + ray.d * t;
-            hit.n   = norm3(hit.pos - f3(s.x, s.y, s.z));
-            hit.mat = (uint8_t)s.mat;
-            hit.uv  = sphereUV(hit.n);
-            any = true;
-        }
-    }
-    return any;
-}
-
-// ------------------------------------------------------------- sky / clouds
-// day/night cycle + planar cloud layer + volumetric cloud slab
-
-__device__ inline float2 f2(float x, float y) { return make_float2(x, y); }
-__device__ inline float2 operator+(float2 a, float2 b) { return f2(a.x+b.x, a.y+b.y); }
-__device__ inline float2 operator*(float2 a, float s) { return f2(a.x*s, a.y*s); }
-__device__ inline float  fract1(float x) { return x - floorf(x); }
-__device__ inline float3 fract3(float3 a) { return f3(fract1(a.x), fract1(a.y), fract1(a.z)); }
-
-__device__ float hash13(float3 p) {
-    p = fract3(p * 0.1031f);
-    float d = dot3(p, f3(p.z, p.y, p.x) + f3(31.32f, 31.32f, 31.32f));
-    p = p + f3(d, d, d);
-    return fract1((p.x + p.y) * p.z);
-}
-__device__ float hash12(float2 p) {
-    float3 p3 = fract3(f3(p.x, p.y, 0.f) * 0.1031f);
-    float d = dot3(p3, f3(p3.y, p3.z, p3.x) + f3(33.33f, 33.33f, 33.33f));
-    p3 = p3 + f3(d, d, d);
-    return fract1((p3.x + p3.y) * p3.z);
-}
-
-__device__ inline float lerpf(float a, float b, float t) { return a + (b - a) * t; }
-
-__device__ float vnoise3(float3 p) {
-    float3 i = f3(floorf(p.x), floorf(p.y), floorf(p.z));
-    float3 f = fract3(p);
-    float3 u = f * f * (f3(3.f, 3.f, 3.f) - f * 2.f);
-    float h000 = hash13(i),                 h100 = hash13(i + f3(1,0,0));
-    float h010 = hash13(i + f3(0,1,0)),     h110 = hash13(i + f3(1,1,0));
-    float h001 = hash13(i + f3(0,0,1)),     h101 = hash13(i + f3(1,0,1));
-    float h011 = hash13(i + f3(0,1,1)),     h111 = hash13(i + f3(1,1,1));
-    float x00 = lerpf(h000, h100, u.x), x10 = lerpf(h010, h110, u.x);
-    float x01 = lerpf(h001, h101, u.x), x11 = lerpf(h011, h111, u.x);
-    return lerpf(lerpf(x00, x10, u.y), lerpf(x01, x11, u.y), u.z);
-}
-__device__ float fbm3(float3 p, int oct) {
-    float a = 0.5f, s = 0.f;
-    for (int i = 0; i < oct; ++i) { s += a * vnoise3(p); p = p * 2.03f; a *= 0.5f; }
-    return s;
-}
-__device__ float vnoise2(float2 p) {
-    float2 i = f2(floorf(p.x), floorf(p.y));
-    float2 f = f2(fract1(p.x), fract1(p.y));
-    float2 u = f2(f.x * f.x * (3.f - 2.f * f.x), f.y * f.y * (3.f - 2.f * f.y));
-    float h00 = hash12(i),               h10 = hash12(i + f2(1, 0));
-    float h01 = hash12(i + f2(0, 1)),    h11 = hash12(i + f2(1, 1));
-    float x1 = h00 + (h10 - h00) * u.x, x2 = h01 + (h11 - h01) * u.x;
-    return x1 + (x2 - x1) * u.y;
-}
-__device__ float fbm2(float2 p, int oct) {
-    float a = 0.5f, s = 0.f;
-    for (int i = 0; i < oct; ++i) { s += a * vnoise2(p); p = p * 2.03f; a *= 0.5f; }
-    return s;
-}
-
-struct SkyParams {
-    float3 sunDir, sunCol;
-    float  sunI, daylight, time;
-    float  originX, originY, originZ; // absolute window corner: cloud noise
-                             // and the cloud layer altitude are evaluated in
-                             // absolute space so the sky does not jump when
-                             // the render window re-centers
-};
-
-__device__ SkyParams makeSky(float t) {
-    const float DAY_LEN = 600.f; // seconds per full day at speed 1
-    float a = t * 6.2831853f / DAY_LEN;
-    SkyParams s;
-    s.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
-    float dl = clampf((s.sunDir.y + 0.08f) / 0.30f, 0.f, 1.f);
-    s.daylight = dl * dl * (3.f - 2.f * dl);
-    s.sunI = 2.6f * s.daylight;
-    s.sunCol = lerp3(f3(1.0f, 0.96f, 0.88f), f3(1.0f, 0.50f, 0.22f),
-                     clampf(1.f - s.sunDir.y * 2.5f, 0.f, 1.f) * 0.8f);
-    s.time = t;
-    return s;
-}
-
-__device__ float3 skyGradient(const SkyParams& s, float3 d) {
-    float t = clampf(d.y * 0.5f + 0.5f, 0.f, 1.f);
-    float3 hor = lerp3(f3(0.030f, 0.045f, 0.080f), f3(0.70f, 0.78f, 0.86f), s.daylight);
-    float3 zen = lerp3(f3(0.008f, 0.012f, 0.030f), f3(0.18f, 0.40f, 0.82f), s.daylight);
-    // warm band near the horizon at sunrise / sunset
-    float band = clampf(1.f - fabsf(d.y) * 3.f, 0.f, 1.f) *
-                 clampf(1.f - fabsf(s.sunDir.y) * 4.f, 0.f, 1.f);
-    hor = lerp3(hor, f3(1.0f, 0.42f, 0.16f), band * 0.7f);
-    float3 col = lerp3(hor, zen, t);
-    // sun disk + glow
-    float sdv = dot3(d, s.sunDir);
-    if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight;
-    if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight;
-    // moon (opposite the sun) + faint halo
-    float mv = dot3(d, -s.sunDir);
-    if (mv > 0.f)       col += f3(0.85f, 0.90f, 1.0f) * powf(mv, 256.f) * 0.10f;
-    if (mv > 0.99965f)  col += f3(0.85f, 0.90f, 1.0f) * 0.9f;
-    // stars at night
-    if (s.daylight < 0.3f) {
-        float3 q = d * 400.f;
-        float h = hash13(f3(floorf(q.x), floorf(q.y), floorf(q.z)));
-        if (h > 0.9985f)
-            col += f3(1.f, 1.f, 1.f) * ((h - 0.9985f) / 0.0015f) *
-                   (0.3f - s.daylight) * 2.2f;
-    }
-    return col;
-}
-
-// ==================================================================
-// Clouds: re-implemented after shader/atmosphere/clouds_*.glsl
-// (Derivative Shaders style), scaled to this world's units.
-// ==================================================================
-
-struct CloudProps {
-    float altitude, thickness, coverage, density;
-    float sunlighting, skylighting;
-    float noiseScale;
-};
-
-__device__ CloudProps cloudProps(float density) {  // clear-weather row
-    CloudProps cp;
-    cp.altitude    = 38.f;
-    cp.thickness   = 14.f;
-    cp.coverage    = 1.0f;
-    cp.density     = density;
-    cp.sunlighting = 1.0f;
-    cp.skylighting = 1.0f;
-    cp.noiseScale  = 0.055f;          // their 4e-4 is planetary-scale
-    return cp;
-}
-
-__device__ float3 cloudWind(float t, float speed) {
-    return f3(0.02f, 0.002f, 0.01f) * (t * speed);  // wind_speed multiplier
-}
-
-// Cornette-Shanks phase (their MiePhaseClouds lobes)
-__device__ float csPhase(float cosT, float g) {
-    float gg = g * g;
-    float a = (1.f - gg) / (2.f + gg) * 3.f * 0.31830989f;
-    float b = (1.f + cosT * cosT) * powf(1.f + gg - 2.f * g * cosT, -1.5f);
-    return a * b * 0.125f;
-}
-
-// their GetNoiseDetail: per-ray detail from direction octaves
-__device__ float cloudNoiseDetail(float3 dir, float3 wind) {
-    float3 wd = dir * 48.f;
-    float p = vnoise3(wd - wind);
-    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
-    p += vnoise3(wd * 2.f);
-    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
-    p += vnoise3(wd * 4.f) * 0.5f;
-    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
-    p += vnoise3(wd * 8.f) * 0.25f;
-    wd = wd + f3(1, 1, 1) * (p * 1e-3f) - wind;
-    p += vnoise3(wd * 16.f) * 0.125f;
-    return p - 0.15f;
-}
-
-// their CloudVolumeDensity (octScale 3.0, octWeight 0.5)
-__device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
-                              int steps, float noiseDetail) {
-    float3 p = pos * cp.noiseScale - wind;
-    float density = noiseDetail * 0.03f;
-    float weight = 0.5f;
-    for (int i = 0; i < steps; ++i) {
-        density += weight * vnoise3(p);
-        p = p * 3.f - wind;
-        weight *= 0.5f;
-    }
-    density += 0.5f / 3.f / (float)steps;
-    if (density < 1e-6f) return 0.f;
-
-    float nh = clampf((pos.y - cp.altitude) / cp.thickness, 0.f, 1.f);
-    float heightAtt = clampf(nh * 6.6f, 0.f, 1.f) *
-                      clampf((1.f - nh) * 2.f, 0.f, 1.f);
-    // coverage == 1: remap ternary skipped (as in the source)
-    density *= heightAtt * 1.9f;
-    density -= heightAtt * 0.9f + nh * 0.5f + 0.1f;
-    return clampf(density * 3.f * cp.density, 0.f, 1.f);
-}
-
-// their CloudVolumeSunLightOD: 4 light samples, doubling step
-__device__ float cloudSunOD(const CloudProps& cp, float3 pos, float3 sunDir,
-                            float3 wind, float lightNoise) {
-    const int N = 4;
-    float rayLen = cp.thickness * (0.2f / (float)N);
-    float3 st = sunDir * rayLen;
-    float3 rp = pos;
-    float od = 0.f;
-    for (int i = 0; i < N; ++i) {
-        rp += st;
-        st = st * 2.f;
-        float d = cloudVolDens(cp, rp + st * lightNoise, wind, 5, 1.f);
-        if (d < 1e-4f) continue;
-        od += d;
-    }
-    return od * rayLen * 0.12f;
-}
-
-// their CloudVolumeSkyLightOD: 2 upward samples, doubling step
-__device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
-                            float lightNoise) {
-    const int N = 2;
-    float rayLen = cp.thickness * (0.2f / (float)N);
-    float3 st = f3(0.f, 1.f, 0.f) * rayLen;
-    float3 rp = pos;
-    float od = 0.f;
-    for (int i = 0; i < N; ++i) {
-        rp += st;
-        st = st * 2.f;
-        float d = cloudVolDens(cp, rp + st * lightNoise, wind, 3, 1.f);
-        if (d < 1e-4f) continue;
-        od += d;
-    }
-    return od * rayLen * 0.04f;
-}
-
-// volumetric march through the slab (cloud altitude is ABSOLUTE: ro.y is
-// converted with the window Y origin)
-__device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
-                            float3 base, uint32_t& seed, float density,
-                            float windSpeed) {
-    float tA, tB;
-    CloudProps cp = cloudProps(density);
-    float hi = cp.altitude + cp.thickness;
-    float roy = ro.y + s.originY; // absolute ray height
-    if (fabsf(rd.y) < 1e-4f) {
-        if (roy < cp.altitude || roy > hi) return base;
-        tA = 0.f; tB = 350.f;
-    } else {
-        tA = (cp.altitude - roy) / rd.y;
-        tB = (hi - roy) / rd.y;
-        if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
-        tA = fmaxf(tA, 0.f);
-        tB = fminf(tB, 350.f);
-        if (tA >= tB) return base;
-    }
-    float3 wind = cloudWind(s.time, windSpeed);
-    const int STEPS = 16;
-    float stepLen = (tB - tA) / STEPS;
-    float jitter = rnd(seed);
-    float lightNoise = rnd(seed);
-    float detail = cloudNoiseDetail(rd, wind);
-    // forward g = 0.6, backward g = -0.4 (weight 0.25)
-    float phase = csPhase(dot3(rd, s.sunDir), 0.6f) +
-                  0.25f * csPhase(dot3(rd, s.sunDir), -0.4f);
-    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
-                       s.daylight);
-    float T = 1.f;
-    float3 L = f3(0, 0, 0);
-    for (int i = 0; i < STEPS; ++i) {
-        float3 pos = ro + rd * (tA + ((float)i + jitter) * stepLen);
-        // density is sampled in ABSOLUTE world coords (window origin added)
-        pos.x += s.originX; pos.y += s.originY; pos.z += s.originZ;
-        float den = cloudVolDens(cp, pos, wind, 4, detail);
-        if (den <= 1e-4f) continue;
-        float sunOD = cloudSunOD(cp, pos, s.sunDir, wind, lightNoise);
-        float skyOD = cloudSkyOD(cp, pos, wind, lightNoise);
-        float sunE = expf(-sunOD * 1.0f) * phase + expf(-sunOD * 0.3f) * 0.25f;
-        float skyE = expf(-skyOD * 0.15f) + 0.2f * expf(-skyOD * 0.03f);
-        float3 lighting = s.sunCol * (s.sunI * 0.55f * cp.sunlighting * sunE) +
-                          amb * (0.6f * cp.skylighting * skyE);
-        float powder = (1.f - expf(-den * 2.4f)) * 0.7f;
-        powder /= (1.f - powder);
-        float sigmaT = den * stepLen * 1.8f;
-        L += T * lighting * powder * sigmaT;
-        T *= expf(-sigmaT);
-        if (T < 0.05f) break;   // minTransmittance
-    }
-    return base * T + L;
-}
-
-// planar cirrus layer at absolute y = 56 (their PlanarSample0, golden FBM)
-__device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
-                             float3 base, float windSpeed) {
-    if (fabsf(d.y) < 0.015f) return base;
-    float t = (56.f - (ro.y + s.originY)) / d.y;
-    if (t < 0.f || t > 800.f) return base;
-    // sample the noise in ABSOLUTE world xz (window origin added back)
-    float2 wp = f2(ro.x + d.x * t + s.originX, ro.z + d.z * t + s.originZ);
-    // perspective-ish falloff with distance from the camera (their 5e-6 warp)
-    float dc = t * sqrtf(d.x * d.x + d.z * d.z);
-    float warp = 1.f / (1.f + dc * 5e-4f);
-    wp = f2(wp.x * warp, wp.y * warp);
-    float3 wind = cloudWind(s.time, windSpeed);
-    float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
-    float localCov = vnoise2(f2(pos.x * 0.2f + 0.15f, pos.y * 0.2f + 0.15f));
-
-    // golden-angle rotated FBM, 6 octaves
-    const float GA = 6.2831853f / (1.61803398874f + 1.f);
-    float ca = cosf(GA), sa = sinf(GA);
-    float amplitude = 0.5f;
-    float noise = vnoise2(pos);
-    for (int i = 1; i < 6; ++i) {
-        float2 q = f2((pos.x - wind.x) * 3.2f, (pos.y - wind.z) * 3.2f);
-        pos = f2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
-        float sq = sqrtf((float)i);
-        noise += vnoise2(f2(pos.x * (1.f - 0.35f * sq),
-                            pos.y * (1.f + 0.05f * sq))) * amplitude;
-        amplitude *= 0.43f;
-    }
-    noise -= clampf(localCov * 4.f - 1.6f, 0.f, 1.f);
-    noise = clampf(noise * 1.36f + 0.5f - 1.7f, 0.f, 1.f) * noise; // COVERY = 0.5
-    if (noise < 1e-5f) return base;
-
-    float powder = (1.f - expf(-noise * 2.4f)) * 0.7f;
-    powder /= (1.f - powder);
-    // multi-lobe Mie phase, g = (-0.2, 0.5, 0.9), w = (0.3, 0.6, 0.1)
-    float LdotV = dot3(d, s.sunDir);
-    float phase = csPhase(LdotV, -0.2f) * 0.3f + csPhase(LdotV, 0.5f) * 0.6f +
-                  csPhase(LdotV, 0.9f) * 0.1f;
-    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
-                       s.daylight);
-    float3 lightCol = s.sunCol * (s.sunI * 2.0f * phase) + amb * 0.3f;
-    float cov = 1.f - expf(-noise * 1.6f);
-    return base * (1.f - cov) + lightCol * (powder * cov);
-}
-
-// cloudQuality: 0 = none, 1 = planar, 2 = planar + volumetric
-__device__ float3 skyColor(const SkyParams& s, float3 ro, float3 d,
-                           uint32_t& seed, int cloudQuality,
-                           float density, float windSpeed) {
-    float3 col = skyGradient(s, d);
-    if (cloudQuality >= 1) col = flatClouds(s, ro, d, col, windSpeed);
-    if (cloudQuality >= 2) col = volClouds(s, ro, d, col, seed, density, windSpeed);
-    return col;
-}
-
-__device__ float3 cosineDir(float3 n, uint32_t& seed) {
-    float r1 = rnd(seed) * 6.2831853f;
-    float r2 = rnd(seed);
-    float r  = sqrtf(r2);
-    float3 up = fabsf(n.y) < 0.99f ? f3(0, 1, 0) : f3(1, 0, 0);
-    float3 t = norm3(cross3(up, n));
-    float3 b = cross3(n, t);
-    return norm3(t * (r * cosf(r1)) + b * (r * sinf(r1)) + n * sqrtf(1.f - r2));
-}
-
-// feature albedo for the first-hit surface (denoiser edge-stopping)
-__device__ float3 featureAlbedo(uint8_t m) {
-    switch (m) {
-        case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
-        case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
-        case MAT_GLASS:   return f3(0.95f, 0.95f, 0.95f);
-        case MAT_ACRYLIC: return f3(1.00f, 0.80f, 0.55f);
-        case MAT_LIGHT:   return f3(1.00f, 1.00f, 1.00f);
-        case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
-        case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
-        case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
-        case MAT_GRASS:   return f3(0.30f, 0.55f, 0.22f);
-        case MAT_SAND:    return f3(0.76f, 0.70f, 0.50f);
-        case MAT_SNOW:    return f3(0.92f, 0.94f, 0.97f);
-        case MAT_WATER:   return f3(0.80f, 0.90f, 1.00f);
-        default:          return f3(0.92f, 0.91f, 0.89f); // quartz
-    }
-}
-
-// bilinear sample of a per-voxel texture (wrapping UVs); texId must be valid
-__device__ float3 sampleTexture(const WorldGPU& w, int texId, float2 uv) {
-    int wpx = w.texSize[texId] & 0xffff;
-    int hpx = (w.texSize[texId] >> 16) & 0xffff;
-    int off = w.texOffset[texId];
-    float u = uv.x - floorf(uv.x);
-    float v = uv.y - floorf(uv.y);
-    float fx = u * (float)wpx - 0.5f;
-    float fy = v * (float)hpx - 0.5f;
-    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-    float tx = fx - (float)x0, ty = fy - (float)y0;
-    auto wrap = [](int c, int n) { int r = c % n; return r < 0 ? r + n : r; };
-    auto px = [&](int x, int y) {
-        int xx = wrap(x, wpx), yy = wrap(y, hpx);
-        uchar4 c = w.texData[off + yy * wpx + xx];
-        return f3((float)c.x, (float)c.y, (float)c.z) * (1.f / 255.f);
-    };
-    float3 a = px(x0, y0),       b = px(x0 + 1, y0);
-    float3 c = px(x0, y0 + 1),   d = px(x0 + 1, y0 + 1);
-    return lerp3(lerp3(a, b, tx), lerp3(c, d, tx), ty);
-}
-
-// surface albedo: texture materials sample their colour map (per-face UV for
-// blocks, spherical UV for spheres); built-in materials use their fixed colour
-__device__ float3 albedoFor(const WorldGPU& w, uint8_t m, float2 uv) {
-    if (matIsTexture(m)) {
-        int t = matTexId(m);
-        if (t < w.texCount) return sampleTexture(w, t, uv);
-        return f3(0.90f, 0.90f, 0.90f);
-    }
-    return featureAlbedo(m);
-}
-
-// ------------------------------------------------------------- path trace
-struct RenderOpts {
-    int   bounces;      // max path depth (>= 1)
-    int   shadows;      // 0/1 sun shadow rays
-    int   gi;           // 0/1 indirect ambient light
-    int   ao;           // 0/1 contact occlusion sampling
-    int   cloudQuality; // 0/1/2 (CQ_*)
-    float cloudDensity, windSpeed;
-};
-
-__device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
-                            const SkyParams& sky, const RenderOpts& opts,
-                            float3& oAlbedo, float3& oNormal, float& oPrimaryT) {
-    float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
-    oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
-    bool first = true;
-    const int maxB = opts.bounces > 0 ? opts.bounces : 1;
-    for (int b = 0; b <= maxB; ++b) {
-        // on the last bounce, fall back to sky radiance so rays trapped by
-        // total internal reflection don't return black
-        if (b == maxB) {
-            L += T * skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
-            break;
-        }
-        ray.d = sanitizeDir(ray.d);
-        Hit hit;
-        if (!traceScene(w, ray, hit)) {
-            // volumetric clouds only for the first rays (cost control)
-            int cq = (b <= 1) ? opts.cloudQuality : 0;
-            L += T * skyColor(sky, ray.o, ray.d, seed, cq,
-                              opts.cloudDensity, opts.windSpeed);
-            if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
-            break;
-        }
-        uint8_t m = hit.mat;
-        if (b == 0 && m != MAT_GLASS && m != MAT_ACRYLIC && m != MAT_WATER)
-            oPrimaryT = hit.t;
-        if (first) {
-            first = false;
-            oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
-            oAlbedo = albedoFor(w, m, hit.uv);
-        }
-        if (m == MAT_LIGHT) { L += T * f3(1.0f, 0.92f, 0.78f) * 9.f; break; }
-
-        float3 n  = hit.n;
-        bool   entering = dot3(ray.d, n) < 0.f;
-        float3 nl = entering ? n : -n;
-
-        if (m == MAT_MIRROR) {
-            ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
-            ray.o = hit.pos + nl * 1e-4f;
-            continue;
-        }
-        if (m == MAT_GOLD) {
-            T = T * f3(1.0f, 0.72f, 0.30f);
-            ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
-            ray.o = hit.pos + nl * 1e-4f;
-            continue;
-        }
-        if (m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER) {
-            float ior = (m == MAT_GLASS) ? 1.52f :
-                        (m == MAT_ACRYLIC) ? 1.49f : 1.33f;
-            float eta = entering ? 1.f / ior : ior;
-            float ci  = -dot3(ray.d, nl);
-            float s2  = eta * eta * (1.f - ci * ci);
-            bool  doReflect;
-            float3 rd;
-            if (s2 >= 1.f) {
-                doReflect = true;
-            } else {
-                float ct = sqrtf(1.f - s2);
-                float r0 = (ior - 1.f) / (ior + 1.f); r0 *= r0;
-                float fr = r0 + (1.f - r0) * powf(1.f - ci, 5.f);
-                if (rnd(seed) < fr) doReflect = true;
-                else {
-                    doReflect = false;
-                    rd = ray.d * eta + nl * (eta * ci - ct);
-                    if (m == MAT_ACRYLIC) {
-                        rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
-                                     rnd(seed) - 0.5f) * 0.06f;
-                        T = T * f3(1.0f, 0.80f, 0.55f);
-                    } else if (m == MAT_WATER && entering) {
-                        // simple water absorption: red is lost faster than blue
-                        T = T * f3(0.72f, 0.86f, 1.00f);
-                    }
-                }
-            }
-            if (doReflect) {
-                ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
-                ray.o = hit.pos + nl * 1e-4f;
-            } else {
-                ray.d = norm3(rd);
-                ray.o = hit.pos - nl * 1e-4f;
-            }
-            continue;
-        }
-        // diffuse materials (quartz / stone / dirt / plant / textures)
-        float3 albedo = albedoFor(w, m, hit.uv);
-        float ndl = dot3(nl, sky.sunDir);
-        if (ndl > 0.f && sky.sunI > 0.01f) {
-            if (!opts.shadows) {
-                // no shadow rays: unoccluded sun light everywhere
-                L += T * albedo * sky.sunCol * (ndl * sky.sunI);
-            } else {
-                // translucent shadow march: glass / acrylic / water let the sun
-                // through, dimming (and tinting) it per surface crossed
-                // instead of casting an opaque shadow; any other material
-                // along the ray still blocks the sun completely
-                float3 ts = f3(1.f, 1.f, 1.f);
-                Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
-                Hit sh;
-                for (int k = 0; k < 8; ++k) { // cost cap: 8 crossings = 4 panes
-                    if (!traceScene(w, sr, sh)) {
-                        L += T * albedo * sky.sunCol * (ndl * sky.sunI) * ts;
-                        break;
-                    }
-                    if (sh.mat != MAT_GLASS && sh.mat != MAT_ACRYLIC &&
-                        sh.mat != MAT_WATER)
-                        break; // opaque blocker: full shadow
-                    ts = ts * featureAlbedo(sh.mat);
-                    float3 sn = dot3(sr.d, sh.n) < 0.f ? sh.n : -sh.n;
-                    sr.o = sh.pos - sn * 1e-4f; // step past the surface
-                }
-            }
-        }
-        float3 amb = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f),
-                           sky.daylight);
-        if (!opts.gi) amb = amb * 0.15f; // no indirect light: faint floor
-        if (opts.ao) {
-            // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius
-            float occ = 0.f;
-            for (int k = 0; k < 4; ++k) {
-                Ray sr{ hit.pos + nl * 1e-3f, cosineDir(nl, seed) };
-                Hit sh;
-                if (traceScene(w, sr, sh) && sh.t < 1.5f) occ += 0.25f;
-            }
-            amb = amb * (1.f - occ * 0.8f);
-        }
-        L += T * albedo * amb;
-        T = T * albedo;
-        ray.d = cosineDir(nl, seed);
-        ray.o = hit.pos + nl * 1e-4f;
-        if (b >= 2) {
-            float p = fmaxf(T.x, fmaxf(T.y, T.z));
-            if (p <= 0.f || rnd(seed) > p) break;
-            T = T * (1.f / p);
-        }
-    }
-    return L;
-}
-
-// RRT + ODT fit applied per component (shared by ACES and AgX)
-__device__ inline float3 smoothRRT(float3 x) {
-    return f3(
-        (x.x * (x.x + 0.0245786f) - 0.000090537f) /
-        (x.x * (0.983729f * x.x + 0.4329510f) + 0.238081f),
-        (x.y * (x.y + 0.0245786f) - 0.000090537f) /
-        (x.y * (0.983729f * x.y + 0.4329510f) + 0.238081f),
-        (x.z * (x.z + 0.0245786f) - 0.000090537f) /
-        (x.z * (0.983729f * x.z + 0.4329510f) + 0.238081f));
-}
-
-// ACES filmic fit (AcademyFit from shader/post/tonemap_aces.glsl)
-__device__ inline float3 tonemapAces(float3 c, float exposure) {
-    c = fmin3(c * (exposure * 1.4f), f3(48.f, 48.f, 48.f));
-    // ACES (AP0) -> AP1
-    float r = 1.0498110175f * c.x - 0.4959030231f * c.y;
-    float g = 1.3733130458f * c.y;
-    float b = -0.0000974845f * c.x + 0.0982400361f * c.y + 0.9912520182f * c.z;
-    float3 a = smoothRRT(f3(r, g, b));
-    // desaturation toward luminance (0.93)
-    float lum = 0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z;
-    a = lerp3(f3(lum, lum, lum), a, 0.93f);
-    return f3(powf(a.x, 1.f / 2.2f), powf(a.y, 1.f / 2.2f), powf(a.z, 1.f / 2.2f));
-}
-
-// AgX minimal look (from shader/post/tonemap_agx.glsl)
-__device__ inline float3 tonemapAgx(float3 c, float exposure) {
-    c = fmax3(c * exposure, f3(0.f, 0.f, 0.f));
-    c = fmin3(c, f3(48.f, 48.f, 48.f));
-    float r = 0.842479f * c.x + 0.078328f * c.y + 0.008922f * c.z;
-    float g = 0.042516f * c.x + 0.878968f * c.y + 0.065161f * c.z;
-    float b = 0.005125f * c.x + 0.042754f * c.y + 0.925917f * c.z;
-    float3 m = smoothRRT(f3(r, g, b));
-    return f3(powf(m.x, 2.2f), powf(m.y, 2.2f), powf(m.z, 2.2f));
-}
-
-// curve: 0 reinhard (original), 1 aces, 2 agx. Output is display (sRGB) space.
-__device__ inline float3 tonemap(float3 c, float exposure, float contrast,
-                                 int curve) {
-    c = fmin3(c, f3(48.f, 48.f, 48.f));
-    float3 t;
-    if (curve == 1)      t = tonemapAces(c, exposure);
-    else if (curve == 2) t = tonemapAgx(c, exposure);
-    else {
-        t = f3(powf(1.f - expf(-c.x * exposure), 1.f / 2.2f),
-               powf(1.f - expf(-c.y * exposure), 1.f / 2.2f),
-               powf(1.f - expf(-c.z * exposure), 1.f / 2.2f));
-    }
-    // contrast > 1 deepens shadows (shadow strength), < 1 lifts them
-    return f3(powf(t.x, contrast), powf(t.y, contrast), powf(t.z, contrast));
-}
-
 // ------------------------------------------------------------- kernel
-__global__ void renderKernel(CamParams cam, WorldGPU w, float3* accum,
-                             float3* albedoAccum, float3* normalAccum,
-                             float* depthOut) {
-    int px = blockIdx.x * blockDim.x + threadIdx.x;
-    int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
-    if (px >= cam.width || ly >= cam.tileH) return;
-    int py = cam.tileY0 + ly; // absolute frame row (ray gen + RNG stay global)
+__global__ void renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* normal,float* depth) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    renderPixel(cam,w,x,y,accum,albedo,normal,depth);
+}
 
-    int spp = max(cam.spp, 1);
-    SkyParams sky = makeSky(cam.dayTime);
-    sky.originX = cam.originX;
-    sky.originY = cam.originY;
-    sky.originZ = cam.originZ;
+__global__ void debugTraceKernel(WorldGPU w,const TestRay* rays,TestHit* result,int count) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=count)return;
+    Ray ray{rays[i].origin,sanitizeDir(norm3(rays[i].direction))};Hit hit;
+    bool found=traceScene(w,ray,hit);result[i]={found?hit.t:1e30f,found?hit.n:f3(0,0,0),found?(int)hit.mat:0};
+}
 
-    RenderOpts opts;
-    opts.bounces      = cam.bounces;
-    opts.shadows      = cam.shadows;
-    opts.gi           = cam.gi;
-    opts.ao           = cam.ao;
-    opts.cloudQuality = cam.cloudQuality;
-    opts.cloudDensity = cam.cloudDensity;
-    opts.windSpeed    = cam.windSpeed;
+struct ChunkUpload {int slot;ChunkMeta meta;uint8_t cells[CHUNK_CELLS];int32_t subdiv[CHUNK_CELLS];};
+struct PoolUpload {int slot;uint8_t cells[SUB_CELLS];};
+__global__ void scatterChunks(const ChunkUpload* updates,int count,uint8_t* cells,int32_t* subdiv,ChunkMeta* meta) {
+    int chunk=blockIdx.x;if(chunk>=count)return;const auto& u=updates[chunk];
+    size_t offset=(size_t)u.slot*CHUNK_CELLS;
+    for(int i=threadIdx.x;i<CHUNK_CELLS;i+=blockDim.x){cells[offset+i]=u.cells[i];subdiv[offset+i]=u.subdiv[i];}
+    if(!threadIdx.x)meta[u.slot]=u.meta;
+}
+__global__ void scatterPool(const PoolUpload* updates,int count,uint8_t* pool) {
+    int slot=blockIdx.x;if(slot>=count)return;const auto& u=updates[slot];
+    for(int i=threadIdx.x;i<SUB_CELLS;i+=blockDim.x)pool[(size_t)u.slot*SUB_CELLS+i]=u.cells[i];
+}
 
-    uint32_t base;
-    if (cam.rngSeed) {
-        // fixed seed: deterministic for a given (seed, frame, pixel)
-        base = cam.rngSeed * 747796405u +
-               (uint32_t)(py * cam.width + px) * 2654435761u +
-               cam.frame * 40503u + 277803737u;
-    } else {
-        base = (uint32_t)(py * cam.width + px) * 747796405u +
-               cam.frame * 2891336453u + 277803737u;
+struct HistoryPixel {float3 radiance,normal,albedo;float depth;int length;};
+__global__ void historyCountKernel(const HistoryPixel* history,int pixels,unsigned* count) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<pixels&&history[i].length>1&&history[i].depth<1e29f)atomicAdd(count,1u);
+}
+__device__ float viewDepth(float depth) {
+    const float n=GL_NEAR,f=GL_FAR;
+    float A=(f+n)/(n-f),B=2*f*n/(n-f);
+    return depth<1.f?B/(2*depth-1+A):1e30f;
+}
+__global__ void historyReprojectKernel(CamParams c,CamParams old,const float3* src,
+    const float3* albedo,const float3* normal,const float* depth,const HistoryPixel* history,
+    float3* dst,float3* lengths) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=c.width||y>=c.tileH)return;int i=y*c.width+x,py=c.tileY0+y;
+    float3 current=src[i];dst[i]=current;lengths[i]=f3(1,0,0);
+    float z=viewDepth(depth[(c.height-1-py)*c.width+x]);if(z>=1e29f||len3(normal[i])<.5f)return;
+    float u=((x+.5f)/c.width*2-1)*c.tanHalfFov*c.aspect,v=(1-(py+.5f)/c.height*2)*c.tanHalfFov;
+    float3 position=c.pos+(c.fwd+c.right*u+c.up*v)*z,delta=position-old.pos;
+    float previousZ=dot3(delta,old.fwd);if(previousZ<=GL_NEAR)return;
+    float screenX=dot3(delta,old.right)/(previousZ*old.tanHalfFov*old.aspect);
+    float screenY=dot3(delta,old.up)/(previousZ*old.tanHalfFov);
+    int px=(int)floorf((screenX*.5f+.5f)*old.width),row=(int)floorf((.5f-screenY*.5f)*old.height)-old.tileY0;
+    if((unsigned)px>=(unsigned)old.width||(unsigned)row>=(unsigned)old.tileH)return;
+    const HistoryPixel h=history[row*old.width+px];
+    if(!h.length||fabsf(h.depth-previousZ)>fmaxf(.04f,previousZ*.006f))return;
+    float3 n=norm3(normal[i]);
+    if(dot3(h.normal,n)<.92f||dot3(h.albedo-albedo[i],h.albedo-albedo[i])>.04f)return;
+    float3 lo=current,hi=current;
+    // Neighborhood clipping prevents stale lighting/specular history ghosts.
+    for(int dy=-1;dy<=1;++dy)for(int dx=-1;dx<=1;++dx) {
+        int nx=min(c.width-1,max(0,x+dx)),ny=min(c.tileH-1,max(0,y+dy)),j=ny*c.width+nx;
+        if(dot3(normal[i],normal[j])>.5f){lo=fmin3(lo,src[j]);hi=fmax3(hi,src[j]);}
     }
-    float3 Lsum = f3(0, 0, 0), Asum = f3(0, 0, 0), Nsum = f3(0, 0, 0);
-    float dMin = 1e30f; // nearest primary-hit view-space depth (occlusion map)
-    for (int s = 0; s < spp; ++s) {
-        uint32_t seed = base + s * 2246822519u;
-        float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
-        float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
-                  cam.tanHalfFov * cam.aspect;
-        float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
-        Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
-        float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0);
-        float pT = -1.f;
-        Lsum += tracePath(w, ray, seed, sky, opts, alb, nrm, pT);
-        Asum += alb;
-        Nsum += nrm;
-        if (pT > 0.f) {
-            float d = pT * dot3(ray.d, cam.fwd); // view-space |z| of the hit
-            if (d < dMin) dMin = d;
-        }
-    }
-    float inv = 1.f / (float)spp;
-    float blend = cam.blend;
-    int idx = ly * cam.width + px; // accumulation buffers are tile-local
-    accum[idx]       = accum[idx]       * (1.f - blend) + Lsum * inv * blend;
-    albedoAccum[idx] = albedoAccum[idx] * (1.f - blend) + Asum * inv * blend;
-    normalAccum[idx] = normalAccum[idx] * (1.f - blend) + Nsum * inv * blend;
-
-    // per-pixel depth for the GL particle-occlusion pass (rows bottom-first,
-    // matching the glDrawPixels layout); 1 = no solid surface (sky)
-    float depthVal = 1.f;
-    if (dMin < 1e30f) {
-        const float n = GL_NEAR, f = GL_FAR;
-        float A = (f + n) / (n - f);
-        float B = 2.f * f * n / (n - f);
-        depthVal = 0.5f * (1.f - A + B / dMin);
-        depthVal = clampf(depthVal, 0.f, 1.f);
-    }
-    depthOut[((cam.height - 1 - py) * cam.width + px)] = depthVal;
+    float3 historical=fmin3(hi+f3(.03f,.03f,.03f),fmax3(lo-f3(.03f,.03f,.03f),h.radiance));
+    float weight=fminf(.9f,(float)h.length/(h.length+1.f));
+    dst[i]=lerp3(current,historical,weight);lengths[i]=f3((float)min(32,h.length+1),0,0);
+}
+__global__ void historyCommitKernel(CamParams c,const float3* color,const float3* albedo,
+    const float3* normal,const float* depth,HistoryPixel* history,const float3* lengths) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=c.width||y>=c.tileH)return;int i=y*c.width+x;
+    int count=c.resetHistory?1:lengths?(int)lengths[i].x:min(32,history[i].length+1);
+    history[i]={color[i],len3(normal[i])>1e-6f?norm3(normal[i]):f3(0,0,0),albedo[i],viewDepth(depth[(c.height-1-c.tileY0-y)*c.width+x]),count};
+}
+__global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int height) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=width||y>=height)return;
+    const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
+    float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
+    SkyParams sky=makeSky(cam.dayTime);sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
+    uint32_t seed=(uint32_t)(y*width+x)*747796405u+cam.frame*2891336453u+277803737u;
+    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission);
+    cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
 // ATrous edge-aware filter weight from color (clamped), normal and albedo
@@ -934,6 +158,13 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
     }
 }
 
+__global__ void tonemapKernel(CamParams cam,const float3* src,uchar4* fb) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=cam.width||y>=cam.tileH)return;
+    float3 c=tonemap(src[y*cam.width+x],cam.exposure,cam.contrast,cam.tonemapCurve);
+    fb[(y+cam.tileY0)*cam.width+x]=make_uchar4((unsigned char)(clampf(c.x,0,1)*255),(unsigned char)(clampf(c.y,0,1)*255),(unsigned char)(clampf(c.z,0,1)*255),255);
+}
+
 // ------------------------------------------------------------- host state
 // Multi-GPU split-frame rendering: the frame is cut horizontally between the
 // active devices (strategy: single GPU0 / single GPU1 / dual). Each device
@@ -945,9 +176,30 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
 int       g_w = 0, g_h = 0;
 uchar4*   g_hostfb = nullptr;      // pinned host framebuffer (full frame)
 float*    g_hostDepth = nullptr;   // pinned host copy of the depth map
-constexpr int TILE_OVL = 8;        // max ATrous dilation = denoise halo
+constexpr int TILE_OVL = 16;        // 1+2+4+8 filter support + one history-clipping row
 
 struct DevCtx {
+    cudaStream_t stream = nullptr;
+    cudaEvent_t done = nullptr;
+    cudaEvent_t uploaded = nullptr;
+    HistoryPixel* history=nullptr;
+    bool historyValid=false;
+    CamParams previousCam{};
+    float4* cloudMap=nullptr;
+    int cloudMapW=0,cloudMapH=0;
+    bool cloudValid=false;
+    CamParams cloudCam{};
+    ChunkUpload* chunkUpdates=nullptr;PoolUpload* poolUpdates=nullptr;
+    size_t chunkUpdateCap=0,poolUpdateCap=0;
+    ChunkMeta* meta = nullptr;
+    size_t metaCap = 0;
+    SphereBVHNode* sphereBvh = nullptr;
+    int sphereNodeCount = 0;
+    uint8_t* farCells = nullptr;
+    size_t farCap = 0;
+    FarGridGPU far;
+    int ringX=0,ringY=0,ringZ=0;
+    float lodStart=0;
     int       id = -1;             // CUDA device index
     // frame buffers: fb/depth are full-frame sized (absolute row indexing in
     // the kernels); the accum/feature buffers are tile-local
@@ -983,6 +235,15 @@ int       g_gpuModeEff = 0;        // effective strategy in use
 float     g_gpuSplit = 0.5f;       // dual: row fraction rendered by GPU0
 int       g_gpuCount = -1;         // cached device probe
 char      g_gpuNames[2][256];      // cached device names
+cudaGraphicsResource* g_glResources[2]{};
+cudaStream_t g_glStream=nullptr;
+cudaEvent_t g_glDone=nullptr;
+int g_glDevice=-1;
+bool g_glActive=false,g_glHasFrame=false;
+ChunkUpload* g_chunkUpdates=nullptr;PoolUpload* g_poolUpdates=nullptr;
+size_t g_chunkUpdateCap=0,g_poolUpdateCap=0;
+uint64_t g_frameSerial=0,g_hostSerial=~uint64_t(0);
+uint64_t g_worldEpoch=0;
 float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 
 #define CUDA_CHECK(x)                                                          \
@@ -994,6 +255,9 @@ float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 
 bool devAllocFrame(DevCtx& d, int w, int h) {
     cudaSetDevice(d.id);
+    if(!d.stream)CUDA_CHECK(cudaStreamCreateWithFlags(&d.stream,cudaStreamNonBlocking));
+    if(!d.done)CUDA_CHECK(cudaEventCreateWithFlags(&d.done,cudaEventDisableTiming));
+    if(!d.uploaded)CUDA_CHECK(cudaEventCreateWithFlags(&d.uploaded,cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc(&d.fb,    (size_t)w * h * sizeof(uchar4))); // full
     CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
     size_t tile = (size_t)w * d.tileH;                                // local
@@ -1011,7 +275,8 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
 void devFreeFrame(DevCtx& d) {
     if (d.id < 0) return;
     cudaSetDevice(d.id);
-    cudaFree(d.fb); cudaFree(d.depth);
+    cudaFree(d.fb); cudaFree(d.depth);cudaFree(d.history);cudaFree(d.cloudMap);
+    d.history=nullptr;d.cloudMap=nullptr;d.historyValid=d.cloudValid=false;d.cloudMapW=d.cloudMapH=0;
     cudaFree(d.accum); cudaFree(d.albedo); cudaFree(d.normal);
     cudaFree(d.scrA); cudaFree(d.scrB);
     d.fb = nullptr; d.depth = nullptr; d.accum = nullptr;
@@ -1070,7 +335,9 @@ void devFreeWorld(DevCtx& d) {
     if (d.id < 0) return;
     cudaSetDevice(d.id);
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool);
-    cudaFree(d.spheres);
+    cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.chunkUpdateCap=d.poolUpdateCap=0;
+    cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);cudaFree(d.farCells);
+    d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farCells=nullptr;d.farCap=0;d.far={};
     cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
     d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr;
     d.spheres = nullptr; d.numSpheres = 0; d.worldCap = 0;
@@ -1099,6 +366,7 @@ void layoutTiles() {
 }
 
 int effectiveGpuMode(int mode) {
+    if(rt_backend()==RT_BACKEND_OPTIX) return mode==1&&rt_gpu_count()>1?1:0;
     if (rt_gpu_count() < 2 && mode > 0) return 0;
     return mode;
 }
@@ -1106,9 +374,14 @@ int effectiveGpuMode(int mode) {
 // free + reallocate every per-device buffer for the requested strategy.
 // World contents are lost: the caller must re-upload afterwards.
 bool configureDevices() {
+    ++g_worldEpoch; // only this path discards the device world mirrors
     for (int i = 0; i < 2; ++i) {
         devFreeFrame(g_devs[i]);
         devFreeWorld(g_devs[i]);
+        if(g_devs[i].stream)cudaStreamDestroy(g_devs[i].stream);
+        if(g_devs[i].done)cudaEventDestroy(g_devs[i].done);
+        if(g_devs[i].uploaded)cudaEventDestroy(g_devs[i].uploaded);
+        g_devs[i].stream=nullptr;g_devs[i].done=g_devs[i].uploaded=nullptr;
     }
     int eff = effectiveGpuMode(g_gpuMode);
     g_devs[0].id = (eff == 1) ? 1 : 0;
@@ -1156,45 +429,70 @@ const char* rt_gpu_name(int i) {
 }
 
 int rt_gpu_mode() { return g_gpuModeEff; }
+uint64_t rt_world_epoch() { return g_worldEpoch; }
 
-int rt_apply_gpu_config(int mode, float split) {
-    if (split < 0.25f) split = 0.25f;
-    if (split > 0.75f) split = 0.75f;
-    g_gpuMode = mode;
-    g_gpuSplit = split;
-    g_gpuModeEff = effectiveGpuMode(mode);
-    if (g_hostfb) configureDevices(); // live: realloc; caller re-uploads world
+// ------------------------------------------------------------------ backends
+int g_backend = RT_BACKEND_DDA; // software DDA path by default
+
+int rt_set_backend(int backend) {
+    g_backend = (backend == RT_BACKEND_OPTIX) ? RT_BACKEND_OPTIX : RT_BACKEND_DDA;
+    return g_backend;
+}
+int rt_backend() { return g_backend; }
+
+int rt_apply_gpu_config(int mode,float split) {
+    split=std::max(.25f,std::min(.75f,split));
+    int old=g_gpuModeEff;float oldSplit=g_gpuSplit;
+    g_gpuMode=mode;g_gpuSplit=split;g_gpuModeEff=effectiveGpuMode(mode);
+    if(g_hostfb) {
+        rt_wait();rt_gl_unregister_buffers();
+        if(old==g_gpuModeEff) {
+            if(oldSplit!=split && g_ndev==2) {
+                for(int i=0;i<g_ndev;++i)devFreeFrame(g_devs[i]);
+                layoutTiles();for(int i=0;i<g_ndev;++i)devAllocFrame(g_devs[i],g_w,g_h);
+            }
+        } else {
+            bool optix=g_backend==RT_BACKEND_OPTIX;
+            if(optix){cudaSetDevice(g_devs[0].id);rt_optix_shutdown();}
+            configureDevices();
+            if(optix){cudaSetDevice(g_devs[0].id);if(!rt_optix_init(g_w,g_h))g_backend=RT_BACKEND_DDA;}
+        }
+    }
     return g_gpuModeEff;
 }
-
-bool rt_init(int w, int h) {
-    g_w = w; g_h = h;
-    CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMallocHost(&g_hostDepth, (size_t)w * h * sizeof(float)));
-    return configureDevices();
-}
-
-bool rt_resize(int w, int h) {
-    if (w == g_w && h == g_h) return true;
-    for (int i = 0; i < 2; ++i) devFreeFrame(g_devs[i]);
-    cudaFreeHost(g_hostfb); cudaFreeHost(g_hostDepth);
-    g_hostfb = nullptr; g_hostDepth = nullptr;
-    g_w = w; g_h = h;
-    layoutTiles(); // world buffers stay valid: no re-upload needed
-    CUDA_CHECK(cudaMallocHost(&g_hostfb, (size_t)w * h * sizeof(uchar4)));
-    CUDA_CHECK(cudaMallocHost(&g_hostDepth, (size_t)w * h * sizeof(float)));
-    for (int i = 0; i < g_ndev; ++i)
-        if (!devAllocFrame(g_devs[i], w, h)) return false;
+bool rt_init(int w,int h) {
+    g_w=w;g_h=h;g_frameSerial=0;g_hostSerial=~uint64_t(0);
+    CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
+    CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
+    if(!configureDevices())return false;
+    if(g_backend==RT_BACKEND_OPTIX) {
+        cudaSetDevice(g_devs[0].id);
+        if(!rt_optix_init(w,h)){rt_optix_shutdown();g_backend=RT_BACKEND_DDA;if(!configureDevices())return false;}
+    }
     return true;
 }
-
+bool rt_resize(int w,int h) {
+    if(w==g_w&&h==g_h)return true;
+    rt_wait();rt_gl_unregister_buffers();
+    for(int i=0;i<g_ndev;++i)devFreeFrame(g_devs[i]);
+    cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
+    g_w=w;g_h=h;layoutTiles();
+    CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
+    CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
+    for(int i=0;i<g_ndev;++i)if(!devAllocFrame(g_devs[i],w,h))return false;
+    return true;
+}
 void rt_shutdown() {
-    for (int i = 0; i < 2; ++i) {
-        devFreeFrame(g_devs[i]);
-        devFreeWorld(g_devs[i]);
+    rt_wait();rt_gl_unregister_buffers();
+    if(g_backend==RT_BACKEND_OPTIX){cudaSetDevice(g_devs[0].id);rt_optix_shutdown();}
+    for(int i=0;i<2;++i) {
+        auto& d=g_devs[i];devFreeFrame(d);devFreeWorld(d);
+        if(d.stream){cudaSetDevice(d.id);cudaStreamDestroy(d.stream);}
+        if(d.done)cudaEventDestroy(d.done);if(d.uploaded)cudaEventDestroy(d.uploaded);
+        d.stream=nullptr;d.done=d.uploaded=nullptr;d.id=-1;
     }
-    cudaFreeHost(g_hostfb); cudaFreeHost(g_hostDepth);
-    g_hostfb = nullptr; g_hostDepth = nullptr;
+    cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
+    cudaFreeHost(g_chunkUpdates);cudaFreeHost(g_poolUpdates);g_chunkUpdates=nullptr;g_poolUpdates=nullptr;g_chunkUpdateCap=g_poolUpdateCap=0;
 }
 
 void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
@@ -1215,6 +513,57 @@ void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
                        cudaMemcpyHostToDevice);
     }
 }
+
+void rt_wait(){if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}for(int i=0;i<g_ndev;++i){if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}}}
+uint64_t rt_frame_serial(){return g_frameSerial;}
+void rt_set_window(int x,int y,int z,int rx,int ry,int rz,float lodStart,float sx,float sy,float sz) {
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];d.cX=x;d.cY=y;d.cZ=z;d.ringX=rx;d.ringY=ry;d.ringZ=rz;d.lodStart=lodStart;d.previousCam.pos=d.previousCam.pos-f3(sx,sy,sz);d.cloudCam.pos=d.cloudCam.pos-f3(sx,sy,sz);}
+}
+void rt_upload_meta(const ChunkMeta* meta,int count) {
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
+        if((size_t)count>d.metaCap){cudaFree(d.meta);d.meta=nullptr;d.metaCap=0;if(cudaMalloc(&d.meta,(size_t)count*sizeof(ChunkMeta))!=cudaSuccess)continue;d.metaCap=count;}
+        cudaMemcpy(d.meta,meta,(size_t)count*sizeof(ChunkMeta),cudaMemcpyHostToDevice);
+    }
+}
+void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_t* sub,const ChunkMeta* meta,const int* slots,int ns,const uint8_t* pool) {
+    if(!n&&!ns)return;
+    auto checked=[](cudaError_t e){if(e!=cudaSuccess){fprintf(stderr,"update staging: %s\n",cudaGetErrorString(e));std::abort();}};
+    if(n>16) {
+        if((size_t)n>g_chunkUpdateCap){cudaFreeHost(g_chunkUpdates);checked(cudaHostAlloc(&g_chunkUpdates,(size_t)n*sizeof(ChunkUpload),cudaHostAllocPortable));g_chunkUpdateCap=n;}
+        for(int i=0;i<n;++i){auto& u=g_chunkUpdates[i];u.slot=chunks[i];u.meta=meta[u.slot];std::memcpy(u.cells,large+(size_t)u.slot*CHUNK_CELLS,CHUNK_CELLS);std::memcpy(u.subdiv,sub+(size_t)u.slot*CHUNK_CELLS,CHUNK_CELLS*sizeof(int32_t));}
+    }
+    if(ns>16) {
+        if((size_t)ns>g_poolUpdateCap){cudaFreeHost(g_poolUpdates);checked(cudaHostAlloc(&g_poolUpdates,(size_t)ns*sizeof(PoolUpload),cudaHostAllocPortable));g_poolUpdateCap=ns;}
+        for(int i=0;i<ns;++i){g_poolUpdates[i].slot=slots[i];std::memcpy(g_poolUpdates[i].cells,pool+(size_t)slots[i]*SUB_CELLS,SUB_CELLS);}
+    }
+    for(int dev=0;dev<g_ndev;++dev){auto& d=g_devs[dev];cudaSetDevice(d.id);
+        if(n>16) {
+            if((size_t)n>d.chunkUpdateCap){cudaFree(d.chunkUpdates);checked(cudaMalloc(&d.chunkUpdates,(size_t)n*sizeof(ChunkUpload)));d.chunkUpdateCap=n;}
+            checked(cudaMemcpyAsync(d.chunkUpdates,g_chunkUpdates,(size_t)n*sizeof(ChunkUpload),cudaMemcpyHostToDevice,d.stream));
+            scatterChunks<<<n,128,0,d.stream>>>(d.chunkUpdates,n,d.large,d.subdiv,d.meta);
+        } else for(int i=0;i<n;){int first=chunks[i],last=first;while(++i<n&&chunks[i]==last+1)last=chunks[i];size_t offset=(size_t)first*CHUNK_CELLS,count=(size_t)(last-first+1)*CHUNK_CELLS;
+            checked(cudaMemcpy(d.large+offset,large+offset,count,cudaMemcpyHostToDevice));
+            checked(cudaMemcpy(d.subdiv+offset,sub+offset,count*sizeof(int32_t),cudaMemcpyHostToDevice));
+            checked(cudaMemcpy(d.meta+first,meta+first,(size_t)(last-first+1)*sizeof(ChunkMeta),cudaMemcpyHostToDevice));
+        }
+        if(ns>16) {
+            if((size_t)ns>d.poolUpdateCap){cudaFree(d.poolUpdates);checked(cudaMalloc(&d.poolUpdates,(size_t)ns*sizeof(PoolUpload)));d.poolUpdateCap=ns;}
+            checked(cudaMemcpyAsync(d.poolUpdates,g_poolUpdates,(size_t)ns*sizeof(PoolUpload),cudaMemcpyHostToDevice,d.stream));
+            scatterPool<<<ns,128,0,d.stream>>>(d.poolUpdates,ns,d.subpool);
+        } else for(int i=0;i<ns;){int first=slots[i],last=first;while(++i<ns&&slots[i]==last+1)last=slots[i];size_t offset=(size_t)first*SUB_CELLS,count=(size_t)(last-first+1)*SUB_CELLS;
+            checked(cudaMemcpy(d.subpool+offset,pool+offset,count,cudaMemcpyHostToDevice));}
+    }
+}
+void rt_upload_far(const uint8_t* cells,int size,float3 origin,float distance,int minY,int maxY) {
+    rt_wait();
+    size_t bytes=(size_t)size*size*size;
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
+        if(bytes>d.farCap){cudaFree(d.farCells);d.farCells=nullptr;d.farCap=0;if(cudaMalloc(&d.farCells,bytes)!=cudaSuccess){d.far={};continue;}d.farCap=bytes;}
+        if(bytes)cudaMemcpy(d.farCells,cells,bytes,cudaMemcpyHostToDevice);
+        d.far.cells=bytes?d.farCells:nullptr;d.far.size=size;d.far.origin=origin;d.far.distance=distance;d.far.minY=minY;d.far.maxY=maxY;
+    }
+}
+void rt_set_far_origin(float3 origin){for(int i=0;i<g_ndev;++i)g_devs[i].far.origin=origin;}
 
 void rt_set_trace_dist(float d) { g_traceDist = d; }
 
@@ -1241,14 +590,27 @@ void rt_upload_pool_slot(int slot, const uint8_t* data) {
     }
 }
 
-void rt_upload_spheres(const SphereObj* s, int n) {
-    for (int i = 0; i < g_ndev; ++i) {
-        DevCtx& d = g_devs[i];
-        cudaSetDevice(d.id);
-        d.numSpheres = n < MAX_SPHERES ? n : MAX_SPHERES;
-        if (d.numSpheres > 0)
-            cudaMemcpy(d.spheres, s, d.numSpheres * sizeof(SphereObj),
-                       cudaMemcpyHostToDevice);
+void rt_upload_spheres(const SphereObj* input,int n) {
+    n=std::max(0,std::min(MAX_SPHERES,n));
+    std::vector<SphereObj> spheres;if(n)spheres.assign(input,input+n);
+    std::vector<SphereBVHNode> nodes;
+    std::function<int(int,int)> build=[&](int first,int count) {
+        int index=(int)nodes.size();nodes.push_back({});
+        float3 lo=f3(1e30f,1e30f,1e30f),hi=f3(-1e30f,-1e30f,-1e30f);
+        for(int i=first;i<first+count;++i){auto& q=spheres[i];lo=fmin3(lo,f3(q.x-q.r,q.y-q.r,q.z-q.r));hi=fmax3(hi,f3(q.x+q.r,q.y+q.r,q.z+q.r));}
+        nodes[index].lo=lo;nodes[index].hi=hi;
+        if(count<=4){nodes[index].first=first;nodes[index].count=count;}
+        else {float3 extent=hi-lo;int axis=extent.x>=extent.y&&extent.x>=extent.z?0:extent.y>=extent.z?1:2;
+            std::nth_element(spheres.begin()+first,spheres.begin()+first+count/2,spheres.begin()+first+count,[axis](const SphereObj&a,const SphereObj&b){return axis==0?a.x<b.x:axis==1?a.y<b.y:a.z<b.z;});
+            build(first,count/2);build(first+count/2,count-count/2);}
+        nodes[index].next=(int)nodes.size();return index;
+    };
+    if(n>16)build(0,n);
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);d.numSpheres=n;
+        if(n)cudaMemcpy(d.spheres,spheres.data(),n*sizeof(SphereObj),cudaMemcpyHostToDevice);
+        if(!d.sphereBvh)cudaMalloc(&d.sphereBvh,MAX_SPHERES*2*sizeof(SphereBVHNode));
+        d.sphereNodeCount=(int)nodes.size();
+        if(!nodes.empty())cudaMemcpy(d.sphereBvh,nodes.data(),nodes.size()*sizeof(SphereBVHNode),cudaMemcpyHostToDevice);
     }
 }
 
@@ -1282,73 +644,182 @@ void rt_upload_textures(const unsigned char* data, const int* offset,
     }
 }
 
-void rt_render(const CamParams& cam) {
-    dim3 block(16, 16);
-    // queue each device's band (kernels + async readback), then sync all:
-    // the two GPUs run concurrently
-    for (int i = 0; i < g_ndev; ++i) {
-        DevCtx& d = g_devs[i];
-        cudaSetDevice(d.id);
-        CamParams c = cam;
-        c.tileY0 = d.tileY0;
-        c.tileH  = d.tileH;
-        WorldGPU w;
-        w.large      = d.large;
-        w.subdivIdx  = d.subdiv;
-        w.subpool    = d.subpool;
-        w.spheres    = d.spheres;
-        w.numSpheres = d.numSpheres;
-        w.texData    = d.texData;
-        w.texOffset  = d.texOffset;
-        w.texSize    = d.texSize;
-        w.texCount   = d.texCount;
-        w.cX = d.cX; w.cY = d.cY; w.cZ = d.cZ;
-        w.traceDist  = g_traceDist;
-        dim3 grid((g_w + 15) / 16, (d.tileH + 15) / 16);
-        renderKernel<<<grid, block>>>(c, w, d.accum, d.albedo, d.normal,
-                                      d.depth);
-        // ATrous denoise: denoise_radius progressive iterations (ping-pong),
-        // final writes fb. dilation 0 collapses every tap to the center pixel,
-        // so denoiseRadius 0 is just a tonemap of the raw accumulated buffer.
-        int iters = c.denoise ? c.denoiseRadius : 0;
-        if (iters < 0) iters = 0;
-        if (iters > 4) iters = 4;
-        const int dils[4] = { 1, 2, 4, 8 };
-        float3* src = d.accum;
-        float3* pingA = d.scrA;
-        float3* pingB = d.scrB;
-        for (int k = 0; k < iters; ++k) {
-            bool last = (k == iters - 1);
-            denoiseKernel<<<grid, block>>>(c, src, d.albedo, d.normal,
-                                           last ? nullptr : pingA,
-                                           last ? d.fb : nullptr, dils[k]);
-            if (!last) {
-                src = pingA;
-                float3* tmp = pingA; pingA = pingB; pingB = tmp;
-            }
+namespace {
+void gpuCheck(cudaError_t e,const char* operation) {
+    if(e!=cudaSuccess){fprintf(stderr,"renderer: %s: %s\n",operation,cudaGetErrorString(e));std::abort();}
+}
+WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
+    WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;
+    w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
+    w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
+    w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
+    w.cloudCenter=cam.pos;
+    w.lodCenter=f3(floorf(cam.pos.x/CHUNK)*CHUNK+CHUNK*.5f,
+                   floorf(cam.pos.y/CHUNK)*CHUNK+CHUNK*.5f,
+                   floorf(cam.pos.z/CHUNK)*CHUNK+CHUNK*.5f);
+    w.lodStart=d.lodStart;w.far=d.far;w.reference=cam.reference;
+    w.nearTraceDist=g_traceDist;w.traceDist=fmaxf(g_traceDist,d.far.distance);w.sphereBvh=d.sphereNodeCount?d.sphereBvh:nullptr;w.sphereNodeCount=d.sphereNodeCount;
+    return w;
+}
+void updateCloudCache(DevCtx& d,const CamParams& c) {
+    if(!c.cloudCache||c.cloudQuality<2)return;
+    int width=c.width>=1024?512:256,height=width/2;
+    if(d.cloudMapW!=width) {
+        cudaFree(d.cloudMap);d.cloudMap=nullptr;
+        gpuCheck(cudaMalloc(&d.cloudMap,(size_t)width*height*sizeof(float4)),"cloud cache allocation");
+        d.cloudMapW=width;d.cloudMapH=height;d.cloudValid=false;
+    }
+    bool changed=!d.cloudValid||c.resetHistory||len3(c.pos-d.cloudCam.pos)>.05f||
+        c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||c.rngSeed!=d.cloudCam.rngSeed||
+        fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||c.frame%4==0;
+    if(changed){dim3 block(16,8),grid((width+15)/16,(height+7)/8);
+        cloudCacheKernel<<<grid,block,0,d.stream>>>(c,d.cloudMap,width,height);d.cloudCam=c;d.cloudValid=true;}
+}
+void updateHistory(DevCtx& d,CamParams c) {
+    if(!c.reproject){d.historyValid=false;return;}
+    size_t pixels=(size_t)c.width*c.tileH;
+    if(!d.history){gpuCheck(cudaMalloc(&d.history,pixels*sizeof(HistoryPixel)),"history allocation");gpuCheck(cudaMemsetAsync(d.history,0,pixels*sizeof(HistoryPixel),d.stream),"history clear");}
+    bool motion=d.historyValid&&!c.resetHistory&&c.blend>=.999f&&
+        (len3(c.pos-d.previousCam.pos)>1e-5f||len3(c.fwd-d.previousCam.fwd)>1e-5f);
+    dim3 block(16,8),grid((c.width+15)/16,(c.tileH+7)/8);
+    if(motion) {
+        historyReprojectKernel<<<grid,block,0,d.stream>>>(c,d.previousCam,d.accum,d.albedo,d.normal,d.depth,d.history,d.scrA,d.scrB);
+        gpuCheck(cudaMemcpyAsync(d.accum,d.scrA,pixels*sizeof(float3),cudaMemcpyDeviceToDevice,d.stream),"history apply");
+    }
+    historyCommitKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.albedo,d.normal,d.depth,d.history,motion?d.scrB:nullptr);
+    d.previousCam=c;d.historyValid=true;
+}
+void postDevice(DevCtx& d,CamParams c) {
+    c.tileY0=d.tileY0;c.tileH=d.tileH;
+    dim3 block(16,16),grid((g_w+15)/16,(d.tileH+15)/16);
+    int iters=std::max(0,std::min(4,c.denoise?c.denoiseRadius:0));
+    const int dilation[4]={1,2,4,8};float3* src=d.accum;float3* dst=d.scrA;float3* spare=d.scrB;
+    for(int k=0;k<iters;++k) {
+        bool last=k==iters-1;
+        denoiseKernel<<<grid,block,0,d.stream>>>(c,src,d.albedo,d.normal,last?nullptr:dst,last?d.fb:nullptr,dilation[k]);
+        if(!last){src=dst;std::swap(dst,spare);}
+    }
+    if(!iters)tonemapKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.fb);
+    gpuCheck(cudaPeekAtLastError(),"postprocess launch");
+    gpuCheck(cudaEventRecord(d.done,d.stream),"frame event");
+}
+void hostReadback() {
+    for(int i=0;i<g_ndev;++i) {
+        auto& d=g_devs[i];cudaSetDevice(d.id);size_t pixels=(size_t)(d.ownY1-d.ownY0)*g_w;
+        gpuCheck(cudaMemcpyAsync(g_hostfb+(size_t)d.ownY0*g_w,d.fb+(size_t)d.ownY0*g_w,pixels*sizeof(uchar4),cudaMemcpyDeviceToHost,d.stream),"color readback");
+        int row=g_h-d.ownY1;
+        gpuCheck(cudaMemcpyAsync(g_hostDepth+(size_t)row*g_w,d.depth+(size_t)row*g_w,pixels*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"depth readback");
+    }
+    for(int i=0;i<g_ndev;++i){cudaSetDevice(g_devs[i].id);gpuCheck(cudaStreamSynchronize(g_devs[i].stream),"frame completion");}
+}
+bool presentGL() {
+    if(!g_glActive)return false;
+    cudaSetDevice(g_glDevice);
+    if(cudaGraphicsMapResources(2,g_glResources,g_glStream)!=cudaSuccess){cudaGetLastError();g_glActive=false;return false;}
+    void* color=nullptr;void* depth=nullptr;size_t colorBytes=0,depthBytes=0;
+    cudaError_t error=cudaGraphicsResourceGetMappedPointer(&color,&colorBytes,g_glResources[0]);
+    if(error==cudaSuccess)error=cudaGraphicsResourceGetMappedPointer(&depth,&depthBytes,g_glResources[1]);
+    if(error==cudaSuccess&&(colorBytes<(size_t)g_w*g_h*4||depthBytes<(size_t)g_w*g_h*4))error=cudaErrorInvalidValue;
+    for(int i=0;i<g_ndev&&error==cudaSuccess;++i) {
+        const auto& d=g_devs[i];size_t bytes=(size_t)(d.ownY1-d.ownY0)*g_w*4;
+        error=cudaStreamWaitEvent(g_glStream,d.done,0);if(error!=cudaSuccess)break;
+        void* cd=(uchar4*)color+(size_t)d.ownY0*g_w;void* dd=(float*)depth+(size_t)(g_h-d.ownY1)*g_w;
+        if(d.id==g_glDevice) {
+            error=cudaMemcpyAsync(cd,d.fb+(size_t)d.ownY0*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
+            if(error==cudaSuccess)error=cudaMemcpyAsync(dd,d.depth+(size_t)(g_h-d.ownY1)*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
+        } else {
+            error=cudaMemcpyPeerAsync(cd,g_glDevice,d.fb+(size_t)d.ownY0*g_w,d.id,bytes,g_glStream);
+            if(error==cudaSuccess)error=cudaMemcpyPeerAsync(dd,g_glDevice,d.depth+(size_t)(g_h-d.ownY1)*g_w,d.id,bytes,g_glStream);
         }
-        if (iters == 0)
-            denoiseKernel<<<grid, block>>>(c, d.accum, d.albedo, d.normal,
-                                           nullptr, d.fb, 0);
-        // copy out only the owned rows (absolute offsets into the full frame)
-        cudaMemcpyAsync(g_hostfb + (size_t)d.ownY0 * g_w,
-                        d.fb + (size_t)d.ownY0 * g_w,
-                        (size_t)(d.ownY1 - d.ownY0) * g_w * sizeof(uchar4),
-                        cudaMemcpyDeviceToHost);
-        // depth rows are bottom-first: [ownY0,ownY1) maps to [g_h-ownY1, ...)
-        int dr0 = g_h - d.ownY1;
-        cudaMemcpyAsync(g_hostDepth + (size_t)dr0 * g_w,
-                        d.depth + (size_t)dr0 * g_w,
-                        (size_t)(d.ownY1 - d.ownY0) * g_w * sizeof(float),
-                        cudaMemcpyDeviceToHost);
     }
-    for (int i = 0; i < g_ndev; ++i) {
-        cudaSetDevice(g_devs[i].id);
-        cudaDeviceSynchronize();
-    }
+    cudaError_t unmap=cudaGraphicsUnmapResources(2,g_glResources,g_glStream);
+    if(error!=cudaSuccess||unmap!=cudaSuccess){cudaStreamSynchronize(g_glStream);cudaGetLastError();g_glActive=false;return false;}
+    gpuCheck(cudaEventRecord(g_glDone,g_glStream),"interop event");g_glHasFrame=true;
+    return true;
+}
+}
+int rt_debug_history_reuse() {
+    rt_wait();unsigned sum=0;
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];if(!d.history)continue;cudaSetDevice(d.id);
+        unsigned* counter=nullptr;cudaMalloc(&counter,sizeof(unsigned));cudaMemset(counter,0,sizeof(unsigned));cudaStreamSynchronize(0);
+        int pixels=g_w*d.tileH;historyCountKernel<<<(pixels+127)/128,128,0,d.stream>>>(d.history,pixels,counter);
+        gpuCheck(cudaStreamSynchronize(d.stream),"history diagnostic");unsigned n=0;cudaMemcpy(&n,counter,sizeof(n),cudaMemcpyDeviceToHost);sum+=n;cudaFree(counter);}
+    return (int)sum;
+}
+bool rt_debug_trace(const TestRay* rays,TestHit* result,int count,bool reference) {
+    if(count<=0)return true;if(g_backend!=RT_BACKEND_DDA)return false;
+    rt_wait();auto& d=g_devs[0];cudaSetDevice(d.id);cudaStreamSynchronize(0);
+    TestRay* dr=nullptr;TestHit* dh=nullptr;
+    if(cudaMalloc(&dr,(size_t)count*sizeof(TestRay))!=cudaSuccess)return false;
+    if(cudaMalloc(&dh,(size_t)count*sizeof(TestHit))!=cudaSuccess){cudaFree(dr);return false;}
+    cudaMemcpy(dr,rays,(size_t)count*sizeof(TestRay),cudaMemcpyHostToDevice);cudaStreamSynchronize(0);
+    CamParams cam{};cam.reference=reference;WorldGPU world=deviceWorld(d,cam);
+    debugTraceKernel<<<(count+127)/128,128,0,d.stream>>>(world,dr,dh,count);
+    bool ok=cudaStreamSynchronize(d.stream)==cudaSuccess && cudaMemcpy(result,dh,(size_t)count*sizeof(TestHit),cudaMemcpyDeviceToHost)==cudaSuccess;
+    cudaFree(dr);cudaFree(dh);return ok;
 }
 
-const unsigned char* rt_pixels() { return (const unsigned char*)g_hostfb; }
-const float*         rt_depth()  { return g_hostDepth; }
+bool rt_gl_active(){return g_glActive;}
+void rt_gl_unregister_buffers() {
+    if(g_glDevice<0)return;
+    cudaSetDevice(g_glDevice);if(g_glStream)cudaStreamSynchronize(g_glStream);
+    for(auto& resource:g_glResources){if(resource)cudaGraphicsUnregisterResource(resource);resource=nullptr;}
+    if(g_glDone)cudaEventDestroy(g_glDone);if(g_glStream)cudaStreamDestroy(g_glStream);
+    g_glDone=nullptr;g_glStream=nullptr;g_glDevice=-1;g_glActive=g_glHasFrame=false;
+}
+bool rt_gl_register_buffers(unsigned color,unsigned depth) {
+    rt_gl_unregister_buffers();
+    if(std::getenv("VOXELRT_NO_INTEROP"))return false;
+    unsigned count=0;int devices[2]{};
+    if(cudaGLGetDevices(&count,devices,2,cudaGLDeviceListCurrentFrame)!=cudaSuccess||!count){cudaGetLastError();return false;}
+    g_glDevice=devices[0];cudaSetDevice(g_glDevice);
+    for(int i=0;i<g_ndev;++i)if(g_devs[i].id!=g_glDevice) {
+        int peer=0;cudaDeviceCanAccessPeer(&peer,g_glDevice,g_devs[i].id);
+        if(!peer){g_glDevice=-1;return false;}
+        cudaError_t e=cudaDeviceEnablePeerAccess(g_devs[i].id,0);
+        if(e!=cudaSuccess&&e!=cudaErrorPeerAccessAlreadyEnabled){cudaGetLastError();g_glDevice=-1;return false;}cudaGetLastError();
+    }
+    if(cudaStreamCreateWithFlags(&g_glStream,cudaStreamNonBlocking)!=cudaSuccess||
+       cudaEventCreateWithFlags(&g_glDone,cudaEventDisableTiming)!=cudaSuccess||
+       cudaGraphicsGLRegisterBuffer(&g_glResources[0],color,cudaGraphicsRegisterFlagsWriteDiscard)!=cudaSuccess||
+       cudaGraphicsGLRegisterBuffer(&g_glResources[1],depth,cudaGraphicsRegisterFlagsWriteDiscard)!=cudaSuccess) {
+        cudaGetLastError();rt_gl_unregister_buffers();return false;
+    }
+    g_glActive=true;return true;
+}
+void rt_render(const CamParams& cam) {
+    for(int i=0;i<g_ndev;++i) {
+        auto& d=g_devs[i];cudaSetDevice(d.id);
+        gpuCheck(cudaEventRecord(d.uploaded,0),"upload event");
+        gpuCheck(cudaStreamWaitEvent(d.stream,d.uploaded,0),"upload dependency");
+        if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"presentation dependency");
+        CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;updateCloudCache(d,c);WorldGPU w=deviceWorld(d,c);
+        if(g_backend==RT_BACKEND_OPTIX) {
+            if(!rt_optix_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
+        } else {
+            dim3 block=c.reference?dim3(16,16):dim3(32,4),grid((g_w+block.x-1)/block.x,(d.tileH+block.y-1)/block.y);
+            renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);
+            gpuCheck(cudaPeekAtLastError(),"path trace launch");
+        }
+        updateHistory(d,c);postDevice(d,c);
+    }
+    bool direct=presentGL();
+    if(!direct)hostReadback();
+    ++g_frameSerial;if(!direct)g_hostSerial=g_frameSerial;
+}
+void rt_postprocess(const CamParams& cam) {
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"postprocess presentation dependency");postDevice(d,cam);}
+    bool direct=presentGL();
+    if(!direct)hostReadback();
+    ++g_frameSerial;if(!direct)g_hostSerial=g_frameSerial;
+}
+const unsigned char* rt_pixels(){
+    if(g_hostfb && g_hostSerial!=g_frameSerial){hostReadback();g_hostSerial=g_frameSerial;}
+    return (const unsigned char*)g_hostfb;
+}
+const float* rt_depth(){
+    if(g_hostDepth && g_hostSerial!=g_frameSerial){hostReadback();g_hostSerial=g_frameSerial;}
+    return g_hostDepth;
+}
 int rt_width()  { return g_w; }
 int rt_height() { return g_h; }

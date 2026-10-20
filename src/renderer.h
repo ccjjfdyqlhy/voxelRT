@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cuda_runtime.h>
 
+class World;
+
 #ifdef __CUDACC__
 #define HD __host__ __device__
 #else
@@ -51,7 +53,7 @@ static constexpr float SMALL_SIZE = 1.0f / SUB_SCALE; // 0.125
 // drawParticles). The CUDA renderer outputs a matching per-pixel depth map so
 // particles get occluded by the ray-traced scene. Must stay in sync.
 static constexpr float GL_NEAR = 0.05f;
-static constexpr float GL_FAR  = 300.f;
+static constexpr float GL_FAR  = 4096.f;
 
 // ---------------------------------------------------------------- materials
 enum MatId : uint8_t {
@@ -162,10 +164,31 @@ struct CamParams {
     unsigned rngSeed = 0;    // 0 = animated per-frame seed, else fixed
     unsigned frame;   // temporal accumulation index (1 = first sample)
     // ---- multi-GPU frame split (set by rt_render per device; do not touch)
+    int    reference = 0; // test-only: brute-force traversal and original launch layout
+    int    reproject = 0; // retain validated history on camera motion
+    int    cloudCache = 0; // optional lower-frequency directional cloud cache
+    int    resetHistory = 0; // scene edits / lighting discontinuities
     int    tileY0 = 0;  // first absolute frame row rendered by this device
     int    tileH  = 0;  // rows rendered by this device (includes denoise halo)
 };
 
+// Occupancy is conservative. Coarse materials are used only for explicit LOD.
+struct ChunkMeta {
+    uint64_t occupied2 = 0; // one bit per 2x2x2 large-cell group
+    uint8_t lod2[64]{};
+    uint8_t lod4[8]{};
+    uint8_t nonempty = 0;
+    uint8_t uniform = 0;
+    uint8_t reserved[6]{};
+};
+struct SphereBVHNode { float3 lo, hi; int first, count, next; };
+struct FarGridGPU {
+    const uint8_t* cells = nullptr;
+    float3 origin{}; // window-local, chunk-aligned
+    int size = 0;   // cubic grid, one 8-unit voxel per distant chunk
+    int minY = 0, maxY = -1; // inclusive occupied rows; -1 = entirely empty
+    float distance = 0.f;
+};
 struct WorldGPU {
     const uint8_t*   large;      // cX*cY*cZ*CHUNK_CELLS bytes
     const int32_t*   subdivIdx;  // same count, -1 = none
@@ -173,7 +196,19 @@ struct WorldGPU {
     const SphereObj* spheres;
     int              numSpheres;
     int              cX, cY, cZ; // window size in chunks
-    float            traceDist;  // max GPU ray travel distance (blocks)
+    const float4* cloudMap = nullptr;
+    int cloudMapW = 0, cloudMapH = 0;
+    const ChunkMeta* meta = nullptr;
+    int ringX = 0, ringY = 0, ringZ = 0;
+    float3 lodCenter{};
+    float3 cloudCenter{};
+    float lodStart = 0.f;
+    const SphereBVHNode* sphereBvh = nullptr;
+    int sphereNodeCount = 0;
+    FarGridGPU far;
+    int reference = 0;
+    float            traceDist;  // primary/specular budget, extended for far LOD
+    float            nearTraceDist; // diffuse secondary-ray budget
     // ---- per-voxel textures (RGBA8, one file per texture material)
     const uchar4*    texData;    // concatenated texture pixels
     const int*       texOffset;  // per-texture start offset (count + 1)
@@ -182,6 +217,25 @@ struct WorldGPU {
 };
 
 bool               rt_init(int w, int h);
+struct TestRay { float3 origin, direction; };
+struct TestHit { float t; float3 normal; int material; };
+int rt_debug_history_reuse();
+bool rt_debug_trace(const TestRay* rays,TestHit* hits,int count,bool reference=false);
+void rt_wait();
+void rt_set_window(int x, int y, int z, int rx, int ry, int rz,
+                   float lodStart, float shiftX = 0, float shiftY = 0, float shiftZ = 0);
+void rt_upload_meta(const ChunkMeta* meta, int count);
+void rt_upload_updates(const int* chunks, int n, const uint8_t* large,
+                       const int32_t* subdiv, const ChunkMeta* meta,
+                       const int* slots, int ns, const uint8_t* pool);
+void rt_upload_far(const uint8_t* cells, int size, float3 origin, float distance,
+                   int minY = 0, int maxY = -1);
+void rt_set_far_origin(float3 origin);
+void rt_postprocess(const CamParams& cam);
+bool rt_gl_register_buffers(unsigned color, unsigned depth);
+void rt_gl_unregister_buffers();
+bool rt_gl_active();
+uint64_t rt_frame_serial();
 bool               rt_resize(int w, int h); // reallocate frame buffers (render scale)
 void               rt_shutdown();
 void               rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
@@ -213,4 +267,53 @@ const char*  rt_gpu_name(int i);   // device marketing name ("" when invalid)
 // live (reallocates every device buffer; the caller MUST re-upload the world
 // afterwards). Returns the effective mode (falls back to 0 without a 2nd GPU).
 int          rt_apply_gpu_config(int mode, float split);
-int          rt_gpu_mode();        // effective strategy currently in use
+int          rt_gpu_mode(); // effective strategy currently in use
+uint64_t     rt_world_epoch(); // advances only when device world storage is recreated
+
+// ------------------------------------------------------------- backends
+// 0 = software DDA path (default), 1 = hardware ray tracing (OptiX / RT Cores)
+#define RT_BACKEND_DDA   0
+#define RT_BACKEND_OPTIX 1
+int rt_set_backend(int backend);   // call before rt_init
+int rt_backend();
+
+// OptiX launch params (shared host/device layout; the device symbol MUST be
+// named "launchParams"). OptixTraversableHandle is stored as uint64_t so this
+// header does not pull in optix.h.
+struct RtParams {
+    CamParams cam;
+    WorldGPU world;
+    float3* accum = nullptr;
+    float3* albedo = nullptr;
+    float3* normal = nullptr;
+    float3 camPos, camFwd, camRight, camUp;
+    float  tanHalfFov;
+    float  aspect;
+    float  exposure;   // tonemap exposure
+    float  dayTime;    // drives sun position / sky
+    float  winScale;   // window block scale (1.0; reserved)
+    int    width, height;
+    uint64_t handle;   // OptixTraversableHandle
+    uchar4*      out;         // RGBA8, row 0 = top
+    float*       depth;       // per-pixel, rows bottom-first, 1 = sky
+    const SphereObj* spheres;
+    unsigned     numSpheres;
+    const uchar4* texData;
+    const int*    texOffset;
+    const int*    texSize;
+    int           texCount;
+};
+
+// OptiX backend implementation (rt_optix.cpp). rt_init calls rt_optix_init
+// when the OptiX backend is active; rt_render / rt_pixels / rt_depth then
+// delegate here.
+bool rt_optix_init(int w, int h);
+void rt_optix_shutdown();
+// Full rebuild (window moved / resized) or incremental upload of the chunks
+// edited since the last call, using the World's window mirrors.
+bool rt_optix_sync(World& w);
+void rt_optix_render(const CamParams& cam);
+bool rt_optix_launch(const CamParams& cam,const WorldGPU& world,float3* accum,
+                     float3* albedo,float3* normal,float* depth,cudaStream_t stream);
+const unsigned char* rt_optix_pixels();
+const float*         rt_optix_depth();

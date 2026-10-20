@@ -4,12 +4,15 @@
 
 #include <cstdio>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include "renderer.h"
 #include "world.h"
 #include "textures.h"
 
 static void writePPM(const char* path, const unsigned char* px, int w, int h) {
     FILE* f = fopen(path, "wb");
+    if(!f){perror(path);return;}
     fprintf(f, "P6\n%d %d\n255\n", w, h);
     for (int i = 0; i < w * h; ++i)
         fwrite(px + i * 4, 1, 3, f); // drop alpha
@@ -34,6 +37,14 @@ static CamParams makeCam(float3 pos, float3 target, float fovDeg, int w, int h) 
 
 int main() {
     const int W = 640, H = 360, ACCUM = 96;
+    // VOXELRT_BACKEND=optix switches the offline test to the RT Core path
+    {
+        int backend = RT_BACKEND_DDA;
+        const char* be = getenv("VOXELRT_BACKEND");
+        if (be && (strcmp(be, "optix") == 0 || strcmp(be, "1") == 0))
+            backend = RT_BACKEND_OPTIX;
+        rt_set_backend(backend);
+    }
     if (!rt_init(W, H)) { fprintf(stderr, "rt_init failed\n"); return 1; }
 
     World w;
@@ -84,7 +95,8 @@ int main() {
             rt_render(cam);
         }
         char path[256];
-        snprintf(path, sizeof(path), "/tmp/rt_%s.ppm", s.name);
+        const char* dir=getenv("VOXELRT_TEST_OUTPUT_DIR");
+        snprintf(path,sizeof(path),"%s/rt_%s.ppm",dir&&*dir?dir:"/tmp",s.name);
         writePPM(path, rt_pixels(), W, H);
         printf("wrote %s\n", path);
     }
