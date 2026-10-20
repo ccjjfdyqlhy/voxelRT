@@ -227,3 +227,5 @@ third_party/gmp/     内置 GMP 静态库（任意精度）
   透过方块显示（修复了轮廓线原先忽略深度、可被透视看到的问题）。
 
 更多实现说明与基准数据见 [`docs/render-optimization.md`](docs/render-optimization.md)。
+
+下一阶段引擎方案（RT Core 网格光追，VoxelRT3）见 [`docs/rt-core-engine-plan.md`](docs/rt-core-engine-plan.md)。

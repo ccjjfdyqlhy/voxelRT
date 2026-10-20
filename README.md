@@ -264,3 +264,5 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   and could be seen through geometry).
 
 Implementation notes and reproducible measurements: [`docs/render-optimization.md`](docs/render-optimization.md).
+
+Next-stage engine plan (RT Core grid ray tracing, VoxelRT3): [`docs/rt-core-engine-plan.md`](docs/rt-core-engine-plan.md).
