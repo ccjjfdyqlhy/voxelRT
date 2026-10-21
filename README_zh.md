@@ -87,6 +87,7 @@ VOXELRT_BACKUP_SAVES=1 ./tools/deploy.sh /path/to/runtime
 - `build/voxelregress` — 射线、窗口、远景存档、双卡及 OptiX 回归测试
 - `build/voxelbench` — 离线基准（可选 PNG 转换前的 PPM 输出）
 - `build/rt3bench` — VoxelRT3 尖刺：RT Core 吞吐与加速结构构建耗时（见 `docs/rt-core-engine-plan.md`）
+- `build/rt3meshbench` — VoxelRT3 GPU 网格化：逐 chunk 与 CPU 网格化对比（逐字节）
 
 运行游戏：
 

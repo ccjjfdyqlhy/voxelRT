@@ -156,8 +156,28 @@ add_dependencies(rt3bench rt3_optix_ptx)
 target_compile_options(rt3bench PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+# GPU mesher: turns the device voxel mirror into triangle meshes. The bench
+# compares it against the CPU mesher in src/mesh.cpp.
+add_executable(rt3meshbench src/rt3/rt3_mesh_bench.cpp src/rt3/rt3_mesh.cu
+    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/rt_optix.cpp src/renderer.cu)
+target_include_directories(rt3meshbench PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(rt3meshbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(rt3meshbench PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(rt3meshbench voxelrt_optix_ptx)
+target_compile_options(rt3meshbench PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
 # Smoke test for the M0 spike: builds a small scene, checks that the three
 # acceleration-structure topologies resolve the same geometry.
 add_test(NAME rt3_spike COMMAND rt3bench --tris 1M --frames 3 --lod 1)
 set_tests_properties(rt3_spike PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
+    SKIP_RETURN_CODE 77)
+
+# The GPU mesher must produce the same triangles as the CPU mesher.
+add_test(NAME rt3_mesh COMMAND rt3meshbench --chunks 8 --seed 7)
+set_tests_properties(rt3_mesh PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
     SKIP_RETURN_CODE 77)
