@@ -57,6 +57,8 @@ add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
 
 add_executable(voxelrt
     src/main.cpp
+    src/rt3/rt3_backend.cu
+    src/rt3/rt3_mesh.cu
     src/world.cpp
     src/terrain.cpp
     src/physics.cpp
@@ -85,7 +87,8 @@ endif()
 add_dependencies(voxelrt voxelrt_optix_ptx)
 
 # offline render test (no X11 needed)
-add_executable(voxeltest src/test_render.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu)
+add_executable(voxeltest src/test_render.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxeltest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxeltest PRIVATE CUDA::cudart)
 if(NVOPTIX_LIBRARY)
@@ -104,7 +107,8 @@ target_compile_options(voxelrt PRIVATE
 
 # GPU regression suite: uses synthetic worlds, never the player's saves.
 add_executable(voxelregress src/test_optimizations.cpp src/world.cpp src/terrain.cpp
-    src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu)
+    src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxelregress PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelregress PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelregress voxelrt_optix_ptx)
@@ -121,7 +125,8 @@ set_tests_properties(render_regression render_dual_regression render_optix_regre
                WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 
 add_executable(voxelbench src/bench_render.cpp src/world.cpp src/terrain.cpp
-    src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu)
+    src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelbench voxelrt_optix_ptx)
@@ -159,6 +164,7 @@ target_compile_options(rt3bench PRIVATE
 # GPU mesher: turns the device voxel mirror into triangle meshes. The bench
 # compares it against the CPU mesher in src/mesh.cpp.
 add_executable(rt3meshbench src/rt3/rt3_mesh_bench.cpp src/rt3/rt3_mesh.cu
+    src/rt3/rt3_backend.cu
     src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
     src/rt_optix.cpp src/renderer.cu)
 target_include_directories(rt3meshbench PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -181,3 +187,8 @@ set_tests_properties(rt3_spike PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
 add_test(NAME rt3_mesh COMMAND rt3meshbench --chunks 8 --seed 7)
 set_tests_properties(rt3_mesh PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
     SKIP_RETURN_CODE 77)
+
+# The RT3 backend (cell GAS -> cluster IAS -> TLAS) must render the demo
+# scene and stay close to the OptiX backend's image.
+add_test(NAME rt3_backend COMMAND voxelbench --scene demo --gi 1 --rt3 1 --frames 3)
+set_tests_properties(rt3_backend PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)

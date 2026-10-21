@@ -44,7 +44,12 @@ struct Rt3MeshBuffers {
 bool rt3_mesh_reserve(Rt3MeshBuffers& b, unsigned chunkCap, unsigned vertCap, unsigned idxCap);
 void rt3_mesh_release(Rt3MeshBuffers& b);
 
-// Mesh the chunks listed in `chunkList` (a device array of window chunk
-// slots, at most 1024 entries). Returns false when the output does not fit.
+// Mesh the chunks listed in `chunkList` (a host array of window chunk slots,
+// at most 1024 entries). Returns false when the output does not fit.
+//
+// `chunkOrigins` is optional and has one float3 per chunk: it is added to the
+// vertices so that several chunks can be packed into one cell coordinate
+// space. Pass nullptr to keep the vertices chunk local (one mesh per chunk).
 bool rt3_mesh_run(const Rt3MeshWorld& world, const int* chunkList, unsigned chunkCount,
-                  Rt3MeshBuffers& out);
+                  Rt3MeshBuffers& out, const float3* chunkOrigins = nullptr,
+                  unsigned* outNeededVerts = nullptr, unsigned* outNeededIdx = nullptr);

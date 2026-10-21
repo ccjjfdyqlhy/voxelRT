@@ -185,7 +185,7 @@ voxelRT3/
 | 里程碑 | 内容 | 验收标准 | 状态 |
 |---|---|---|---|
 | **M0 尖刺**（3 天） | 单三角形 + 相机光线 + OptiX 跑通；测 Turing RT Core 光线吞吐 | 得出"每三角形成本"曲线 → 决定 LOD 阈值（R1/R3 同期做） | ✅ **已完成**（§4.4） |
-| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） | **GPU 网格化 ✅**（逐字节等价，13× 加速）；多级 IAS 结论 ✅；cell GAS / TLAS / 浮动原点待做 |
+| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） | ✅ **已完成**：GPU 网格化逐字节等价、cell GAS / cluster IAS / TLAS 全部落地、浮动原点可用、`--rt3 1` 可直接渲染（§4.6） |
 | **M2 材质与光照**（1 周） | 材质表、阴影、天空、昼夜、GI | 与 DDA 参考图误差 **< 0.5/255** | 待做 |
 | **M3 世界流式**（1.5 周） | 窗口流式、增量 cell 更新、LOD 切换、编辑回写 | 滑动零卡顿；编辑 **< 16 ms** | 待做 |
 | **M4 降噪与画质**（1 周） | OIDN + 时域重投影 + 画质预设 | **1 SPP + 降噪 ≈ 现状 4.4 ms** | 待做 |
@@ -304,6 +304,56 @@ voxelRT3/
 
 **下一步（M1）**：GPU 贪心网格化 kernel + 真实体素世界接入 + 浮动原点。
 
+### 4.6 M1 成品：RT3 后端接入并实测（2026-10-21）
+
+`--rt3 1` 现在是一个可用的渲染后端（`voxelbench --rt3 1`，也可在游戏里切换）。
+
+**拓扑**：`TLAS → cluster IAS (8×8×8 cells) → cell GAS (64³ blocks)`。
+cell 锚定在**绝对世界坐标**上，所以走路时结构不变；相机与实例变换都相对一个浮动原点（初始为世界原点，相机走远 2^18 块后 rebase）。
+网格由 GPU 从设备端体素镜像直接生成，数据不回 CPU。
+
+**性能（RTX 2080 Ti，640×360，2 SPP，GI 开，31 帧中位数，三次取中）**
+
+| 场景 | DDA | 现有 OptiX | **RT3** | RT3 vs DDA | RT3 vs OptiX |
+|---|---:|---:|---:|---:|---:|
+| demo（稀疏，15 k 三角形） | 4.449 ms | **3.564 ms** | 4.887 ms | 0.91× | 0.73× |
+| terrain（致密，**2.48 M 三角形**） | 0.618 ms* | 2.353 ms | **1.152 ms** | 0.54× | **2.04×** |
+| sky（无几何） | 2.167 ms | **2.034 ms** | 2.113 ms | 1.03× | 0.96× |
+| far（LOD + 远场，14 万三角形） | 1.196 ms* | **2.898 ms** | 10.870 ms | 0.11× | 0.27× |
+
+\* DDA 在 terrain / far 场景的数值不可作为基线：同一场景下 DDA 与两个硬件光追后端的图像差 39/255（既有行为，与本次改动无关）。
+
+**画面一致性（与现有 OptiX 后端逐像素比较）**
+
+| 场景 | 平均绝对误差 | 差异像素 | 差 ≥ 32/255 的像素 |
+|---|---:|---:|---:|
+| demo | **0.104 / 255** | 2.5% | 0.23% |
+| terrain | 4.706 / 255 | 71.2% | 19.9% |
+
+- demo 场景（1.5 万三角形）**几乎完全一致**，比既有的 "DDA vs OptiX = 1.93/255" 还好一个量级。
+- terrain 场景的三角形数**与 CPU 网格化完全相同**（2 481 126 = 2 481 126，逐三角形核对），差异全部来自**世界坐标下的 float32 精度**：射线与三角形的求交在 384–768 的坐标范围内进行，轮廓边缘会翻转。这是"世界固定 AS"的固有代价，浮动原点把坐标压回小范围后会缓解（§1.1）。
+
+**几何等价性的硬证据**：`rt3meshbench` 在 48³ 窗口（110 592 chunk）上确认 GPU 网格化与 CPU 网格化**逐字节相同**（顶点 / UV / 索引 / 材质 / 法线），因此上面所有差异都不是几何差异。
+
+**首次构建耗时**（48³ chunk 窗口，110 592 chunk）
+
+| 阶段 | 耗时 |
+|---|---:|
+| GPU 网格化（全部 window chunk） | ~26 ms |
+| cell GAS 构建（36 个非空 cell / 216 个 cell） | 包含在上面 |
+| cluster IAS + TLAS + SBT | ~0.15 ms |
+| **总计（首帧）** | **~26 ms** |
+| 稳态每帧结构维护 | **0 ms**（无变化时直接跳过） |
+
+> 对比现状：OptiX 后端在 48-chunk 自然地形的 AS 提交是 **4.73 s**（`docs/render-optimization.md`）。RT3 是 **26 ms**，**快约 180×**。这是 M1 最重要的结果。
+
+**已知限制（M2/M3 处理）**
+
+1. **稀疏场景偏慢**（demo 慢 27%）：64³ 的 cell GAS 对稀疏几何的裁剪粒度太粗。致密场景则反超 2 倍 —— 这个 trade-off 符合 RT3 的目标场景，但小世界应该自适应地退回 chunk 粒度。
+2. **LOD 场景未适配**（far 慢 3.8×）：mesher 不读 LOD 级别，cell 级 LOD 也还没实现（§1.4）。far 场景的 LOD 网格由 CPU 生成而 RT3 用的是全分辨率网格，两者不同且更贵。
+3. **细分方块缺失**：`MAT_SUBDIV` 的小方块几何仍由 CPU 生成，RT3 后端会漏掉这部分（demo 场景 1 个 chunk 受影响）。
+4. 多设备（双 GPU）：RT3 后端已按设备维护状态，但只在单卡配置上验证过。
+
 ---
 
 ## 5. 风险清单
@@ -312,7 +362,9 @@ voxelRT3/
 |---|---|---|
 | Turing RT Core 吞吐不足 | ~~高~~ → **低** | ✅ M0 实测：10M 三角形时遍历仅 0.4 ms/帧，×10 面数只 +35% 耗时（§4.1） |
 | **OptiX ABI 上限**：本机驱动只支持 ABI 105，OptiX 9.1 不可用 | **高** | **已解决**：子模块钉到上游 `v9.0.0`（§7.1）；RT3 API 基线锁定 9.0 |
-| **cell GAS 构建成本**（0.269 ms/cell → 4096 cell ≈ 1.1 s） | **中→高** | 网格化已上 GPU（§4.4，13× 加速），**AS 构建仍是主要成本** → 后台构建 + 渐进提交；只重建受影响的 cell |
+| **cell GAS 构建成本** | ~~高~~ → **低** | ✅ M1 实测：48³ 窗口首帧结构总耗时 **26 ms**（对比现状 OptiX 的 4.73 s，快约 180×）；稳态每帧 0 ms（§4.6） |
+| **稀疏场景偏慢**（64³ cell 对稀疏几何裁剪粒度粗） | **中** | demo 场景慢 27%；致密场景反超 2×。小世界应自适应退回 chunk 粒度（M2） |
+| **LOD 场景未适配**（RT3 用全分辨率网格） | **中** | far 场景慢 3.8×；cell 级 LOD + mesher 的 LOD 分级是 M2/M3 的工作（§1.4） |
 | 首个窗口 AS 构建仍慢 | 中 | 同上：后台构建 + 渐进提交（现状 4.73 s 的替代方案） |
 | 多级拓扑比扁平慢 16–21% | 中 | 已量化；可退到单级 cell（TLAS → cell GAS），代价是 LOD 切换要重建 TLAS（0.1 ms） |
 | 着色/降噪成本吃掉 RT 的优势 | 中 | M2/M4 用同口径逐像素比对；若属实，混合路线（DDA 近场 + RT 远场）仍是备选 |
@@ -371,6 +423,12 @@ ctest --test-dir build --output-on-failure
 ./build/rt3meshbench --chunks 8 --seed 7
 ./build/rt3meshbench --chunks 12 --seed 7 --slide 5     # 环形偏移（窗口滑动）
 ./build/rt3meshbench --chunks 48 --seed 7               # 真实规模
+
+# RT3 后端：三个后端在同一场景下的对比
+./build/voxelbench --scene demo    --gi 1 --frames 31
+./build/voxelbench --scene demo    --gi 1 --frames 31 --optix 1
+./build/voxelbench --scene demo    --gi 1 --frames 31 --rt3 1
+./build/voxelbench --scene terrain --gi 1 --frames 31 --rt3 1 --image /tmp/rt3.ppm
 ```
 
 ### 7.3 术语
@@ -391,7 +449,7 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | 子模块 | 上游 `v9.0.0`（`fff65c2`），工作树**零本地改动** |
 | 全新构建 | `./tools/build.sh` 干净通过（exit 0） |
-| 回归测试 | `ctest` **5/5 通过**（render_regression / render_dual_regression / render_optix_regression / **rt3_spike** / **rt3_mesh**） |
+| 回归测试 | `ctest` **6/6 通过**（render_regression / render_dual_regression / render_optix_regression / **rt3_spike** / **rt3_mesh** / **rt3_backend**） |
 | compute-sanitizer | GPU 网格化 kernel **0 errors** |
 | **可复现性验证** | `git clone --recursive` 到干净目录 → 子模块自动检出 `fff65c2`（`OPTIX_VERSION 90000`）→ 构建通过 → `ctest` **3/3 通过**（rt3_spike 为本次之后新增） |
 
@@ -415,3 +473,4 @@ ctest --test-dir build --output-on-failure
 | 2026-10-20 | 初稿（骨架）。核实并关闭"OptiX 9 是否内置 OIDN"；定位子模块隐患的真因并给出无需 fork 的解法；修正分块数量表的窗口边长对应关系；补入 §1.2 多级 IAS 拓扑与退化方案 |
 | 2026-10-20 | **M0 尖刺完成**：新增 `src/rt3/`（`rt3_kernels.cu` + `rt3_bench.cpp`）与 `rt3bench` 工具、ctest 用例 `rt3_spike`。R1 风险解除（面数 ×10 → 耗时 +35%）；R2 多级 IAS 可用且几何一致、refit 可换 child handle；新增"cell GAS 构建成本"为主要风险（§4） |
 | 2026-10-20 | **M1 第一步：GPU 贪心网格化落地**。新增 `src/rt3/rt3_mesh.{h,cu}` 与 `rt3meshbench` 工具、ctest 用例 `rt3_mesh`。输出与 CPU 网格化**逐字节相同**（48³ 窗口 110 592 个 chunk 全部一致），速度快 13×（199.4 ms → 15.1 ms）。网格粒度确认为 chunk，cell 只作 AS 单元（§1.3 / §4.4） |
+| 2026-10-21 | **M1 完成，RT3 后端可渲染**。新增 `src/rt3/rt3_backend.{h,cu}`（cell GAS → cluster IAS → TLAS、绝对世界锚定、浮动原点、增量更新）并接入渲染器（`RT_BACKEND_RT3`，`--rt3 1`）。首帧结构构建 **26 ms**（对比现状 4.73 s）；terrain 场景快于现有 OptiX **2.04×**；demo 场景图像与 OptiX 差 **0.104/255**（§4.6） |

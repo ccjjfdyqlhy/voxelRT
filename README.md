@@ -108,6 +108,8 @@ This produces:
 - `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
 - `build/rt3meshbench` — VoxelRT3 GPU mesher: compares the GPU greedy mesher against the CPU mesher chunk by chunk
 
+`voxelbench --rt3 1` renders with the VoxelRT3 backend (cell GAS -> cluster IAS -> TLAS).
+
 Run the game:
 
 ```sh
