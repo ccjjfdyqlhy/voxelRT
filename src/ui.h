@@ -45,11 +45,13 @@ void uiSetMenuOpen(bool open);
 void uiCatalogScroll(int dir);   // scroll the catalog (wheel while open)
 
 // ------------------------------------------------------------- pause / options
+void uiOptionsScroll(int dir); // wheel over the options content (+1 up, -1 down)
 bool uiPauseOpen();        // pause screen visible
 bool uiOptionsOpen();      // options screen visible
 void uiOpenPause();        // show pause screen
 void uiResume();           // back to the game
 void uiShowOptions();      // pause/main -> options
+void uiOptionsTab(int tab); // select a tab (0 Graphics .. 4 Keybind)
 void uiBackToPause();      // options -> where it was opened from
 bool uiAnyOverlayOpen();   // any screen != game (pointer should be free)
 

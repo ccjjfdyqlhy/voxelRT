@@ -6,6 +6,23 @@
 
 Config g_cfg;
 
+// Frame cap presets shown in Graphics > MAX FPS: unlimited, then 300 down
+// to 24 (the order the UI steps through).
+const int kMaxFpsOptions[] = { 0, 300, 240, 180, 144, 120, 90, 75, 60, 50,
+                               45, 40, 36, 30, 27, 24 };
+const int kMaxFpsCount = (int)(sizeof(kMaxFpsOptions) / sizeof(kMaxFpsOptions[0]));
+
+int maxFpsNext(int current, int dir) {
+    int idx = 0;
+    for (int i = 0; i < kMaxFpsCount; ++i)
+        if (kMaxFpsOptions[i] == current) { idx = i; break; }
+    idx += dir > 0 ? 1 : -1;
+    if (idx < 0) idx = kMaxFpsCount - 1;
+    if (idx >= kMaxFpsCount) idx = 0;
+    return kMaxFpsOptions[idx];
+}
+
+
 namespace {
 
 const char* CONFIG_FILE = "config.cfg";
@@ -45,6 +62,9 @@ void setDefaults() {
     g_cfg.lodStartChunks=12.f;g_cfg.farDistChunks=96.f;
     g_cfg.historyReprojection=1;g_cfg.cloudCache=0;
     g_cfg.timeSpeed = 4.0f;
+    g_cfg.maxFps = 0;          // unlimited by default
+    g_cfg.vsync = 0;           // off: the frame pacer keeps 30/60 from halving
+    g_cfg.renderBackend = 0;   // CUDA DDA, the safe default
     // ---- Overlay
     g_cfg.crosshairEnabled = 1;
     g_cfg.crosshairSize = 14.f;
@@ -102,6 +122,9 @@ void applyPair(const char* k, double v) {
     else if(!strcmp(k,"history_reprojection"))g_cfg.historyReprojection=(int)v;
     else if(!strcmp(k,"cloud_cache"))g_cfg.cloudCache=(int)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
+    else if (!strcmp(k, "max_fps"))      g_cfg.maxFps = (int)v;
+    else if (!strcmp(k, "vsync"))        g_cfg.vsync = (int)v;
+    else if (!strcmp(k, "render_backend")) g_cfg.renderBackend = (int)v;
     // ---- Overlay
     else if (!strcmp(k, "crosshair_enabled"))    g_cfg.crosshairEnabled = (int)v;
     else if (!strcmp(k, "crosshair_size"))       g_cfg.crosshairSize = (float)v;
@@ -164,6 +187,10 @@ void config_load() {
     g_cfg.renderDistChunks=std::max(8.f,std::min(128.f,g_cfg.renderDistChunks));
     g_cfg.lodStartChunks=std::max(2.f,std::min(128.f,g_cfg.lodStartChunks));
     g_cfg.farDistChunks=std::max(0.f,std::min(128.f,g_cfg.farDistChunks));
+    if(g_cfg.maxFps<0)g_cfg.maxFps=0;
+    g_cfg.vsync = g_cfg.vsync ? 1 : 0;
+    if(g_cfg.maxFps>300)g_cfg.maxFps=300;
+    if(g_cfg.renderBackend<0||g_cfg.renderBackend>2)g_cfg.renderBackend=0;
     // a saved non-custom preset re-applies its full set of values
     if (g_cfg.renderPreset >= RP_LOW && g_cfg.renderPreset < RP_CUSTOM)
         renderPresetApply(g_cfg.renderPreset);
@@ -180,6 +207,9 @@ void config_save() {
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
     fprintf(f,"lod_start_chunks %.0f\nfar_lod_radius %.0f\nhistory_reprojection %d\ncloud_cache %d\n",g_cfg.lodStartChunks,g_cfg.farDistChunks,g_cfg.historyReprojection,g_cfg.cloudCache);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
+    fprintf(f, "max_fps %d\n", g_cfg.maxFps);
+    fprintf(f, "vsync %d\n", g_cfg.vsync);
+    fprintf(f, "render_backend %d\n", g_cfg.renderBackend);
     // ---- Overlay
     fprintf(f, "crosshair_enabled %d\n", g_cfg.crosshairEnabled);
     fprintf(f, "crosshair_size %.0f\n", g_cfg.crosshairSize);

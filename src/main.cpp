@@ -38,6 +38,7 @@
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <future>
 #include <cmath>
 #include <cstdio>
@@ -77,6 +78,8 @@ World  g_menuWorld;      // static demo background behind the main menu
 bool   g_menuReady = false;
 bool   g_worldReady = false;   // g_world.init() has run (safe to syncGPU)
 int    g_appliedGpuMode = 0;
+int    g_appliedBackend = 0;   // renderer backend actually in use
+int    g_appliedVsync = -1;    // swap interval we last pushed to GLX
 float  g_appliedGpuSplit = 0.5f;
 double g_menuDayTime = 210.0;
 unsigned g_menuAccum = 1;
@@ -347,6 +350,62 @@ void backToMenu() {
 }
 
 // ------------------------------------------------------------------ window
+// ---------------------------------------------------------------- pacing
+// Vsync is switched off by default: the loop paces itself, so the MAX FPS
+// option (Graphics tab) is the only thing that limits the frame rate. This
+// also stops a 60 Hz display from halving the rate to 30 when a frame takes
+// slightly longer than one refresh.
+using SwapIntervalEXT_t = void (*)(Display*, GLXDrawable, int);
+using SwapIntervalMESA_t = int (*)(unsigned int);
+using SwapIntervalSGI_t = int (*)(int);
+
+static int g_swapInterval = -1; // -1 = unknown / unsupported
+
+void glxSwapInterval(int interval) {
+    if (interval < 0) interval = 0;
+    if (g_dpy) {
+        if (auto fn = (SwapIntervalEXT_t)glXGetProcAddressARB(
+                (const GLubyte*)"glXSwapIntervalEXT")) {
+            fn(g_dpy, g_win, interval);
+            g_swapInterval = interval;
+            return;
+        }
+        if (auto fn = (SwapIntervalMESA_t)glXGetProcAddressARB(
+                (const GLubyte*)"glXSwapIntervalMESA")) {
+            fn((unsigned int)interval);
+            g_swapInterval = interval;
+            return;
+        }
+        if (auto fn = (SwapIntervalSGI_t)glXGetProcAddressARB(
+                (const GLubyte*)"glXSwapIntervalSGI")) {
+            fn(interval);
+            g_swapInterval = interval;
+            return;
+        }
+    }
+    // No swap control available: fall back to the driver default (often
+    // vblank synced) and let the frame pacer do its best.
+    g_swapInterval = -1;
+}
+
+// Sleep until the next frame is due. fpsCap 0 means "as fast as possible".
+void paceFrame(std::chrono::steady_clock::time_point frameStart, int fpsCap) {
+    if (fpsCap <= 0) return;
+    const double budget = 1.0 / (double)fpsCap; // seconds
+    const double spent = std::chrono::duration<double>(
+                             std::chrono::steady_clock::now() - frameStart).count();
+    double wait = budget - spent;
+    if (wait <= 0.0) return;
+    // Keep a small margin so the sleep does not overshoot the deadline.
+    if (wait > 0.002) {
+        std::this_thread::sleep_for(std::chrono::duration<double>(wait - 0.0015));
+    }
+    while (std::chrono::duration<double>(
+               std::chrono::steady_clock::now() - frameStart).count() < budget) {
+        std::this_thread::yield();
+    }
+}
+
 bool createWindowGL() {
     g_dpy = XOpenDisplay(nullptr);
     if (!g_dpy) { fprintf(stderr, "cannot open X display\n"); return false; }
@@ -380,6 +439,7 @@ bool createWindowGL() {
     g_ctx = glXCreateContext(g_dpy, vi, nullptr, GL_TRUE);
     if (!g_ctx) { fprintf(stderr, "glXCreateContext failed\n"); return false; }
     glXMakeCurrent(g_dpy, g_win, g_ctx);
+    glxSwapInterval(0); // start with vsync off: the frame loop owns pacing
     if(!std::getenv("VOXELRT_HIDDEN_WINDOW"))XMapWindow(g_dpy,g_win);
 
     Pixmap empty = XCreatePixmap(g_dpy, g_win, 1, 1, 1);
@@ -924,6 +984,7 @@ void processEvents() {
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 1) % 3; // up = larger
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
+                    else if (uiOptionsOpen()) uiOptionsScroll(1);
                     else if (uiMenuOpen()) uiCatalogScroll(-1);
                     else if (gameKeys) uiCycleSlot(-1);
                     break;
@@ -934,6 +995,7 @@ void processEvents() {
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
+                    else if (uiOptionsOpen()) uiOptionsScroll(-1);
                     else if (uiMenuOpen()) uiCatalogScroll(1);
                     else if (gameKeys) uiCycleSlot(1);
                     break;
@@ -1464,13 +1526,17 @@ int main() {
     // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
     // (or 2) to the VoxelRT3 cell/cluster topology
     {
-        int backend = RT_BACKEND_DDA;
+        int backend = g_cfg.renderBackend; // 0 DDA, 1 OptiX, 2 RT3
         const char* be = getenv("VOXELRT_BACKEND");
         if (be && (strcmp(be, "optix") == 0 || strcmp(be, "1") == 0))
             backend = RT_BACKEND_OPTIX;
         else if (be && (strcmp(be, "rt3") == 0 || strcmp(be, "2") == 0))
             backend = RT_BACKEND_RT3;
+        else if (be && (strcmp(be, "dda") == 0 || strcmp(be, "0") == 0))
+            backend = RT_BACKEND_DDA;
         rt_set_backend(backend);
+        g_appliedBackend = backend;
+        g_cfg.renderBackend = backend;
     }
     // pick the GPU strategy before any device allocation
     rt_apply_gpu_config(g_cfg.gpuMode, g_cfg.gpuSplit);
@@ -1492,6 +1558,22 @@ int main() {
     // start in the main menu over the demo background
     ensureMenuWorld();
     uiEnterMenu();
+    // VOXELRT_SMOKE_UI=options|graphics|renderer|... opens that screen right
+    // after start, so smoke runs can capture the UI without input.
+    if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
+        if (!strcmp(sui, "options") || !strcmp(sui, "graphics") ||
+            !strcmp(sui, "renderer") || !strcmp(sui, "overlay") ||
+            !strcmp(sui, "infra") || !strcmp(sui, "keybind")) {
+            uiShowOptions();
+            if (!strcmp(sui, "renderer")) uiOptionsTab(1);
+            if (!strcmp(sui, "overlay"))  uiOptionsTab(2);
+            if (!strcmp(sui, "infra"))    uiOptionsTab(3);
+            if (!strcmp(sui, "keybind"))  uiOptionsTab(4);
+        }
+        // scroll the options content by N wheel notches (for smoke checks)
+        if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))
+            for (int i = 0; i < atoi(sc); ++i) uiOptionsScroll(-1);
+    }
     if(std::getenv("VOXELRT_SMOKE_GAME")){if(!save_scene_exists("_smoke"))save_scene_create("_smoke");startLoadingScene("_smoke");}
 
     auto tPrev = std::chrono::steady_clock::now();
@@ -1503,6 +1585,7 @@ int main() {
     const char* gameSmoke=std::getenv("VOXELRT_SMOKE_GAME_FRAMES");
     const int gameFrameLimit=gameSmoke?std::max(1,atoi(gameSmoke)):0;
     int gameFrameCount=0;
+    auto prevFrameStart = std::chrono::steady_clock::now();
     while (g_running) {
         if(smokeLimit && ++smokeFrames>smokeLimit)break;
         if(gameFrameLimit && gameFrameCount>=gameFrameLimit)break;
@@ -1513,7 +1596,11 @@ int main() {
             if(smokeFrames==48){g_cfg.gpuMode=1;g_cfg.renderScale=1.f;}
             if(smokeFrames==60){g_cfg.gpuMode=0;}
         }
-        auto tNow = std::chrono::steady_clock::now();
+        // Pace from the previous frame's start: the loop has early exits
+        // (loading, menu), and pacing at the top covers all of them.
+        paceFrame(prevFrameStart, g_cfg.maxFps);
+        const auto frameStart = std::chrono::steady_clock::now();
+        auto tNow = frameStart;
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
         tPrev = tNow;
         dt = (smokeLimit||gameFrameLimit)?1.f/60.f:fminf(dt,0.033f);
@@ -1568,6 +1655,11 @@ int main() {
             g_menuAccum = 1;
         }
 
+        // VSYNC (Graphics tab): push the swap interval when it changes.
+        if (g_cfg.vsync != g_appliedVsync) {
+            g_appliedVsync = g_cfg.vsync;
+            glxSwapInterval(g_cfg.vsync ? 1 : 0);
+        }
         // Changing only the split keeps all world buffers resident.
         if(g_cfg.gpuMode!=g_appliedGpuMode || fabsf(g_cfg.gpuSplit-g_appliedGpuSplit)>1e-4f) {
             uint64_t oldEpoch=rt_world_epoch();
@@ -1594,6 +1686,7 @@ int main() {
             drawLoadingScreen();
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
             glXSwapBuffers(g_dpy,g_win);
+            prevFrameStart = frameStart;
             continue;
         }
 
@@ -1604,6 +1697,7 @@ int main() {
             uiDraw();
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
             glXSwapBuffers(g_dpy,g_win);
+            prevFrameStart = frameStart;
             continue;
         }
 
@@ -1827,6 +1921,7 @@ int main() {
         if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();
         else if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
         glXSwapBuffers(g_dpy,g_win);
+        prevFrameStart = frameStart;
     }
 
     if(g_loadWindowTask.valid())g_loadWindowTask.wait();

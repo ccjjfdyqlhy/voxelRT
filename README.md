@@ -122,6 +122,23 @@ If your GPU is not Turing (sm_75), pass the right architecture:
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
+## Frame rate and render engine
+
+Two option groups were added to `OPTIONS -> GRAPHICS` (saved instantly):
+
+- **MAX FPS** - frame cap: `UNLIMITED` (default) or 300 / 240 / 180 / 144 /
+  120 / 90 / 75 / 60 / 50 / 45 / 40 / 36 / 30 / 27 / 24. Click the left half
+  of the box to step down, the right half to step up. Vertical sync is off by
+  default so the game owns the pacing; turning **VSYNC** on follows the
+  display refresh (on a 60 Hz panel a frame that overruns slightly then gets
+  locked to 30 - the reason it is off by default).
+- **RENDER ENGINE** - backend: `CUDA DDA` (default), `OPTIX` (per-chunk
+  hardware ray tracing) or `RT3` (cell GAS -> cluster IAS -> TLAS). Applies on
+  the next start.
+
+When a tab is taller than the panel the content scrolls smoothly with the
+wheel and a scrollbar shows the position.
+
 ## Distant rendering and performance options
 
 Near chunks remain detailed. At the default 12-chunk distance, geometry
