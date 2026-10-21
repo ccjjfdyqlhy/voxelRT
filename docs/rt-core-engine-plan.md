@@ -40,7 +40,8 @@
 | **可复现性隐患如何解** | **不需要 fork**：子模块直接钉到上游 tag `v9.0.0`（`fff65c2`），本地改动全部丢弃 | §7.1 |
 | **OptiX 9 是否内置 OIDN 降噪** | **是**。`optixDenoiserCreate / Setup / Invoke / ComputeIntensity / ComputeAverageColor` 与 `optix_denoiser_tiling.h` 均在 9.0 头文件中 | `include/optix_stubs.h` |
 | **GAS 能否再套 GAS** | **不能**。GAS 的 build input 只有 triangle / curve / sphere / custom primitive | `OptixBuildInput` union |
-| **能否多级 IAS** | 头文件明确支持"多级 IAS 层次"（`OptixInstance::sbtOffset` 注释），但实例 child 是否可为 IAS **需实测确认** | §4 R2 |
+| **能否多级 IAS** | **能**。但 OptiX 9.0 只有 `ALLOW_ANY` 一个放行标志（`ALLOW_MULTI_LEVEL_INSTANCING` 是 9.1 才加的） | 实测见 §4 R2 |
+| **IAS refit 能否换 child handle** | **能**。`OPTIX_BUILD_OPERATION_UPDATE` 可以把实例指向新的 child traversable | 实测见 §4 R2 |
 | **LOD 换引用代价** | 只需 **TLAS 重建**（实例指向的 GAS 不变），不重建几何 | OptiX AS 语义 |
 
 > ✅ 原方案中"待核实：OptiX 9 是否仍内置 OIDN denoiser"一条 **已关闭**：内置 OIDN 可用，NRD 降级为可选增强项（见 §1.6）。
@@ -96,7 +97,7 @@ TLAS (IAS, 1 个)
 | 相机滑动 | 全量 TLAS 重建 + 重传 | 仅周期性 rebase |
 | CPU 网格生成 | 全窗口单线程 | GPU compute，按 cell 增量 |
 
-⛔ 待补：**多级 IAS 的可行性实测**（见 §4 R2）。若实例 child 必须是 GAS，退化方案：cluster 用**扁平 GAS**（512 个 cell 的三角形合并进一个 GAS），代价是编辑需重建整个 cluster GAS。
+⛔ → ✅ **已实测（§4 R2）**：多级 IAS 在 OptiX 9.0 上**可用**（`ALLOW_ANY`），且三种拓扑（多级 / 单级 cell / 单一扁平 GAS）解析出的几何**完全一致**（命中数与量化距离和逐项相等）。代价是吞吐比扁平拓扑低 **16–21%**。退化方案（扁平 cluster GAS）**不需要启用**。
 
 ### 1.3 网格生成搬到 GPU compute
 
@@ -115,7 +116,8 @@ TLAS (IAS, 1 个)
 ### 1.4 LOD：多套 GAS + 实例替换
 
 - 每个 cell 建 2–3 级 LOD（64³ / 16³ / 4³ block 精度）。
-- LOD 切换 = **重建对应 cluster IAS**（cell 级 LOD）或 **重建 TLAS**（cluster 级 LOD）—— 只改实例引用，几何数据不动，目标 ≤ 1–3 ms。
+- LOD 切换 = **cluster IAS refit**（`OPTIX_BUILD_OPERATION_UPDATE`，可换 child handle）+ **TLAS 重指**（指向重建后的 cluster IAS）。
+  - 实测：全部 81 个 cluster 一起换 LOD，**refit 1.43 ms**（0.018 ms/cluster），全量重建则要 6.6 ms（0.081 ms/cluster）→ refit 便宜 **4.6×**。
 - 近场用 cell 级 LOD；远场用 **cluster 级**粗 LOD（一整个 cluster 一份粗 GAS），避免 4096 × 3 份 GAS 的显存爆炸。
 
 ⛔ 待补：近/远场分界的具体距离阈值 —— 由 §4 R1/R3 的实测数据决定。
@@ -175,40 +177,94 @@ voxelRT3/
 
 ## 3. 里程碑
 
-| 里程碑 | 内容 | 验收标准 |
-|---|---|---|
-| **M0 尖刺**（3 天） | 单三角形 + 相机光线 + OptiX 跑通；测 Turing RT Core 光线吞吐 | 得出"每三角形成本"曲线 → 决定 LOD 阈值（R1/R3 同期做） |
-| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） |
-| **M2 材质与光照**（1 周） | 材质表、阴影、天空、昼夜、GI | 与 DDA 参考图误差 **< 0.5/255** |
-| **M3 世界流式**（1.5 周） | 窗口流式、增量 cell 更新、LOD 切换、编辑回写 | 滑动零卡顿；编辑 **< 16 ms** |
-| **M4 降噪与画质**（1 周） | OIDN + 时域重投影 + 画质预设 | **1 SPP + 降噪 ≈ 现状 4.4 ms** |
-| **M5 产品化**（2 周） | 存档、UI、物理、粒子、双 GPU | 全功能对齐 VoxelRT2 |
+| 里程碑 | 内容 | 验收标准 | 状态 |
+|---|---|---|---|
+| **M0 尖刺**（3 天） | 单三角形 + 相机光线 + OptiX 跑通；测 Turing RT Core 光线吞吐 | 得出"每三角形成本"曲线 → 决定 LOD 阈值（R1/R3 同期做） | ✅ **已完成**（§4.4） |
+| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） | 多级 IAS 结论已就绪 ✅，其余待做 |
+| **M2 材质与光照**（1 周） | 材质表、阴影、天空、昼夜、GI | 与 DDA 参考图误差 **< 0.5/255** | 待做 |
+| **M3 世界流式**（1.5 周） | 窗口流式、增量 cell 更新、LOD 切换、编辑回写 | 滑动零卡顿；编辑 **< 16 ms** | 待做 |
+| **M4 降噪与画质**（1 周） | OIDN + 时域重投影 + 画质预设 | **1 SPP + 降噪 ≈ 现状 4.4 ms** | 待做 |
+| **M5 产品化**（2 周） | 存档、UI、物理、粒子、双 GPU | 全功能对齐 VoxelRT2 | 待做 |
 
 **M1 结束设"继续 / 转向"决策点**（见 §5 最后一行风险）。
 
 ---
 
-## 4. 必须先做的三个尖刺（风险前置）
+## 4. 三个尖刺的实测结果（2026-10-20，RTX 2080 Ti，OptiX 9.0.0 / ABI 105）
 
-### R1 光线吞吐 ⛔ 最高优先
+工具：`./build/rt3bench`（`src/rt3/`）。场景：分块高度场地形，cell 足迹 64 block、每 cell 2048 三角形，cluster = 8×8 cell。分辨率 640×360，2 SPP，31 帧取中位数。
 
-- 2080 Ti 上 1M / 5M / 10M 三角形的 traversal 成本。
-- **若三角面数顶不住，整个方案要重新设计**（→ 走混合路线）。
-- 交付物：`rt3bench --spike throughput` 的曲线 CSV + 结论备忘。
+### 4.1 R1 光线吞吐 —— ✅ 风险解除
 
-### R2 BLAS 构建时间与层级可行性
+| 三角形 | cell 数 | **多级（RT3 目标）** | 单级 cell（TLAS→cell GAS） | 扁平（单一 GAS） |
+|---:|---:|---:|---:|---:|
+| 1.04 M | 506 | 1530 Mray/s（0.301 ms） | 1716 Mray/s（0.269 ms） | 1815 Mray/s（0.254 ms） |
+| 2.03 M | 992 | 1438 Mray/s（0.320 ms） | 1633 Mray/s（0.282 ms） | 1751 Mray/s（0.263 ms） |
+| 5.02 M | 2450 | 1272 Mray/s（0.362 ms） | 1472 Mray/s（0.313 ms） | 1576 Mray/s（0.292 ms） |
+| 10.04 M | 4900 | 1135 Mray/s（0.406 ms） | 1369 Mray/s（0.337 ms） | 1440 Mray/s（0.320 ms） |
 
-- 对比 **cell GAS（64³）** 与 **cluster GAS（512³）** 两种粒度的构建耗时。
-- **附带验证**：多级 IAS（TLAS → cluster IAS → cell GAS）是否被 OptiX 9.0 接受；实例 child 为 IAS 时 `maxTraversableGraphDepth` 需要设到多少；cell GAS 更换后 cluster IAS 能否用 `OPTIX_BUILD_OPERATION_UPDATE` refit 而非重建。
-- 若多级 IAS 不可行 → 退回扁平 cluster GAS，并接受"编辑需重建 cluster"的代价。
+**结论：三角形数量 ×10，追踪耗时只增加 35%**（0.301 → 0.406 ms）。BVH 把几何量吃掉了，成本几乎全在**每条光线的固定开销**上（0.65–0.88 ns/ray）。
 
-### R3 混合路线判定
+> ✅ **R1 的核心担忧被推翻**："三角面数顶不住"不成立 —— 10M 三角形时每帧仍只有 0.4 ms 的遍历开销。
+> 真正要担心的是**每像素的光线条数**（阴影 + GI 弹射），不是几何规模。
+>
+> ⚠️ 多级拓扑比扁平拓扑**慢 16–21%**，比单级 cell 慢 12–16% —— 这是多一层实例的代价，可以接受（换来的是增量编辑）。
 
-- 近场 DDA + 远场网格 RT 的混合方案，量化近/远场分界点。
-- Turing 上这可能是**最优解**：近场 DDA 精确且快，远场用 RT Core 摊掉 LOD 成本。
+### 4.2 R2 构建时间与层级可行性 —— ✅ 多级 IAS 可用
 
-> **倾向**：M0 阶段就把 R1 / R3 一起测。
-> **如果 Turing 的 RT Core 扛不住，就不要重写引擎，而是把 VoxelRT2 的 OptiX 后端做细（保留 DDA 主路径）** —— 那样投入产出比高得多。
+| 项目 | 实测（10.04M 三角形 / 4900 cell / 81 cluster） |
+|---|---|
+| cell GAS | **0.269 ms/cell**（2048 三角形，与规模无关） |
+| cluster IAS | 0.083 ms/cluster（64 实例） |
+| TLAS | 0.107 ms（81 实例） |
+| **分块总计** | **1320 ms**（4900 次独立 `optixAccelBuild`） |
+| 扁平单一 GAS | **206 ms**（一个 AS 装下全部 10M 三角形） |
+| 编辑一个 cell（增量） | **0.269 ms** |
+| 编辑（扁平方案） | 206 ms（整个 AS 重建） |
+
+> **取舍的本质**：分块方案的**首次全量构建慢 6.4×**，但**增量编辑快 760×**。这正是 RT3 要的形态（编辑 < 16 ms，滑动零卡顿）。
+> 风险点转移为：**M1 必须把 cell GAS 构建做成后台/渐进式**，否则 4096 个 cell 的首次构建仍是 ~1.1 s。
+
+**多级 IAS 可行性（核心问题）**：
+
+| 拓扑 | 追踪耗时（1M / 10M） | 几何一致性 |
+|---|---|---|
+| TLAS → cluster IAS → cell GAS（RT3 目标） | 0.301 / 0.406 ms | ✅ 命中数与量化距离和**逐项相等** |
+| TLAS → cell GAS | 0.269 / 0.337 ms | ✅ 与上者一致 |
+| 单一扁平 GAS | 0.254 / 0.320 ms | ✅ 与上者一致 |
+
+> ✅ **多级 IAS 在 OptiX 9.0 上可用**（`traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY`；9.0 没有 9.1 的 `ALLOW_MULTI_LEVEL_INSTANCING` 标志）。
+> ✅ **`OPTIX_BUILD_OPERATION_UPDATE` 可以换 child traversable handle** —— refit 后的 cluster IAS 与全量重建结果一致。
+> ✅ `maxTraversableGraphDepth` 设为 **3**（TLAS + cluster IAS + cell GAS）即可通过。
+
+**LOD 切换成本**（81 个 cluster 全部换 LOD）：
+
+| 方式 | 耗时 | 每 cluster |
+|---|---:|---:|
+| cluster IAS 全量重建 | 6.60 ms | 0.081 ms |
+| **cluster IAS refit（换 child handle）** | **1.43 ms** | **0.018 ms** |
+| TLAS 重指到新的 cluster IAS | 0.095 ms | — |
+
+### 4.3 R3 与现状 DDA 的量级对比
+
+| 路径 | 场景 | 每帧 |
+|---|---|---:|
+| DDA 路径追踪器（现状） | demo 场景，GI 开，2 SPP | 4.394 ms |
+| RT 尖刺（仅遍历，无着色/降噪） | 10M 三角形，3 弹射（2.45 条/像素） | **0.817 ms** |
+
+> RT 的遍历开销只有现状 DDA 路径追踪器总帧耗时的 **~19%**（后者还包含材质、GI 积分、tonemap、ATrous 降噪）。**Turing 上 RT Core 的吞吐不是瓶颈**，R1/R3 的"扛不住"情形没有出现。
+>
+> ⚠️ 该对比**不是**同口径（RT 侧未含着色与降噪），M2 需要做同口径逐像素比对。
+
+### 4.4 M0 结论
+
+1. ✅ **RT3 的 AS 拓扑（世界固定 AS + 64³ cell + cluster 分组）在本机成立**，多级 IAS 可用且几何一致。
+2. ✅ **三角形规模不是瓶颈**，应把优化重心放在"每像素光线数"（阴影 + GI）与着色成本上。
+3. ✅ **LOD 切换用 refit**，0.018 ms/cluster，远低于 16 ms 预算。
+4. ⚠️ **新的主要风险：cell GAS 构建成本**（0.269 ms/cell）。4096 cell 的窗口首次构建 ≈ 1.1 s，必须后台化 + 渐进提交（这正是 §1.3 GPU 网格化的目的）。
+5. ⚠️ 多级拓扑比扁平慢 16–21%：若后续发现吞吐不够，**可以退到单级 cell（TLAS → cell GAS）**，代价是 LOD 切换要重建整个 TLAS（81 实例 → 0.1 ms，仍可接受）。
+
+**下一步（M1）**：GPU 贪心网格化 kernel + 真实体素世界接入 + 浮动原点。
 
 ---
 
@@ -216,10 +272,12 @@ voxelRT3/
 
 | 风险 | 等级 | 缓解 |
 |---|---|---|
-| Turing RT Core 吞吐不足 | **高** | R1 尖刺前置；混合路线（R3）兜底 |
+| Turing RT Core 吞吐不足 | ~~高~~ → **低** | ✅ M0 实测：10M 三角形时遍历仅 0.4 ms/帧，×10 面数只 +35% 耗时（§4.1） |
 | **OptiX ABI 上限**：本机驱动只支持 ABI 105，OptiX 9.1 不可用 | **高** | **已解决**：子模块钉到上游 `v9.0.0`（§7.1）；RT3 API 基线锁定 9.0 |
-| 首个窗口 AS 构建仍慢 | 中 | GPU 网格化 + 后台构建 + 渐进提交 |
-| 多级 IAS 不可行 → 编辑需重建 cluster | 中 | R2 实测；退化方案已写明（§1.2） |
+| **cell GAS 构建成本**（0.269 ms/cell → 4096 cell ≈ 1.1 s） | **中→高** | **M1 的首要目标**：GPU 网格化 + 后台构建 + 渐进提交；只重建受影响的 cell |
+| 首个窗口 AS 构建仍慢 | 中 | 同上：后台构建 + 渐进提交（现状 4.73 s 的替代方案） |
+| 多级拓扑比扁平慢 16–21% | 中 | 已量化；可退到单级 cell（TLAS → cell GAS），代价是 LOD 切换要重建 TLAS（0.1 ms） |
+| 着色/降噪成本吃掉 RT 的优势 | 中 | M2/M4 用同口径逐像素比对；若属实，混合路线（DDA 近场 + RT 远场）仍是备选 |
 | float32 顶点精度上限 | 中 | 浮动原点 + 定期 rebase（§1.1） |
 | NRD / OIDN 集成复杂度 | 中 | 先用现有 ATrous 跑通，M4 再换 OIDN |
 | 3 周后才发现不如 DDA | 中 | **M1 结束设"继续 / 转向"决策点** |
@@ -267,8 +325,9 @@ ctest --test-dir build --output-on-failure
 ./build/voxelbench --scene terrain --gi 1 --frames 61
 
 # RT3（未来）
-./build/rt3bench --spike throughput --tris 1M,5M,10M
-./build/rt3regress --dda-compare --tol 0.5/255
+./build/rt3bench --tris 1M,2M,5M,10M --frames 31 --bounces 1 --csv /tmp/rt3_b1.csv
+./build/rt3bench --tris 1M,2M,5M,10M --frames 31 --bounces 3 --csv /tmp/rt3_b3.csv
+./build/rt3bench --tris 1M --frames 3 --lod 1        # ctest 里的冒烟用例
 ```
 
 ### 7.3 术语
@@ -289,8 +348,8 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | 子模块 | 上游 `v9.0.0`（`fff65c2`），工作树**零本地改动** |
 | 全新构建 | `./tools/build.sh` 干净通过（exit 0） |
-| 回归测试 | `ctest` **3/3 通过**（render_regression / render_dual_regression / render_optix_regression） |
-| **可复现性验证** | `git clone --recursive` 到干净目录 → 子模块自动检出 `fff65c2`（`OPTIX_VERSION 90000`）→ 构建通过 → `ctest` **3/3 通过** |
+| 回归测试 | `ctest` **4/4 通过**（render_regression / render_dual_regression / render_optix_regression / **rt3_spike**） |
+| **可复现性验证** | `git clone --recursive` 到干净目录 → 子模块自动检出 `fff65c2`（`OPTIX_VERSION 90000`）→ 构建通过 → `ctest` **3/3 通过**（rt3_spike 为本次之后新增） |
 
 **`voxelbench --scene demo --gi 1 --frames 61`（640×360 / 2 SPP / GI 开 / 48-chunk 窗口 / 110 592 chunk）**
 
@@ -310,3 +369,4 @@ ctest --test-dir build --output-on-failure
 | 日期 | 变更 |
 |---|---|
 | 2026-10-20 | 初稿（骨架）。核实并关闭"OptiX 9 是否内置 OIDN"；定位子模块隐患的真因并给出无需 fork 的解法；修正分块数量表的窗口边长对应关系；补入 §1.2 多级 IAS 拓扑与退化方案 |
+| 2026-10-20 | **M0 尖刺完成**：新增 `src/rt3/`（`rt3_kernels.cu` + `rt3_bench.cpp`）与 `rt3bench` 工具、ctest 用例 `rt3_spike`。R1 风险解除（面数 ×10 → 耗时 +35%）；R2 多级 IAS 可用且几何一致、refit 可换 child handle；新增"cell GAS 构建成本"为主要风险（§4） |
