@@ -1461,12 +1461,15 @@ int main() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
     // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
-    // switches to the hardware ray tracing (RT Core) path
+    // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
+    // (or 2) to the VoxelRT3 cell/cluster topology
     {
         int backend = RT_BACKEND_DDA;
         const char* be = getenv("VOXELRT_BACKEND");
         if (be && (strcmp(be, "optix") == 0 || strcmp(be, "1") == 0))
             backend = RT_BACKEND_OPTIX;
+        else if (be && (strcmp(be, "rt3") == 0 || strcmp(be, "2") == 0))
+            backend = RT_BACKEND_RT3;
         rt_set_backend(backend);
     }
     // pick the GPU strategy before any device allocation
@@ -1479,7 +1482,7 @@ int main() {
     int rh = (int)(WIN_H * g_cfg.renderScale);
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
     fprintf(stderr,"renderer: backend %s, %d GPU(s)\n",
-            rt_backend()==RT_BACKEND_OPTIX?"OptiX":"CUDA DDA",
+            rt_backend()==RT_BACKEND_OPTIX?"OptiX":(rt_backend()==RT_BACKEND_RT3?"RT3":"CUDA DDA"),
             rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
     tex_load_all();               // textures -> materials for the catalog
