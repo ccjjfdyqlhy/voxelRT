@@ -128,3 +128,36 @@ add_dependencies(voxelbench voxelrt_optix_ptx)
 target_compile_options(voxelbench PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
+# ------------------------------------------------------------- RT3 (M0 spike)
+# Device programs for the VoxelRT3 spike: a minimal camera-ray pipeline used
+# to measure RT-core throughput and acceleration-structure build times on this
+# GPU. Compiled to PTX like the main backend's kernels.
+set(RT3_PTX ${CMAKE_CURRENT_BINARY_DIR}/rt3_kernels.ptx)
+add_custom_command(
+    OUTPUT ${RT3_PTX}
+    COMMAND ${CMAKE_CUDA_COMPILER} -ptx -O3 --use_fast_math
+        -arch=compute_${OPTIX_ARCH}
+        ${OPTIX_HOST_ARG}
+        -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu -o ${RT3_PTX}
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu
+    COMMENT "Compiling RT3 spike kernels to PTX"
+    VERBATIM)
+add_custom_target(rt3_optix_ptx ALL DEPENDS ${RT3_PTX})
+
+add_executable(rt3bench src/rt3/rt3_bench.cpp)
+target_include_directories(rt3bench PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(rt3bench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(rt3bench PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(rt3bench rt3_optix_ptx)
+target_compile_options(rt3bench PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+# Smoke test for the M0 spike: builds a small scene, checks that the three
+# acceleration-structure topologies resolve the same geometry.
+add_test(NAME rt3_spike COMMAND rt3bench --tris 1M --frames 3 --lod 1)
+set_tests_properties(rt3_spike PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
+    SKIP_RETURN_CODE 77)

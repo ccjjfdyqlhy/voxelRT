@@ -105,6 +105,7 @@ This produces:
 - `build/voxeltest` — offline multi-view PPM renderer (no X11)
 - `build/voxelregress` — headless GPU regression tests (DDA, dual, OptiX)
 - `build/voxelbench` — reproducible image and timing benchmarks
+- `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
 
 Run the game:
 
