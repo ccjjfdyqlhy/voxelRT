@@ -1,0 +1,869 @@
+// rt3_backend.cu - VoxelRT3 backend.
+//
+// Acceleration structure topology (docs/rt-core-engine-plan.md §1.2):
+//
+//   TLAS (1)  ->  cluster IAS (8x8x8 cells)  ->  cell GAS (64x64x64 blocks)
+//
+// The cells are anchored in the absolute world, so walking does not touch
+// the structures: a cell keeps its geometry and its instance transform
+// until the voxel data inside it changes. Only the cells that enter or
+// leave the window are built or dropped.
+//
+// The camera is kept in the world with a floating origin: the instance
+// transforms and the camera are both relative to a rebase point that only
+// moves when the player walks more than 2^18 blocks away, which keeps
+// every float32 coordinate small.
+//
+// The path tracer, the materials and the post processing are reused from
+// the existing backend, so the images can be compared directly.
+
+#include "rt3_backend.h"
+#include "rt3_mesh.h"
+
+#include "../world.h"
+
+#include <optix.h>
+#include <optix_stubs.h>
+#include <optix_stack_size.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <limits.h>
+#include <unistd.h>
+
+#define CUDA_CHECK(x)                                                        \
+    do {                                                                     \
+        cudaError_t e_ = (x);                                                \
+        if (e_ != cudaSuccess) {                                             \
+            fprintf(stderr, "rt3: CUDA error %s at %s:%d\n",                 \
+                    cudaGetErrorString(e_), __FILE__, __LINE__);              \
+            exit(1);                                                         \
+        }                                                                    \
+    } while (0)
+
+#define OPTIX_CHECK(x)                                                       \
+    do {                                                                     \
+        OptixResult r_ = (x);                                                \
+        if (r_ != OPTIX_SUCCESS) {                                           \
+            fprintf(stderr, "rt3: OptiX error %d (%s) at %s:%d\n", (int)r_,   \
+                    optixGetErrorName(r_), __FILE__, __LINE__);              \
+            exit(1);                                                         \
+        }                                                                    \
+    } while (0)
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double msSince(const Clock::time_point& t0) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+}
+
+constexpr int kCellChunks = 8;                    // chunks per cell edge
+constexpr int kChunksPerCell = kCellChunks * kCellChunks * kCellChunks;      // 512
+constexpr int kClusterCells = 8;                  // cells per cluster edge
+constexpr int kCellsPerCluster = kClusterCells * kClusterCells * kClusterCells;
+constexpr double kRebaseLimit = 262144.0;         // 2^18 blocks
+constexpr int kCellBlocks = kCellChunks * 8;      // 64 blocks per cell edge
+
+uint64_t cellKey(int64_t cx, int64_t cy, int64_t cz) {
+    const uint64_t x = (uint64_t)(cx + 0x80000) & 0x1FFFFF;
+    const uint64_t y = (uint64_t)(cy + 0x80000) & 0x1FFFFF;
+    const uint64_t z = (uint64_t)(cz + 0x80000) & 0x1FFFFF;
+    return x | (y << 21) | (z << 42);
+}
+
+int64_t floorDiv(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    if ((a % b) != 0 && ((a < 0) != (b < 0))) --q;
+    return q;
+}
+int64_t modPos(int64_t a, int64_t n) { return ((a % n) + n) % n; }
+
+// ------------------------------------------------------------------ state
+struct Cell {
+    int64_t cx = 0, cy = 0, cz = 0;      // the absolute cell index
+    int64_t ox = 0, oy = 0, oz = 0;      // the absolute block origin
+    int cluster = -1;
+    int slot = -1;                       // the position in the SBT
+    int chunkCount = 0;
+    Rt3MeshBuffers mesh;
+    OptixTraversableHandle gas = {};
+    CUdeviceptr storage = 0;
+    bool valid = false;
+};
+
+struct Cluster {
+    int64_t cx = 0, cy = 0, cz = 0;
+    OptixTraversableHandle ias = {};
+    CUdeviceptr storage = 0;
+    std::vector<OptixInstance> instances;
+};
+
+// The per frame plan, computed once on the CPU side.
+struct Plan {
+    bool valid = false;
+    int cX = 0, cY = 0, cZ = 0;
+    int ringX = 0, ringY = 0, ringZ = 0;
+    int64_t originChunkX = 0, originChunkY = 0, originChunkZ = 0;
+    int cellMinX = 0, cellMinY = 0, cellMinZ = 0;
+    int cellMaxX = 0, cellMaxY = 0, cellMaxZ = 0;
+    std::vector<uint64_t> keys;          // the cells in the window, in order
+    std::vector<uint64_t> dirty;         // the cells whose content changed
+    bool fullRebuild = true;
+    uint64_t version = 0;                // bumped for every new plan
+};
+
+struct Device {
+    std::vector<Cell> cells;
+    std::map<uint64_t, int> cellIndex;
+    std::vector<Cluster> clusters;
+    std::map<uint64_t, int> clusterIndex;
+    OptixTraversableHandle tlas = {};
+    CUdeviceptr tlasStorage = 0;
+    CUdeviceptr tlasInstances = 0;
+    std::vector<OptixInstance> tlasHost;
+
+    // the sphere gas (analytic primitives), instanced in the TLAS
+    OptixTraversableHandle sphereGas = {};
+    CUdeviceptr sphereStorage = 0;
+    CUdeviceptr sphereData = 0;
+    CUdeviceptr sphereAabb = 0;
+    unsigned sphereCount = 0;
+
+    // the work this device still has to do
+    uint64_t appliedVersion = 0;
+    bool structuresDirty = true;   // cells or transforms changed
+    std::vector<uint64_t> pendingDirty;
+    bool pendingFull = true;
+
+    // the shader binding table
+    CUdeviceptr dRaygen = 0, dMiss = 0, dHit = 0;
+    std::vector<char> hitRecords;
+    OptixShaderBindingTable sbt = {};
+};
+
+struct Runtime {
+    OptixDeviceContext ctx = nullptr;
+    OptixModule module = nullptr;
+    OptixProgramGroup raygen = nullptr, miss = nullptr, hit = nullptr, hitSphere = nullptr;
+    OptixPipeline pipeline = nullptr;
+    CUdeviceptr dParams = 0;
+    CUdeviceptr dTemp = 0;
+    size_t tempCap = 0;
+    bool ok = false;
+};
+
+Runtime g;
+Plan g_plan;
+std::vector<Device> g_devices;
+int g_deviceCount = 0;
+double g_rebaseX = 0, g_rebaseY = 0, g_rebaseZ = 0;   // the floating origin
+bool g_rebaseSet = false;
+Rt3Stats g_stats;
+
+// the SBT record layout must match the device side VoxelHitRecord
+struct VoxelRecord {
+    const float3*   verts;
+    const float2*   uv;
+    const uint32_t* idx;
+    const uint8_t*  mat;
+    const uint32_t* normal;
+};
+template <typename T>
+struct alignas(OPTIX_SBT_RECORD_HEADER_SIZE) SbtRecord {
+    char header[OPTIX_SBT_RECORD_HEADER_SIZE];
+    T data;
+};
+using VoxelSbtRecord = SbtRecord<VoxelRecord>;
+
+std::string findPtx() {
+    std::vector<std::string> dirs;
+    char exe[PATH_MAX];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        std::string p = exe;
+        size_t s = p.rfind('/');
+        if (s != std::string::npos) {
+            dirs.push_back(p.substr(0, s));
+            dirs.push_back(p.substr(0, s) + "/..");
+        }
+    }
+    dirs.push_back(".");
+    for (const auto& d : dirs) {
+        std::string f = d + "/rt_optix_kernels.ptx";
+        FILE* fp = fopen(f.c_str(), "rb");
+        if (fp) { fclose(fp); return f; }
+    }
+    return "";
+}
+
+bool allocTemp(size_t bytes) {
+    if (bytes <= g.tempCap && g.dTemp) return true;
+    if (g.dTemp) { cudaFree((void*)g.dTemp); g.dTemp = 0; g.tempCap = 0; }
+    CUDA_CHECK(cudaMalloc((void**)&g.dTemp, bytes));
+    g.tempCap = bytes;
+    return true;
+}
+
+// Synchronize and report the first failing stage, so a broken acceleration
+// structure does not surface as an unrelated error later on.
+void checkCuda(const char* where) {
+    cudaError_t e = cudaDeviceSynchronize();
+    if (e != cudaSuccess) {
+        fprintf(stderr, "rt3: CUDA error %s (%s) at %s\n", cudaGetErrorString(e), where,
+                cudaGetErrorName(e));
+        exit(1);
+    }
+}
+
+void setTranslation(OptixInstance& inst, double x, double y, double z) {
+    const float m[12] = { 1,0,0,(float)x, 0,1,0,(float)y, 0,0,1,(float)z };
+    memcpy(inst.transform, m, sizeof(m));
+}
+
+// ------------------------------------------------------------------ AS build
+OptixTraversableHandle buildCellGas(Cell& cell) {
+    if (cell.mesh.idxCount == 0) return {};
+    OptixBuildInput bi = {};
+    bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+    bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    bi.triangleArray.vertexStrideInBytes = sizeof(float3);
+    bi.triangleArray.numVertices = cell.mesh.vertCount;
+    // the array of vertex buffer pointers is host memory (see OptiX docs)
+    bi.triangleArray.vertexBuffers = (const CUdeviceptr*)&cell.mesh.verts;
+    unsigned int geomFlags[1] = { OPTIX_GEOMETRY_FLAG_NONE };
+    bi.triangleArray.flags = geomFlags;
+    bi.triangleArray.numSbtRecords = 1;
+    bi.triangleArray.sbtIndexOffsetBuffer = 0;
+    bi.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_UNSIGNED_INT3;
+    bi.triangleArray.indexStrideInBytes = 3 * sizeof(uint32_t);
+    bi.triangleArray.numIndexTriplets = cell.mesh.idxCount / 3;
+    bi.triangleArray.indexBuffer = cell.mesh.idx;
+
+    OptixAccelBuildOptions ao = {};
+    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
+    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBufferSizes sizes = {};
+    OPTIX_CHECK(optixAccelComputeMemoryUsage(g.ctx, &ao, &bi, 1, &sizes));
+    if (!allocTemp(sizes.tempSizeInBytes)) return {};
+    if (cell.storage) cudaFree((void*)cell.storage);
+    cell.storage = 0;
+    CUDA_CHECK(cudaMalloc((void**)&cell.storage, sizes.outputSizeInBytes));
+    OptixTraversableHandle out = {};
+    OPTIX_CHECK(optixAccelBuild(g.ctx, 0, &ao, &bi, 1, g.dTemp, sizes.tempSizeInBytes,
+                                cell.storage, sizes.outputSizeInBytes, &out, nullptr, 0));
+    return out;
+}
+
+OptixTraversableHandle buildIas(const std::vector<OptixInstance>& insts,
+                                 CUdeviceptr* storage, CUdeviceptr* deviceInstances,
+                                 bool update) {
+    if (insts.empty()) return {};
+    if (*deviceInstances) cudaFree((void*)*deviceInstances);
+    *deviceInstances = 0;
+    CUDA_CHECK(cudaMalloc((void**)deviceInstances, insts.size() * sizeof(OptixInstance)));
+    CUDA_CHECK(cudaMemcpy((void*)*deviceInstances, insts.data(),
+                          insts.size() * sizeof(OptixInstance), cudaMemcpyHostToDevice));
+
+    OptixBuildInput bi = {};
+    bi.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    bi.instanceArray.instances = *deviceInstances;
+    bi.instanceArray.numInstances = (unsigned)insts.size();
+    bi.instanceArray.instanceStride = sizeof(OptixInstance);
+
+    OptixAccelBuildOptions ao = {};
+    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
+    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBufferSizes sizes = {};
+    OPTIX_CHECK(optixAccelComputeMemoryUsage(g.ctx, &ao, &bi, 1, &sizes));
+    const size_t scratch = update ? sizes.tempUpdateSizeInBytes : sizes.tempSizeInBytes;
+    if (!allocTemp(scratch)) return {};
+    if (*storage) cudaFree((void*)*storage);
+    *storage = 0;
+    CUDA_CHECK(cudaMalloc((void**)storage, sizes.outputSizeInBytes));
+    OptixTraversableHandle out = {};
+    OPTIX_CHECK(optixAccelBuild(g.ctx, 0, &ao, &bi, 1, g.dTemp, scratch, *storage,
+                                sizes.outputSizeInBytes, &out, nullptr, 0));
+    return out;
+}
+
+// ------------------------------------------------------------------ runtime
+bool initRuntime() {
+    if (g.ok) return true;
+    if (optixInit() != OPTIX_SUCCESS) {
+        fprintf(stderr, "rt3: optixInit failed (driver too old for the vendored headers)\n");
+        return false;
+    }
+    OptixDeviceContextOptions dco = {};
+    dco.logCallbackLevel = 3;
+    OPTIX_CHECK(optixDeviceContextCreate(0, &dco, &g.ctx));
+
+    const std::string ptxPath = findPtx();
+    if (ptxPath.empty()) {
+        fprintf(stderr, "rt3: rt_optix_kernels.ptx not found\n");
+        return false;
+    }
+    FILE* f = fopen(ptxPath.c_str(), "rb");
+    fseek(f, 0, SEEK_END);
+    const long ptxSize = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    std::vector<char> ptx((size_t)ptxSize + 1, 0);
+    if (fread(ptx.data(), 1, (size_t)ptxSize, f) != (size_t)ptxSize) { fclose(f); return false; }
+    fclose(f);
+
+    OptixPipelineCompileOptions pc = {};
+    // the TLAS -> cluster IAS -> cell GAS chain needs the permissive flag
+    pc.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
+    pc.numPayloadValues = 4;
+    pc.numAttributeValues = 2;
+    pc.pipelineLaunchParamsVariableName = "launchParams";
+    pc.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+
+    OptixModuleCompileOptions mc = {};
+    mc.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    mc.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+    mc.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_MINIMAL;
+
+    char log[4096];
+    size_t logSize = sizeof(log);
+    OPTIX_CHECK(optixModuleCreate(g.ctx, &mc, &pc, ptx.data(), ptx.size(),
+                                  log, &logSize, &g.module));
+
+    OptixProgramGroupOptions pgo = {};
+    OptixProgramGroupDesc pgd = {};
+    pgd.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    pgd.raygen.module = g.module;
+    pgd.raygen.entryFunctionName = "__raygen__renderFrame";
+    logSize = sizeof(log);
+    OPTIX_CHECK(optixProgramGroupCreate(g.ctx, &pgd, 1, &pgo, log, &logSize, &g.raygen));
+
+    pgd = {};
+    pgd.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    pgd.miss.module = g.module;
+    pgd.miss.entryFunctionName = "__miss__radiance";
+    logSize = sizeof(log);
+    OPTIX_CHECK(optixProgramGroupCreate(g.ctx, &pgd, 1, &pgo, log, &logSize, &g.miss));
+
+    pgd = {};
+    pgd.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    pgd.hitgroup.moduleCH = g.module;
+    pgd.hitgroup.entryFunctionNameCH = "__closesthit__voxel";
+    logSize = sizeof(log);
+    OPTIX_CHECK(optixProgramGroupCreate(g.ctx, &pgd, 1, &pgo, log, &logSize, &g.hit));
+
+    pgd = {};
+    pgd.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    pgd.hitgroup.moduleIS = g.module;
+    pgd.hitgroup.entryFunctionNameIS = "__intersection__sphere";
+    pgd.hitgroup.moduleCH = g.module;
+    pgd.hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    logSize = sizeof(log);
+    OPTIX_CHECK(optixProgramGroupCreate(g.ctx, &pgd, 1, &pgo, log, &logSize, &g.hitSphere));
+
+    OptixPipelineLinkOptions lp = {};
+    lp.maxTraceDepth = 1;
+    OptixProgramGroup programs[] = { g.raygen, g.miss, g.hit, g.hitSphere };
+    logSize = sizeof(log);
+    OPTIX_CHECK(optixPipelineCreate(g.ctx, &pc, &lp, programs, 3, log, &logSize, &g.pipeline));
+
+    OptixStackSizes stack{};
+    for (auto grp : programs) OPTIX_CHECK(optixUtilAccumulateStackSizes(grp, &stack, g.pipeline));
+    uint32_t traversal = 0, state = 0, continuation = 0;
+    OPTIX_CHECK(optixUtilComputeStackSizes(&stack, 1, 0, 0, &traversal, &state, &continuation));
+    OPTIX_CHECK(optixPipelineSetStackSize(g.pipeline, traversal, state, continuation, 3));
+
+    CUDA_CHECK(cudaMalloc((void**)&g.dParams, sizeof(RtParams)));
+    g.ok = true;
+    return true;
+}
+
+// ------------------------------------------------------------------ spheres
+bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double offsetY,
+                    double offsetZ) {
+    const unsigned n = (unsigned)gpu.numSpheres;
+    if (dev.sphereCount != n || !dev.sphereGas) {
+        if (dev.sphereData) cudaFree((void*)dev.sphereData);
+        if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
+        if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
+        dev.sphereData = dev.sphereAabb = dev.sphereStorage = 0;
+        dev.sphereGas = {};
+        dev.sphereCount = n;
+    }
+    if (n == 0) return true;
+    if (!gpu.spheres) return false;
+
+    // the sphere data lives on the device: bring it over, move it into the
+    // world relative frame and upload it again
+    std::vector<SphereObj> spheres(n);
+    CUDA_CHECK(cudaMemcpy(spheres.data(), (void*)gpu.spheres,
+                          (size_t)n * sizeof(SphereObj), cudaMemcpyDeviceToHost));
+    for (unsigned i = 0; i < n; ++i) {
+        spheres[i].x = (float)(spheres[i].x + offsetX);
+        spheres[i].y = (float)(spheres[i].y + offsetY);
+        spheres[i].z = (float)(spheres[i].z + offsetZ);
+    }
+    std::vector<float> aabb((size_t)n * 6);
+    for (unsigned i = 0; i < n; ++i) {
+        const SphereObj& s = spheres[i];
+        aabb[i * 6 + 0] = s.x - s.r; aabb[i * 6 + 1] = s.y - s.r;
+        aabb[i * 6 + 2] = s.z - s.r; aabb[i * 6 + 3] = s.x + s.r;
+        aabb[i * 6 + 4] = s.y + s.r; aabb[i * 6 + 5] = s.z + s.r;
+    }
+    CUDA_CHECK(cudaMalloc((void**)&dev.sphereData, (size_t)n * sizeof(SphereObj)));
+    CUDA_CHECK(cudaMalloc((void**)&dev.sphereAabb, aabb.size() * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy((void*)dev.sphereData, spheres.data(),
+                          (size_t)n * sizeof(SphereObj), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((void*)dev.sphereAabb, aabb.data(),
+                          aabb.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    OptixBuildInput bi = {};
+    bi.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    bi.customPrimitiveArray.aabbBuffers = &dev.sphereAabb;
+    bi.customPrimitiveArray.numPrimitives = n;
+    bi.customPrimitiveArray.strideInBytes = 6 * sizeof(float);
+    unsigned int geomFlags[1] = { OPTIX_GEOMETRY_FLAG_NONE };
+    bi.customPrimitiveArray.flags = geomFlags;
+    bi.customPrimitiveArray.numSbtRecords = 1;
+    bi.customPrimitiveArray.sbtIndexOffsetBuffer = 0;
+    OptixAccelBuildOptions ao = {};
+    ao.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+    ao.operation = OPTIX_BUILD_OPERATION_BUILD;
+    OptixAccelBufferSizes sizes = {};
+    OPTIX_CHECK(optixAccelComputeMemoryUsage(g.ctx, &ao, &bi, 1, &sizes));
+    if (!allocTemp(sizes.tempSizeInBytes)) return false;
+    if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
+    dev.sphereStorage = 0;
+    CUDA_CHECK(cudaMalloc((void**)&dev.sphereStorage, sizes.outputSizeInBytes));
+    OPTIX_CHECK(optixAccelBuild(g.ctx, 0, &ao, &bi, 1, g.dTemp, sizes.tempSizeInBytes,
+                                dev.sphereStorage, sizes.outputSizeInBytes, &dev.sphereGas,
+                                nullptr, 0));
+    return true;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------- API
+bool rt3_sync_world(World& w) {
+    Plan p;
+    p.cX = w.winChunksX; p.cY = w.winChunksY; p.cZ = w.winChunksZ;
+    p.ringX = w.ringX; p.ringY = w.ringY; p.ringZ = w.ringZ;
+    p.originChunkX = w.winCX; p.originChunkY = w.winCY; p.originChunkZ = w.winCZ;
+
+    // the cells that intersect the window, in absolute world coordinates
+    const int64_t x0 = p.originChunkX, x1 = p.originChunkX + p.cX - 1;
+    const int64_t y0 = p.originChunkY, y1 = p.originChunkY + p.cY - 1;
+    const int64_t z0 = p.originChunkZ, z1 = p.originChunkZ + p.cZ - 1;
+    p.cellMinX = (int)floorDiv(x0, kCellChunks); p.cellMaxX = (int)floorDiv(x1, kCellChunks);
+    p.cellMinY = (int)floorDiv(y0, kCellChunks); p.cellMaxY = (int)floorDiv(y1, kCellChunks);
+    p.cellMinZ = (int)floorDiv(z0, kCellChunks); p.cellMaxZ = (int)floorDiv(z1, kCellChunks);
+
+    for (int cz = p.cellMinZ; cz <= p.cellMaxZ; ++cz)
+        for (int cy = p.cellMinY; cy <= p.cellMaxY; ++cy)
+            for (int cx = p.cellMinX; cx <= p.cellMaxX; ++cx)
+                p.keys.push_back(cellKey(cx, cy, cz));
+
+    // the cells whose content changed
+    const bool sizeChanged = (p.cX != g_plan.cX || p.cY != g_plan.cY || p.cZ != g_plan.cZ);
+    p.fullRebuild = !g_plan.valid || sizeChanged;
+    for (int slot : w.pendingMeshChunks()) {
+        int wx, wy, wz;
+        w.windowChunkCoords(slot, wx, wy, wz);
+        const int64_t ax = p.originChunkX + wx, ay = p.originChunkY + wy, az = p.originChunkZ + wz;
+        p.dirty.push_back(cellKey((int64_t)floorDiv(ax, kCellChunks),
+                                   (int64_t)floorDiv(ay, kCellChunks),
+                                   (int64_t)floorDiv(az, kCellChunks)));
+    }
+    std::sort(p.dirty.begin(), p.dirty.end());
+    p.dirty.erase(std::unique(p.dirty.begin(), p.dirty.end()), p.dirty.end());
+    p.valid = true;
+    p.version = g_plan.version + 1;
+    g_plan = p;
+    return true;
+}
+
+bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
+    if (!initRuntime()) return false;
+    const Plan& p = g_plan;
+    if (!p.valid) return false;
+
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if ((int)g_devices.size() <= device) g_devices.resize(device + 1);
+    Device& dev = g_devices[device];
+
+    // Nothing changed since the last sync: the structures are still valid.
+    if (!dev.structuresDirty && p.version == dev.appliedVersion) {
+        g_stats.rebuiltCells = 0;
+        g_stats.meshMs = g_stats.gasMs = g_stats.iasMs = g_stats.tlasMs = 0.0;
+        g_stats.totalMs = 0.0;
+        return true;
+    }
+
+    const auto t0 = Clock::now();
+    Rt3Stats stats;
+
+    // ---- the cells that the window covers
+    std::vector<uint64_t> wanted = p.keys;
+    std::sort(wanted.begin(), wanted.end());
+    // drop the cells that left the window
+    for (size_t i = dev.cells.size(); i-- > 0;) {
+        Cell& c = dev.cells[i];
+        if (!std::binary_search(wanted.begin(), wanted.end(), cellKey(c.cx, c.cy, c.cz))) {
+            rt3_mesh_release(c.mesh);
+            if (c.storage) cudaFree((void*)c.storage);
+            dev.cellIndex.erase(cellKey(c.cx, c.cy, c.cz));
+            dev.cells[i] = Cell{};
+            dev.cells.erase(dev.cells.begin() + i);
+            dev.structuresDirty = true;
+        }
+    }
+    // add the cells that entered the window
+    for (uint64_t key : p.keys) {
+        if (dev.cellIndex.count(key)) continue;
+        Cell c;
+        c.cx = (int64_t)((key & 0x1FFFFF) - 0x80000);
+        c.cy = (int64_t)(((key >> 21) & 0x1FFFFF) - 0x80000);
+        c.cz = (int64_t)(((key >> 42) & 0x1FFFFF) - 0x80000);
+        c.ox = c.cx * kCellBlocks; c.oy = c.cy * kCellBlocks; c.oz = c.cz * kCellBlocks;
+        dev.cellIndex[key] = (int)dev.cells.size();
+        dev.cells.push_back(c);
+        dev.structuresDirty = true;
+    }
+
+    // ---- the cells to rebuild. Every device applies every plan exactly
+    // once, so a change is not repeated on every frame.
+    if (p.version != dev.appliedVersion) {
+        dev.appliedVersion = p.version;
+        if (p.fullRebuild) dev.pendingFull = true;
+        dev.pendingDirty.insert(dev.pendingDirty.end(), p.dirty.begin(), p.dirty.end());
+        if (p.fullRebuild || !p.dirty.empty()) dev.structuresDirty = true;
+    }
+    std::vector<uint64_t> dirty;
+    if (dev.pendingFull) {
+        dirty = p.keys;
+        for (auto& c : dev.cells) c.valid = false;
+        dev.pendingFull = false;
+    } else {
+        dirty = dev.pendingDirty;
+    }
+    dev.pendingDirty.clear();
+    for (uint64_t key : dirty) {
+        auto it = dev.cellIndex.find(key);
+        if (it != dev.cellIndex.end()) dev.cells[it->second].valid = false;
+    }
+
+    // ---- mesh and build the cells
+    Rt3MeshWorld mw = {};
+    mw.large = gpu.large;
+    mw.cX = p.cX; mw.cY = p.cY; mw.cZ = p.cZ;
+    mw.ringX = p.ringX; mw.ringY = p.ringY; mw.ringZ = p.ringZ;
+
+    std::vector<int> list;
+    std::vector<float3> origins;
+    for (size_t i = 0; i < dev.cells.size(); ++i) {
+        Cell& c = dev.cells[i];
+        if (c.valid) continue;
+        list.clear();
+        origins.clear();
+        for (int k = 0; k < kCellChunks; ++k)
+            for (int j = 0; j < kCellChunks; ++j)
+                for (int ii = 0; ii < kCellChunks; ++ii) {
+                    const int64_t ax = c.cx * kCellChunks + ii;
+                    const int64_t ay = c.cy * kCellChunks + j;
+                    const int64_t az = c.cz * kCellChunks + k;
+                    const int64_t lx = ax - p.originChunkX;
+                    const int64_t ly = ay - p.originChunkY;
+                    const int64_t lz = az - p.originChunkZ;
+                    if (lx < 0 || ly < 0 || lz < 0 || lx >= p.cX || ly >= p.cY || lz >= p.cZ)
+                        continue;
+                    const int wx = (int)lx, wy = (int)ly, wz = (int)lz;
+                    const int slot = (int)(modPos(wz + p.ringZ, p.cZ) * p.cY +
+                                           modPos(wy + p.ringY, p.cY)) * p.cX +
+                                     modPos(wx + p.ringX, p.cX);
+                    list.push_back(slot);
+                    // the chunk's position inside the cell: the mesher adds
+                    // it to the vertices so the 512 chunks do not overlap
+                    origins.push_back(make_float3((float)(ii * 8), (float)(j * 8),
+                                                   (float)(k * 8)));
+                }
+        c.chunkCount = (int)list.size();
+
+        // mesh, growing the output if needed. The counters are reset: the
+        // cell is re-meshed from scratch every time.
+        c.mesh.vertCount = 0;
+        c.mesh.idxCount = 0;
+        bool ok = false;
+        if (!c.mesh.chunkVertBase) {
+            if (!rt3_mesh_reserve(c.mesh, 1024, 262144u, 393216u)) return false;
+        }
+        for (int attempt = 0; attempt < 8 && !ok; ++attempt) {
+            unsigned needVerts = 0, needIdx = 0;
+            ok = rt3_mesh_run(mw, list.data(), (unsigned)list.size(), c.mesh,
+                              origins.data(), &needVerts, &needIdx);
+            if (!ok) {
+                // grow to exactly what the cell needs (with a little slack)
+                const unsigned nv = std::max(needVerts + needVerts / 4u,
+                                             c.mesh.vertCap ? c.mesh.vertCap * 2 : 262144u);
+                const unsigned ni = std::max(needIdx + needIdx / 4u,
+                                             c.mesh.idxCap ? c.mesh.idxCap * 2 : 393216u);
+                if (!rt3_mesh_reserve(c.mesh, 1024, nv, ni)) return false;
+            }
+        }
+        checkCuda("mesh run");
+        if (!ok) {
+            fprintf(stderr, "rt3: mesh of cell %lld,%lld,%lld failed\n",
+                    (long long)c.cx, (long long)c.cy, (long long)c.cz);
+            return false;
+        }
+        c.gas = buildCellGas(c);
+        checkCuda("cell gas build");
+        c.valid = true;
+        ++stats.rebuiltCells;
+    }
+    stats.meshMs = msSince(t0);
+
+    // ---- the floating origin: the structures and the camera are both in
+    // world coordinates, relative to a rebase point that starts at the world
+    // origin and only moves once the camera walks 2^18 blocks away.
+    {
+        const double camWX = cam.originX + cam.pos.x;
+        const double camWY = cam.originY + cam.pos.y;
+        const double camWZ = cam.originZ + cam.pos.z;
+        // Centre the frame on the camera the first time: this keeps every
+        // float32 coordinate small even when the absolute world position is
+        // large. The structures and the camera move together, so the images
+        // do not change - only their precision does.
+        if (!g_rebaseSet) {
+            // start at the world origin: the structures and the camera are
+            // both absolute, which keeps the topology stable while walking
+            g_rebaseX = 0.0; g_rebaseY = 0.0; g_rebaseZ = 0.0;
+            g_rebaseSet = true;
+        }
+        const double dx = camWX - g_rebaseX, dy = camWY - g_rebaseY, dz = camWZ - g_rebaseZ;
+        if (std::fabs(dx) > kRebaseLimit || std::fabs(dy) > kRebaseLimit ||
+            std::fabs(dz) > kRebaseLimit) {
+            g_rebaseX = camWX; g_rebaseY = camWY; g_rebaseZ = camWZ;
+            for (auto& c : dev.cells) c.valid = false;   // the transforms changed
+            dev.structuresDirty = true;
+        }
+    }
+
+    // ---- the shader binding table slots of the cells
+    int slot = 0;
+    for (auto& c : dev.cells) c.slot = c.gas ? slot++ : -1;
+    const unsigned hitCount = (unsigned)slot + 1u;   // the last record is for the spheres
+
+    // ---- the clusters
+    const auto t1 = Clock::now();
+    for (auto& cl : dev.clusters)
+        if (cl.storage) { cudaFree((void*)cl.storage); cl.storage = 0; }
+    dev.clusters.clear();
+    std::map<uint64_t, int> clusterOf;
+    for (size_t i = 0; i < dev.cells.size(); ++i) {
+        Cell& c = dev.cells[i];
+        const int64_t clx = floorDiv(c.cx, kClusterCells);
+        const int64_t cly = floorDiv(c.cy, kClusterCells);
+        const int64_t clz = floorDiv(c.cz, kClusterCells);
+        const uint64_t key = cellKey(clx, cly, clz);
+        auto it = clusterOf.find(key);
+        if (it == clusterOf.end()) {
+            const int index = (int)dev.clusters.size();
+            Cluster cl;
+            cl.cx = clx; cl.cy = cly; cl.cz = clz;
+            dev.clusters.push_back(cl);
+            clusterOf[key] = index;
+            c.cluster = index;
+        } else {
+            c.cluster = it->second;
+        }
+    }
+    for (auto& cl : dev.clusters) cl.instances.clear();
+    for (size_t i = 0; i < dev.cells.size(); ++i) {
+        Cell& c = dev.cells[i];
+        if (!c.gas || c.slot < 0) continue;
+        OptixInstance inst = {};
+        inst.traversableHandle = c.gas;
+        inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+        inst.instanceId = (unsigned)i;
+        inst.sbtOffset = (unsigned)c.slot;
+        inst.visibilityMask = 0xFF;
+        setTranslation(inst, (double)c.ox - g_rebaseX, (double)c.oy - g_rebaseY,
+                       (double)c.oz - g_rebaseZ);
+        dev.clusters[c.cluster].instances.push_back(inst);
+    }
+    for (auto& cl : dev.clusters)
+        cl.ias = buildIas(cl.instances, &cl.storage, &dev.tlasInstances, false);
+    checkCuda("cluster ias build");
+    stats.iasMs = msSince(t1);
+
+    // ---- the top level
+    const auto t2 = Clock::now();
+    dev.tlasHost.clear();
+    {
+        for (size_t ci = 0; ci < dev.clusters.size(); ++ci) {
+            const Cluster& cl = dev.clusters[ci];
+            if (!cl.ias) continue;
+            OptixInstance inst = {};
+            inst.traversableHandle = cl.ias;
+            inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+            inst.instanceId = (unsigned)ci;
+            inst.sbtOffset = 0;             // the cell offsets live in the cluster level
+            inst.visibilityMask = 0xFF;
+            setTranslation(inst, (double)cl.cx * kClusterCells * kCellBlocks - g_rebaseX,
+                           (double)cl.cy * kClusterCells * kCellBlocks - g_rebaseY,
+                           (double)cl.cz * kClusterCells * kCellBlocks - g_rebaseZ);
+            dev.tlasHost.push_back(inst);
+        }
+    }
+    dev.tlas = buildIas(dev.tlasHost, &dev.tlasStorage, &dev.tlasInstances, false);
+    checkCuda("tlas build");
+    stats.tlasMs = msSince(t2);
+
+    // ---- the spheres: analytic primitives in their own gas
+    buildSphereGas(dev, gpu, (double)p.originChunkX * 8.0 - g_rebaseX,
+                    (double)p.originChunkY * 8.0 - g_rebaseY,
+                    (double)p.originChunkZ * 8.0 - g_rebaseZ);
+    checkCuda("sphere gas build");
+    if (dev.sphereGas) {
+        OptixInstance inst = {};
+        inst.traversableHandle = dev.sphereGas;
+        inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+        inst.instanceId = 0u;
+        inst.sbtOffset = hitCount - 1u;     // the sphere record is the last one
+        inst.visibilityMask = 0xFF;
+        setTranslation(inst, 0, 0, 0);
+        dev.tlasHost.push_back(inst);
+        dev.tlas = buildIas(dev.tlasHost, &dev.tlasStorage, &dev.tlasInstances, false);
+        checkCuda("tlas build with the spheres");
+    }
+
+    // ---- the shader binding table
+    {
+        dev.hitRecords.assign(hitCount * sizeof(VoxelSbtRecord), 0);
+        VoxelSbtRecord* records = (VoxelSbtRecord*)dev.hitRecords.data();
+        for (size_t i = 0; i < dev.cells.size(); ++i) {
+            Cell& c = dev.cells[i];
+            if (c.slot < 0) continue;
+            VoxelSbtRecord& rec = records[c.slot];
+            memset(&rec, 0, sizeof(rec));
+            optixSbtRecordPackHeader(g.hit, &rec);
+            rec.data = { (const float3*)c.mesh.verts, (const float2*)c.mesh.uvs,
+                         (const uint32_t*)c.mesh.idx, (const uint8_t*)c.mesh.mat,
+                         (const uint32_t*)c.mesh.nrm };
+        }
+        VoxelSbtRecord& sphereRec = records[hitCount - 1];
+        memset(&sphereRec, 0, sizeof(sphereRec));
+        optixSbtRecordPackHeader(g.hitSphere, &sphereRec);
+
+        if (!dev.dRaygen) {
+            VoxelSbtRecord rg = {}, ms = {};
+            optixSbtRecordPackHeader(g.raygen, &rg);
+            optixSbtRecordPackHeader(g.miss, &ms);
+            CUDA_CHECK(cudaMalloc((void**)&dev.dRaygen, sizeof(rg)));
+            CUDA_CHECK(cudaMalloc((void**)&dev.dMiss, sizeof(ms)));
+            CUDA_CHECK(cudaMemcpy((void*)dev.dRaygen, &rg, sizeof(rg), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy((void*)dev.dMiss, &ms, sizeof(ms), cudaMemcpyHostToDevice));
+        }
+        if (!dev.dHit) CUDA_CHECK(cudaMalloc((void**)&dev.dHit, dev.hitRecords.size()));
+        CUDA_CHECK(cudaMemcpy((void*)dev.dHit, dev.hitRecords.data(),
+                              dev.hitRecords.size(), cudaMemcpyHostToDevice));
+        dev.sbt = {};
+        dev.sbt.raygenRecord = dev.dRaygen;
+        dev.sbt.missRecordBase = dev.dMiss;
+        dev.sbt.missRecordStrideInBytes = sizeof(VoxelSbtRecord);
+        dev.sbt.missRecordCount = 1;
+        dev.sbt.hitgroupRecordBase = dev.dHit;
+        dev.sbt.hitgroupRecordStrideInBytes = sizeof(VoxelSbtRecord);
+        dev.sbt.hitgroupRecordCount = hitCount;
+    }
+
+    stats.cells = 0;
+    stats.clusters = 0;
+    stats.triangles = 0;
+    stats.vertices = 0;
+    for (const auto& c : dev.cells) {
+        if (!c.gas) continue;
+        ++stats.cells;
+        stats.triangles += (int)(c.mesh.idxCount / 3);
+        stats.vertices += (int)c.mesh.vertCount;
+    }
+    for (const auto& cl : dev.clusters) if (cl.ias) ++stats.clusters;
+    stats.totalMs = msSince(t0);
+    g_stats = stats;
+    dev.structuresDirty = false;
+    return true;
+}
+
+bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
+                float3* albedo, float3* normal, float* depth, cudaStream_t stream) {
+    if (!g.ok || !g.pipeline) return false;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    if ((int)g_devices.size() <= device) return false;
+    Device& dev = g_devices[device];
+    if (!dev.tlas) return false;
+
+    // the camera moves from window local to world coordinates, and from
+    // there relative to the floating origin
+    CamParams c = cam;
+    c.pos = cam.pos + f3(cam.originX, cam.originY, cam.originZ) -
+            f3((float)g_rebaseX, (float)g_rebaseY, (float)g_rebaseZ);
+
+    RtParams p{};
+    p.cam = c;
+    p.world = world;
+    p.accum = accum; p.albedo = albedo; p.normal = normal; p.depth = depth;
+    p.handle = (uint64_t)dev.tlas;
+    p.spheres = (const SphereObj*)dev.sphereData;
+    p.numSpheres = dev.sphereCount;
+    p.world.spheres = p.spheres;
+    p.world.numSpheres = (int)dev.sphereCount;
+    CUDA_CHECK(cudaMemcpyAsync((void*)g.dParams, &p, sizeof(p), cudaMemcpyHostToDevice, stream));
+    OPTIX_CHECK(optixLaunch(g.pipeline, stream, g.dParams, sizeof(p), &dev.sbt,
+                             (unsigned)cam.width, (unsigned)cam.tileH, 1));
+    return true;
+}
+
+void rt3_shutdown() {
+    for (auto& dev : g_devices) {
+        for (auto& c : dev.cells) {
+            rt3_mesh_release(c.mesh);
+            if (c.storage) cudaFree((void*)c.storage);
+        }
+        for (auto& cl : dev.clusters) if (cl.storage) cudaFree((void*)cl.storage);
+        if (dev.tlasStorage) cudaFree((void*)dev.tlasStorage);
+        if (dev.tlasInstances) cudaFree((void*)dev.tlasInstances);
+        if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
+        if (dev.sphereData) cudaFree((void*)dev.sphereData);
+        if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
+        if (dev.dRaygen) cudaFree((void*)dev.dRaygen);
+        if (dev.dMiss) cudaFree((void*)dev.dMiss);
+        if (dev.dHit) cudaFree((void*)dev.dHit);
+    }
+    g_devices.clear();
+    if (g.dParams) cudaFree((void*)g.dParams);
+    if (g.dTemp) cudaFree((void*)g.dTemp);
+    if (g.pipeline) optixPipelineDestroy(g.pipeline);
+    if (g.hitSphere) optixProgramGroupDestroy(g.hitSphere);
+    if (g.hit) optixProgramGroupDestroy(g.hit);
+    if (g.miss) optixProgramGroupDestroy(g.miss);
+    if (g.raygen) optixProgramGroupDestroy(g.raygen);
+    if (g.module) optixModuleDestroy(g.module);
+    if (g.ctx) optixDeviceContextDestroy(g.ctx);
+    g = Runtime{};
+    g_plan = Plan{};
+    g_rebaseSet = false;
+    g_stats = Rt3Stats{};
+}
+
+const Rt3Stats& rt3_stats() { return g_stats; }

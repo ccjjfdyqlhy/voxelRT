@@ -3,6 +3,7 @@
 // 8x8x8 small-block grids, plus analytic spheres.
 
 #include "renderer.h"
+#include "rt3/rt3_backend.h"
 #include <cstdio>
 #include <algorithm>
 #include <vector>
@@ -435,7 +436,9 @@ uint64_t rt_world_epoch() { return g_worldEpoch; }
 int g_backend = RT_BACKEND_DDA; // software DDA path by default
 
 int rt_set_backend(int backend) {
-    g_backend = (backend == RT_BACKEND_OPTIX) ? RT_BACKEND_OPTIX : RT_BACKEND_DDA;
+    g_backend = (backend == RT_BACKEND_OPTIX) ? RT_BACKEND_OPTIX
+             : (backend == RT_BACKEND_RT3)   ? RT_BACKEND_RT3
+             : RT_BACKEND_DDA;
     return g_backend;
 }
 int rt_backend() { return g_backend; }
@@ -485,6 +488,7 @@ bool rt_resize(int w,int h) {
 void rt_shutdown() {
     rt_wait();rt_gl_unregister_buffers();
     if(g_backend==RT_BACKEND_OPTIX){cudaSetDevice(g_devs[0].id);rt_optix_shutdown();}
+    if(g_backend==RT_BACKEND_RT3){cudaSetDevice(g_devs[0].id);rt3_shutdown();}
     for(int i=0;i<2;++i) {
         auto& d=g_devs[i];devFreeFrame(d);devFreeWorld(d);
         if(d.stream){cudaSetDevice(d.id);cudaStreamDestroy(d.stream);}
@@ -796,6 +800,8 @@ void rt_render(const CamParams& cam) {
         CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;updateCloudCache(d,c);WorldGPU w=deviceWorld(d,c);
         if(g_backend==RT_BACKEND_OPTIX) {
             if(!rt_optix_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
+        } else if(g_backend==RT_BACKEND_RT3) {
+            if(!rt3_sync_device(w,c)||!rt3_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"RT3 launch failed\n");std::abort();}
         } else {
             dim3 block=c.reference?dim3(16,16):dim3(32,4),grid((g_w+block.x-1)/block.x,(d.tileH+block.y-1)/block.y);
             renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);

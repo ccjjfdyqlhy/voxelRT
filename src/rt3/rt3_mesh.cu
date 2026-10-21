@@ -163,7 +163,7 @@ __global__ void rt3_mesh_offsets(const unsigned* counts, unsigned chunkCount,
 
 __global__ void rt3_mesh_emit(const Rt3MeshWorld w, const int* chunkList,
                                const Rect* rects, const unsigned* counts,
-                               const unsigned* chunkVertBase,
+                               const unsigned* chunkVertBase, const float3* chunkOrigins,
                                float3* verts, float2* uvs, unsigned* idx,
                                uint8_t* mat, unsigned* nrm) {
     __shared__ unsigned sliceBase[kSlices + 1];
@@ -212,8 +212,11 @@ __global__ void rt3_mesh_emit(const Rt3MeshWorld w, const int* chunkList,
         }
 
         const unsigned b = base + i * 4u;
+        const float3 origin = chunkOrigins ? chunkOrigins[chunk]
+                                           : make_float3(0.f, 0.f, 0.f);
         for (int k = 0; k < 4; ++k) {
-            verts[b + k] = c[k];
+            verts[b + k] = make_float3(c[k].x + origin.x, c[k].y + origin.y,
+                                        c[k].z + origin.z);
             if (axis == 0) uvs[b + k] = make_float2(c[k].z, 1.f - c[k].y);
             else if (axis == 1) uvs[b + k] = make_float2(c[k].x, c[k].z);
             else uvs[b + k] = make_float2(c[k].x, 1.f - c[k].y);
@@ -232,8 +235,9 @@ __global__ void rt3_mesh_emit(const Rt3MeshWorld w, const int* chunkList,
 CUdeviceptr g_rects = 0;
 CUdeviceptr g_counts = 0;
 CUdeviceptr g_chunkList = 0;
+CUdeviceptr g_chunkOrigins = 0;
 CUdeviceptr g_total = 0;
-unsigned g_rectsCap = 0, g_countsCap = 0, g_listCap = 0;
+unsigned g_rectsCap = 0, g_countsCap = 0, g_listCap = 0, g_originsCap = 0;
 
 bool ensureScratch(unsigned chunkCap) {
     const size_t rectBytes = (size_t)chunkCap * kSlices * kMaxRects * sizeof(Rect);
@@ -249,6 +253,13 @@ bool ensureScratch(unsigned chunkCap) {
         if (cudaMalloc((void**)&g_counts, (size_t)chunkCap * kSlices * sizeof(unsigned)) != cudaSuccess)
             return false;
         g_countsCap = chunkCap;
+    }
+    if (chunkCap > g_originsCap) {
+        if (g_chunkOrigins) cudaFree((void*)g_chunkOrigins);
+        g_chunkOrigins = 0;
+        if (cudaMalloc((void**)&g_chunkOrigins, (size_t)chunkCap * sizeof(float3)) != cudaSuccess)
+            return false;
+        g_originsCap = chunkCap;
     }
     if (!g_total) {
         if (cudaMalloc((void**)&g_total, sizeof(unsigned)) != cudaSuccess) return false;
@@ -306,8 +317,17 @@ void rt3_mesh_release(Rt3MeshBuffers& b) {
 }
 
 bool rt3_mesh_run(const Rt3MeshWorld& world, const int* chunkListHost,
-                  unsigned chunkCount, Rt3MeshBuffers& out) {
+                  unsigned chunkCount, Rt3MeshBuffers& out,
+                  const float3* chunkOrigins, unsigned* outNeededVerts,
+                  unsigned* outNeededIdx) {
+    if (outNeededVerts) *outNeededVerts = 0;
+    if (outNeededIdx) *outNeededIdx = 0;
     if (chunkCount == 0) return true;
+    if (!out.verts || !out.uvs || !out.idx || !out.mat || !out.nrm ||
+        !out.chunkVertBase || !out.chunkTriBase) {
+        fprintf(stderr, "rt3_mesh: the output buffers are not reserved\n");
+        return false;
+    }
     if (chunkCount > kMaxChunks) {
         fprintf(stderr, "rt3_mesh: %u chunks exceeds the batch limit of %d\n",
                 chunkCount, kMaxChunks);
@@ -319,6 +339,11 @@ bool rt3_mesh_run(const Rt3MeshWorld& world, const int* chunkListHost,
     if (cudaMemcpy((void*)g_chunkList, chunkListHost,
                    (size_t)chunkCount * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess)
         return false;
+    if (chunkOrigins) {
+        if (cudaMemcpy((void*)g_chunkOrigins, chunkOrigins,
+                       (size_t)chunkCount * sizeof(float3), cudaMemcpyHostToDevice) != cudaSuccess)
+            return false;
+    }
 
     rt3_mesh_rects<<<chunkCount, kSlices>>>(world, (const int*)g_chunkList,
                                             (Rect*)g_rects, (unsigned*)g_counts);
@@ -335,14 +360,17 @@ bool rt3_mesh_run(const Rt3MeshWorld& world, const int* chunkListHost,
     const unsigned needVerts = (totalRects - baseRects) * 4u;
     const unsigned needIdx = (totalRects - baseRects) * 6u;
     if (needVerts > out.vertCap || needIdx > out.idxCap) {
-        fprintf(stderr, "rt3_mesh: output too small (%u verts, %u indices needed, "
-                        "%u/%u reserved)\n", needVerts, needIdx, out.vertCap, out.idxCap);
+        // the caller grows the buffer and retries
+        if (outNeededVerts) *outNeededVerts = needVerts;
+        if (outNeededIdx) *outNeededIdx = needIdx;
         return false;
     }
 
     rt3_mesh_emit<<<chunkCount, kSlices>>>(world, (const int*)g_chunkList,
                                            (const Rect*)g_rects, (const unsigned*)g_counts,
                                            (const unsigned*)out.chunkVertBase,
+                                           chunkOrigins ? (const float3*)g_chunkOrigins
+                                                        : nullptr,
                                            (float3*)out.verts, (float2*)out.uvs,
                                            (unsigned*)out.idx, (uint8_t*)out.mat,
                                            (unsigned*)out.nrm);

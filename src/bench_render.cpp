@@ -1,5 +1,7 @@
 // Reproducible offline workloads. Run from a scratch directory: no save writes.
 #include "renderer.h"
+#include "rt3/rt3_backend.h"
+#include "mesh.h"
 #include "world.h"
 #include "terrain.h"
 #include <algorithm>
@@ -16,22 +18,22 @@ static void ppm(const char* path,const unsigned char* p,int w,int h) {
     for(int i=0;i<w*h;++i)fwrite(p+i*4,1,3,f);fclose(f);
 }
 int main(int argc,char** argv) {
-    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0;
+    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0;
     const char* workload="demo";const char* image=nullptr;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --scene demo|sky|terrain|far --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
         else if(!strcmp(key,"--spp"))spp=atoi(v);else if(!strcmp(key,"--gi"))gi=atoi(v);
         else if(!strcmp(key,"--cloud-cache"))cache=atoi(v);else if(!strcmp(key,"--history"))history=atoi(v);
         else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
-        else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
+        else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--rt3"))rt3=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
         else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
         else if(!strcmp(key,"--image"))image=v;else {fprintf(stderr,"unknown option %s\n",key);return 2;}
     }
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
-    rt_set_backend(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA);rt_apply_gpu_config(gpu,.7f);
+    rt_set_backend(rt3?RT_BACKEND_RT3:(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA));rt_apply_gpu_config(gpu,.7f);
     if(!rt_init(width,height))return 1;rt_set_trace_dist(192);
     World w;w.init();w.setWindowChunks(!strcmp(workload,"far")?16:48);
     CamParams c{};c.pos=f3(64,9,88);float3 target=f3(52,1,40);
@@ -60,7 +62,14 @@ int main(int argc,char** argv) {
     for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
     for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
     std::sort(times.begin(),times.end());double sum=0;for(auto ms:times)sum+=ms;
-    printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d cache=%d history=%d lod=%d reference=%d median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":"dda",rt_gpu_mode(),width,height,spp,gi,cache,history,lod,reference,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
+    printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d cache=%d history=%d lod=%d reference=%d median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":(rt_backend()==RT_BACKEND_RT3?"rt3":"dda"),rt_gpu_mode(),width,height,spp,gi,cache,history,lod,reference,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
+    if(rt_backend()==RT_BACKEND_RT3) {
+        const Rt3Stats& st=rt3_stats();
+        printf("rt3_cells=%d rt3_clusters=%d rt3_tris=%d rt3_verts=%d rt3_rebuilt=%d "
+               "rt3_mesh_ms=%.3f rt3_gas_ms=%.3f rt3_ias_ms=%.3f rt3_tlas_ms=%.3f rt3_total_ms=%.3f\n",
+               st.cells,st.clusters,st.triangles,st.vertices,st.rebuiltCells,
+               st.meshMs,st.gasMs,st.iasMs,st.tlasMs,st.totalMs);
+    }
     if(image)ppm(image,rt_pixels(),width,height);
     if(golden&&image) {
         c.spp=64;c.reproject=0;c.cloudCache=0;c.resetHistory=1;c.blend=1;rt_render(c);

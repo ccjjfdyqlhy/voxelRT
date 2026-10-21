@@ -1,6 +1,7 @@
 #include "world.h"
 #include "savegame.h"
 #include "terrain.h"
+#include "rt3/rt3_backend.h"
 #include <cmath>
 #include <cstring>
 #include <algorithm>
@@ -608,6 +609,12 @@ void World::syncGPU() {
             rt_upload_updates(m_pendingChunks.data(),(int)m_pendingChunks.size(),winLarge.data(),winSubdiv.data(),winMeta.data(),m_pendingSlots.data(),(int)m_pendingSlots.size(),winPool.data());
             m_lastUploadedChunks=m_pendingChunks.size();
         }
+    }
+    if(rt_backend()==RT_BACKEND_RT3) {
+        // the RT3 backend reads the voxel mirror on the device, so the plan
+        // is made after the upload
+        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);uniqueIndices(m_pendingMesh);}
+        rt3_sync_world(*this);
     }
     if(m_spheresDirty||m_fullUpload) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
