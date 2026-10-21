@@ -443,6 +443,35 @@ int rt_set_backend(int backend) {
 }
 int rt_backend() { return g_backend; }
 
+// Switch the renderer backend at runtime. Mirrors rt_apply_gpu_config: the
+// old backend is shut down, the devices are reconfigured (which bumps
+// rt_world_epoch, so the caller re-uploads the world) and the new backend is
+// initialised. Returns the backend actually in use.
+int rt_apply_backend(int backend) {
+    if (backend != RT_BACKEND_DDA && backend != RT_BACKEND_OPTIX &&
+        backend != RT_BACKEND_RT3)
+        backend = RT_BACKEND_DDA;
+    if (g_hostfb && g_backend != backend) {
+        rt_wait();
+        rt_gl_unregister_buffers();
+        cudaSetDevice(g_devs[0].id);
+        if (g_backend == RT_BACKEND_OPTIX) rt_optix_shutdown();
+        if (g_backend == RT_BACKEND_RT3) rt3_shutdown();
+        g_backend = backend;
+        configureDevices();
+        cudaSetDevice(g_devs[0].id);
+        if (backend == RT_BACKEND_OPTIX) {
+            if (!rt_optix_init(g_w, g_h)) {
+                rt_optix_shutdown();
+                g_backend = RT_BACKEND_DDA;
+            }
+        }
+    } else {
+        g_backend = backend;
+    }
+    return g_backend;
+}
+
 int rt_apply_gpu_config(int mode,float split) {
     split=std::max(.25f,std::min(.75f,split));
     int old=g_gpuModeEff;float oldSplit=g_gpuSplit;

@@ -7,6 +7,7 @@
 #include <GL/gl.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -321,6 +322,23 @@ int opY() { return (g_winH - OP_H) / 2; }
 int opContentX() { return opX() + OP_SIDE + 24; }
 int opContentW() { return OP_W - OP_SIDE - 48; }
 
+// ---- options content scrolling -------------------------------------------
+// The panel keeps a fixed size; the tab content scrolls inside it. The wheel
+// moves a target offset and the drawn offset eases towards it every frame,
+// which gives the smooth (inertial-looking) motion.
+float g_optScroll = 0.f;       // pixels actually applied this frame
+float g_optScrollTarget = 0.f; // where the wheel wants to be
+float g_optScrollMax = 0.f;    // content height - viewport height
+int   g_optScrollDrag = -1;    // dragging the scrollbar: 0 none, 1 active
+
+int   opScroll() { return (int)lroundf(g_optScroll); }
+// content rows are laid out from the top of the viewport and shifted up by
+// the scroll amount
+int   opRowY(int fromTop) { return opY() + OP_H - 96 - fromTop + opScroll(); }
+int   opViewTop() { return opY() + OP_H - 96; }              // first row top (20px headroom)
+int   opViewBottom() { return opY() + 56; }                  // above the Back button
+int   opViewH() { return opViewTop() - opViewBottom(); }
+
 // scenes panel
 constexpr int SC_W = 780, SC_H = 560, SC_ROW_H = 38, SC_MAX_ROWS = 9;
 int scX() { return (g_winW - SC_W) / 2; }
@@ -334,16 +352,26 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
     x = scX() + 470; y = scNewY(); w = 140; h = 32;
 }
 
-// graphics sliders (display & appearance; the render-window size stays here,
-// pipeline options like the GPU trace distance live in the renderer tab)
+// graphics rows: eight sliders followed by two cycling options. All rows
+// share one vertical pitch so the tab stays tidy, and the whole block
+// scrolls inside the panel.
 constexpr int SLIDERS = 8;
+constexpr int G_CYCLES = 3;
+constexpr int G_ROWS = SLIDERS + G_CYCLES;
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
+constexpr int CY_W = 360, CY_H = 26;
+
+int  g_cycRect[G_CYCLES][4];   // recorded while drawing, used by clicks
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
-    y = opY() + OP_H - 64 - i * SL_ROW;
+    y = opRowY(12 + i * SL_ROW);
 }
 void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX(); y = opY() + OP_H - 92 - i * SL_ROW; w = SL_W; h = SL_H;
+    x = opContentX(); y = opRowY(12 + i * SL_ROW) - 28; w = SL_W; h = SL_H;
+}
+// the two cycling rows sit below the sliders
+void cycleRowRect(int i, int& x, int& y, int& w, int& h) {
+    x = opContentX(); y = opRowY(12 + (SLIDERS + i) * SL_ROW) - 12; w = CY_W; h = CY_H;
 }
 
 // keybind rows (ACT_FLY is hidden: fly is toggled by double-tapping jump)
@@ -355,7 +383,7 @@ int keybindRows(int* rows) {
 }
 constexpr int KB_ROW = 32, KB_BTN_W = 170, KB_BTN_H = 24;
 void keybindRowRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX(); y = opY() + OP_H - 70 - i * KB_ROW; w = opContentW(); h = KB_ROW;
+    x = opContentX(); y = opRowY(6 + i * KB_ROW); w = opContentW(); h = KB_ROW;
 }
 
 // ---------------------------------------------------------------- sliders
@@ -399,6 +427,92 @@ void sliderApplyMouse(int i, int mouseX) {
     if (*p != v) { *p = v; config_save(); }  // dynamic save on change
 }
 
+// ---- cycling option rows ------------------------------------------------
+// Two-state (here: multi-state) options drawn as a bordered box with the
+// value in the middle and arrows on both halves: clicking the left half
+// steps back, the right half steps forward.
+struct CycleDef { const char* label; const char* tip; };
+
+const CycleDef CYCLE_DEFS[G_CYCLES] = {
+    { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can)" },
+    { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
+    { "RENDER ENGINE", "Renderer backend: CUDA DDA, OptiX (per chunk) or RT3 (cells). Takes effect on restart" },
+};
+
+int cycleCount(int i) { return i == 0 ? kMaxFpsCount : 2; }
+
+int cycleValue(int i) {
+    if (i == 0) {
+        // index of the current cap in the preset list (0 = unlimited)
+        for (int k = 0; k < kMaxFpsCount; ++k)
+            if (kMaxFpsOptions[k] == g_cfg.maxFps) return k;
+        return 0;
+    }
+    if (i == 1) return g_cfg.vsync ? 1 : 0;
+    return g_cfg.renderBackend;
+}
+
+const char* cycleLabel(int i, int v) {
+    static char buf[32];
+    if (i == 0)
+        return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
+    if (i == 1) return v ? "ON" : "OFF";
+    switch (v) {
+        case 0:  return "CUDA DDA";
+        case 1:  return "OPTIX";
+        default: return "RT3";
+    }
+}
+
+void cycleApply(int i, int dir) {
+    if (i == 0) {
+        g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
+    } else if (i == 1) {
+        g_cfg.vsync = g_cfg.vsync ? 0 : 1;
+    } else {
+        int v = g_cfg.renderBackend + (dir > 0 ? 1 : -1);
+        if (v < 0) v = 2;
+        if (v > 2) v = 0;
+        g_cfg.renderBackend = v;
+    }
+    config_save();
+}
+
+void cycleDraw(int i) {
+    const CycleDef& d = CYCLE_DEFS[i];
+    int x, y, w, h;
+    cycleRowRect(i, x, y, w, h);
+    g_cycRect[i][0] = x; g_cycRect[i][1] = y;
+    g_cycRect[i][2] = w; g_cycRect[i][3] = h;
+    const bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(d.tip);
+
+    float lx = (float)opContentX();
+    float ly = (float)(y + (h - LP_EM) / 2);
+    glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+    drawText(lx, ly, 1.0f, d.label);
+
+    // the value box
+    rect((float)x, (float)y, (float)w, (float)h, 0.08f, 0.08f, 0.10f, 0.9f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
+               hover ? 0.80f : 0.60f, hover ? 0.85f : 0.60f, 0.90f, 1.f);
+    const int v = cycleValue(i);
+    const char* txt = cycleLabel(i, v);
+    const bool leftHover  = hover && (g_mx < x + w / 2);
+    const bool rightHover = hover && (g_mx >= x + w / 2);
+    glColor4f(1.f, 1.f, 1.f, leftHover ? 1.f : 0.55f);
+    drawText((float)x + 10.f, ly, 1.0f, "<");
+    glColor4f(1.f, 1.f, 1.f, rightHover ? 1.f : 0.55f);
+    drawText((float)(x + w - 10 - textW(">", 1.0f)), ly, 1.0f, ">");
+    glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+    const float tw = (float)textW(txt, 1.0f);
+    drawText((float)x + (w - tw) * 0.5f, ly, 1.0f, txt);
+    if (i == 2) { // the engine only changes on the next start
+        glColor4f(0.70f, 0.70f, 0.75f, 1.f);
+        drawText((float)(x + w - 84), ly, 1.0f, "(restart)");
+    }
+}
+
 void sliderDraw(int i) {
     const SliderDef& d = SLIDER_DEFS[i];
     float v = *sliderValuePtr(i);
@@ -432,7 +546,7 @@ void sliderDraw(int i) {
 // 19 rows (0..18); the panel is tall enough that the last row stays above
 // the tooltip line at opY()+20.
 constexpr int RN_ROW = 30;
-int rnRowY(int i) { return opY() + OP_H - 70 - i * RN_ROW; }
+int rnRowY(int i) { return opRowY(6 + i * RN_ROW); }
 constexpr int RN_LBL_W = 150;
 constexpr int RN_CTRL_W = 320;
 constexpr int RN_CTRL_H = 24;
@@ -786,7 +900,7 @@ void infraTabDraw() {
     int mode = rt_gpu_mode();
     float x = (float)opContentX();
     float w = (float)opContentW();
-    float y = (float)(opY() + OP_H - 76); // baseline cursor, walks downward
+    float y = (float)opRowY(0); // baseline cursor, walks downward
     char buf[160], bTot[24], bUsed[24];
     g_ifSplitShown = false;
 
@@ -1101,6 +1215,9 @@ void scenesClick(int x, int y) {
 
 } // namespace
 
+// defined with the drawing code (outside the anonymous namespace)
+int optContentHeight();
+
 // ---------------------------------------------------------------- public API
 void uiInit(int winW, int winH) {
     g_winW = winW; g_winH = winH;
@@ -1134,6 +1251,17 @@ const char* uiSelectedLabel() {
 }
 
 bool uiMenuOpen() { return g_catalog; }
+void uiOptionsScroll(int dir) {
+    const float step = 64.f; // one wheel notch
+    // measure the content here as well: the first wheel event can arrive
+    // before uiDraw has computed the limits
+    const float maxScroll = (float)(optContentHeight() - opViewH());
+    g_optScrollMax = maxScroll > 0.f ? maxScroll : 0.f;
+    g_optScrollTarget += (dir > 0 ? -step : step);
+    if (g_optScrollTarget < 0.f) g_optScrollTarget = 0.f;
+    if (g_optScrollTarget > g_optScrollMax) g_optScrollTarget = g_optScrollMax;
+}
+
 void uiSetMenuOpen(bool open) { g_catalog = open; g_catScroll = 0; }
 
 void uiCatalogScroll(int dir) {
@@ -1147,6 +1275,13 @@ bool uiPauseOpen()   { return g_screen == SCR_PAUSE; }
 bool uiOptionsOpen() { return g_screen == SCR_OPTIONS; }
 void uiOpenPause()   { g_screen = SCR_PAUSE; }
 void uiResume()      { g_screen = SCR_GAME; g_bindWait = -1; g_dragSlider = -1; }
+void uiOptionsTab(int tab) {
+    if (tab < 0) tab = 0;
+    if (tab > 4) tab = 4;
+    g_optTab = tab;
+    g_optScroll = g_optScrollTarget = 0.f;
+}
+
 void uiShowOptions() { g_screen = SCR_OPTIONS; }
 void uiBackToPause() { g_screen = g_optionsFrom; g_bindWait = -1;
                        g_dragSlider = -1; g_ddOpen = -1; }
@@ -1429,6 +1564,13 @@ void uiClick(int x, int yTop) {
                     return;
                 }
             }
+            for (int i = 0; i < G_CYCLES; ++i) {
+                const int* r = g_cycRect[i];
+                if (inRect(x, y, r[0], r[1], r[2], r[3])) {
+                    cycleApply(i, (x < r[0] + r[2] / 2) ? -1 : 1);
+                    return;
+                }
+            }
         } else if (g_optTab == TAB_OVERLAY) {
             int bx, by, bw, bh;
             for (int k = 0; k < 8; ++k) {
@@ -1481,6 +1623,68 @@ void uiClick(int x, int yTop) {
 }
 
 // ---------------------------------------------------------------- draw
+// ---------------------------------------------------------------- options scroll
+// Content height of the active tab, in pixels (rows laid out from opRowY(0)).
+int optContentHeight() {
+    switch (g_optTab) {
+        case TAB_GRAPHICS: return 12 + G_ROWS * SL_ROW + 16;
+        case TAB_RENDERER: return 12 + 19 * RN_ROW + 16;
+        case TAB_OVERLAY:  return 12 + 19 * RN_ROW + 16;
+        case TAB_INFRA:    return 12 + (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
+        default: {
+            int rows[ACT_COUNT];
+            return 12 + keybindRows(rows) * KB_ROW + 16;
+        }
+    }
+}
+
+// Ease the drawn offset towards the wheel target. Called once per frame.
+void optScrollStep() {
+    g_optScrollMax = (float)(optContentHeight() - opViewH());
+    if (g_optScrollMax < 0.f) g_optScrollMax = 0.f;
+    if (g_optScrollTarget > g_optScrollMax) g_optScrollTarget = g_optScrollMax;
+    if (g_optScrollTarget < 0.f) g_optScrollTarget = 0.f;
+    // Frame-rate independent easing: the same feel at 24 or 144 fps. tau is
+    // the time constant; ~40 ms settles in about 3 frames at 60 fps.
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    float dt = std::chrono::duration<float>(now - last).count();
+    last = now;
+    if (dt <= 0.f || dt > 0.25f) dt = 1.f / 60.f;
+    const float tau = 0.040f;
+    const float k = 1.f - expf(-dt / tau);
+    g_optScroll += (g_optScrollTarget - g_optScroll) * k;
+    if (fabsf(g_optScrollTarget - g_optScroll) < 0.35f) g_optScroll = g_optScrollTarget;
+}
+
+// Clip the tab content to the viewport so rows never spill over the panel
+// border, the sidebar or the Back button.
+void optContentClipBegin() {
+    glEnable(GL_SCISSOR_TEST);
+    const int x = opContentX();
+    const int y = opViewBottom();
+    const int w = opContentW();
+    const int h = opViewH();
+    glScissor(x, y, w, h);
+}
+void optContentClipEnd() { glDisable(GL_SCISSOR_TEST); }
+
+// Scrollbar on the right edge of the content area: track + thumb + arrows.
+void optScrollbarDraw() {
+    if (g_optScrollMax <= 0.5f) return;
+    const float x = (float)(opX() + OP_W - 18);
+    const float top = (float)opViewTop();
+    const float bot = (float)opViewBottom();
+    const float h = top - bot;
+    rect(x, bot, 6.f, h, 1.f, 1.f, 1.f, 0.06f);
+    const float vis = (float)opViewH() / (float)(opViewH() + g_optScrollMax);
+    float th = h * vis;
+    if (th < 24.f) th = 24.f;
+    const float t = g_optScrollMax > 0.f ? g_optScroll / g_optScrollMax : 0.f;
+    const float ty = top - th - t * (h - th);
+    rect(x, ty, 6.f, th, 0.62f, 0.68f, 0.78f, 0.95f);
+}
+
 void uiDraw() {
     ++g_uiTick;
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
@@ -1600,6 +1804,9 @@ void uiDraw() {
     // ================= options screen
     if (g_screen == SCR_OPTIONS) {
         g_tooltip[0] = 0; // rebuilt from hover every frame
+        optScrollStep();
+        for (int i = 0; i < G_CYCLES; ++i)
+            for (int k = 0; k < 4; ++k) g_cycRect[i][k] = -1;
         rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
         rect((float)opX(), (float)opY(), OP_W, OP_H, 0.05f, 0.05f, 0.08f, 0.92f);
         borderRect((float)opX(), (float)opY(), OP_W, OP_H, 2.f,
@@ -1625,9 +1832,11 @@ void uiDraw() {
         button(opX() + 12.f, opY() + 12.f, 120, 34, "Back", g_mx, g_my, 1.0f);
 
         const char* defaultTip = "";
+        optContentClipBegin();
         if (g_optTab == TAB_GRAPHICS) {
             for (int i = 0; i < SLIDERS; ++i) sliderDraw(i);
-            defaultTip = "Changes are saved instantly";
+            for (int i = 0; i < G_CYCLES; ++i) cycleDraw(i);
+            defaultTip = "Changes are saved instantly  -  wheel scrolls";
         } else if (g_optTab == TAB_RENDERER) {
             rendererTabDraw();
             defaultTip = "Preset switches to CUSTOM when you adjust options";
@@ -1668,7 +1877,8 @@ void uiDraw() {
             }
             if (g_bindWait >= 0) defaultTip = "Press a key  (Esc cancel)";
         }
-
+        optContentClipEnd();
+        optScrollbarDraw();
         // tooltip / hint line (replaces the old per-tab footers)
         glColor4f(0.85f, 0.85f, 0.60f, 1.f);
         drawText((float)opContentX(), opY() + 20.f, 1.0f,

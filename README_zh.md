@@ -103,6 +103,21 @@ VOXELRT_BACKUP_SAVES=1 ./tools/deploy.sh /path/to/runtime
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
+## 帧率与渲染引擎
+
+`OPTIONS → GRAPHICS` 新增两组的选项（设置即时保存）：
+
+- **MAX FPS** — 帧率上限，`UNLIMITED`（默认，不限速）或 300 / 240 / 180 /
+  144 / 120 / 90 / 75 / 60 / 50 / 45 / 40 / 36 / 30 / 27 / 24。点击选项框的
+  左半边减小、右半边增大。默认关闭垂直同步，因此帧率由游戏自己控制——
+  若开启 **VSYNC**，则改为跟随显示器刷新率（60 Hz 屏上若单帧略超时会被
+  锁到 30，这正是默认关闭它的原因）。
+- **RENDER ENGINE** — 渲染后端：`CUDA DDA`（默认，软件逐格遍历）、
+  `OPTIX`（每 chunk 的硬件光追）、`RT3`（cell GAS → cluster IAS → TLAS
+  的新拓扑）。**下次启动生效**。
+
+设置页内容超出面板时可用滚轮平滑滚动，右侧有滚动条指示位置。
+
 ## 远景与性能选项
 
 默认保留当前精细窗口，距相机约 12 chunk 后采用 2/4 格代理；窗口外的

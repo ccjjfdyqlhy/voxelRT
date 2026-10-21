@@ -73,6 +73,9 @@ struct Config {
     int historyReprojection;
     int cloudCache;         // optional angular cloud cache
     float timeSpeed;        // day/night cycle speed multiplier
+    int   maxFps;           // frame cap: 0 = unlimited, else 24..300
+    int   vsync;            // 0 = off (frame pacer owns timing), 1 = on
+    int   renderBackend;    // 0 = CUDA DDA, 1 = OptiX per chunk, 2 = RT3 cells
     // ---- Overlay (screen-space crosshair + world-space outlines/previews)
     int   crosshairEnabled;    // 0/1 draw the center crosshair
     float crosshairSize;       // crosshair pixel size
@@ -120,7 +123,13 @@ struct Config {
 //   shadows_enabled, gi_enabled, ao_enabled, cloud_quality, cloud_density,
 //   wind_speed, tonemap_curve, denoise_strength, denoise_radius, rng_seed,
 //   max_accum_frames, render_temporal, render_denoise, render_burst,
-//   render_freeze, gpu_mode, gpu_split
+//   render_freeze, gpu_mode, gpu_split, max_fps, render_backend
+
+// Frame cap presets, in the order the Graphics tab cycles through them.
+// 0 means "no cap". The list always ends at 24 so the UI can step down.
+extern const int  kMaxFpsOptions[];
+extern const int  kMaxFpsCount;
+int maxFpsNext(int current, int dir);   // cycle the cap list (+1 / -1)
 //
 // Future render options (candidates, not implemented yet. Many already have
 // matching GLSL reference shaders under shader/.)

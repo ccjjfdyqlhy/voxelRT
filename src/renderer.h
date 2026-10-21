@@ -277,6 +277,7 @@ uint64_t     rt_world_epoch(); // advances only when device world storage is rec
 #define RT_BACKEND_RT3   2   // VoxelRT3: cell GAS -> cluster IAS -> TLAS
 int rt_set_backend(int backend);   // call before rt_init
 int rt_backend();
+int rt_apply_backend(int backend); // switch at runtime (rebuilds the devices)
 
 // OptiX launch params (shared host/device layout; the device symbol MUST be
 // named "launchParams"). OptixTraversableHandle is stored as uint64_t so this
