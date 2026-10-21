@@ -21,6 +21,7 @@
 #include "rt3_mesh.h"
 
 #include "../world.h"
+#include "../mesh.h"
 
 #include <optix.h>
 #include <optix_stubs.h>
@@ -31,7 +32,6 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -147,6 +147,7 @@ struct Device {
 
     // the shader binding table
     CUdeviceptr dRaygen = 0, dMiss = 0, dHit = 0;
+    size_t dHitCap = 0;               // byte size of the dHit allocation
     std::vector<char> hitRecords;
     OptixShaderBindingTable sbt = {};
 };
@@ -169,6 +170,10 @@ int g_deviceCount = 0;
 double g_rebaseX = 0, g_rebaseY = 0, g_rebaseZ = 0;   // the floating origin
 bool g_rebaseSet = false;
 Rt3Stats g_stats;
+// The CPU-side world of the last plan. The small-block (MAT_SUBDIV) geometry
+// is meshed on the CPU (see meshAppendSubdivChunk) because it is rare and
+// needs the window pool; keep the pointer so the device sync can reach it.
+World* g_planWorld = nullptr;
 
 // the SBT record layout must match the device side VoxelHitRecord
 struct VoxelRecord {
@@ -232,6 +237,83 @@ void setTranslation(OptixInstance& inst, double x, double y, double z) {
 }
 
 // ------------------------------------------------------------------ AS build
+// ---------------------------------------------------- subdiv (small blocks)
+// The GPU mesher only produces large-block faces. Subdivided cells
+// (MAT_SUBDIV) are meshed on the CPU instead - they are rare, and reusing the
+// reference mesher guarantees the RT3 image has exactly the same small-block
+// geometry as the CUDA/OptiX paths (including the 8x8 patch subdivision of a
+// large face that borders a subdivided cell, which is what keeps the
+// interface watertight).
+//
+// The extra triangles are appended to the cell's device mesh buffers after
+// the GPU large-block pass with a plain host->device copy, and the cell's
+// vertex/index counts are bumped so the GAS covers them.
+bool appendSubdivGeometry(World& world, Cell& cell, const int* chunkList,
+                          const float3* origins, unsigned chunkCount) {
+    if (!g_planWorld) return true;
+    std::vector<float3> vadd;
+    std::vector<float2> uvadd;
+    std::vector<uint32_t> iadd;
+    std::vector<uint8_t> madd;
+    std::vector<uint32_t> nadd;
+    // The GPU large-block pass already wrote `cell.mesh.vertCount` vertices;
+    // the small-block vertices land after them, so every appended index has to
+    // be biased by that count (getting this wrong makes the new triangles
+    // point at the large-block vertices and they never show up).
+    const unsigned v0 = cell.mesh.vertCount;
+    const unsigned i0 = cell.mesh.idxCount;
+    ChunkMesh sub;
+    for (unsigned ci = 0; ci < chunkCount; ++ci) {
+        sub.clear();
+        const bool any = meshAppendSubdivChunk(world, chunkList[ci], sub);
+        if (!any || sub.idx.empty()) continue;
+        const uint32_t base = v0 + (uint32_t)vadd.size();
+        const float3 o = origins ? origins[ci] : make_float3(0.f, 0.f, 0.f);
+        for (size_t k = 0; k < sub.verts.size(); ++k)
+            vadd.push_back(sub.verts[k] + o);
+        for (size_t k = 0; k < sub.uv.size(); ++k) uvadd.push_back(sub.uv[k]);
+        for (size_t k = 0; k < sub.idx.size(); ++k) iadd.push_back(sub.idx[k] + base);
+        for (size_t k = 0; k < sub.mat.size(); ++k) madd.push_back(sub.mat[k]);
+        for (size_t k = 0; k < sub.normal.size(); ++k) nadd.push_back(sub.normal[k]);
+    }
+    if (iadd.empty()) return true;
+
+    const unsigned extraVerts = (unsigned)vadd.size();
+    const unsigned extraIdx = (unsigned)iadd.size();
+    if (v0 + extraVerts > cell.mesh.vertCap || i0 + extraIdx > cell.mesh.idxCap) {
+        // grow the buffers: copy the existing device content into a bigger one
+        Rt3MeshBuffers bigger;
+        if (!rt3_mesh_reserve(bigger, 1024,
+                              std::max(cell.mesh.vertCap, v0 + extraVerts) * 2u,
+                              std::max(cell.mesh.idxCap, i0 + extraIdx) * 2u))
+            return false;
+        auto copy = [](Rt3DevicePtr dst, Rt3DevicePtr src, size_t bytes) {
+            return cudaMemcpy((void*)dst, (void*)src, bytes, cudaMemcpyDeviceToDevice) == cudaSuccess;
+        };
+        bool ok = copy(bigger.verts, cell.mesh.verts, (size_t)v0 * sizeof(float3)) &&
+                  copy(bigger.uvs, cell.mesh.uvs, (size_t)v0 * sizeof(float2)) &&
+                  copy(bigger.idx, cell.mesh.idx, (size_t)i0 * sizeof(uint32_t)) &&
+                  copy(bigger.mat, cell.mesh.mat, (size_t)(i0 / 3) * sizeof(uint8_t)) &&
+                  copy(bigger.nrm, cell.mesh.nrm, (size_t)(i0 / 3) * sizeof(unsigned));
+        if (!ok) { rt3_mesh_release(bigger); return false; }
+        rt3_mesh_release(cell.mesh);
+        cell.mesh = bigger;
+    }
+    CUDA_CHECK(cudaMemcpy((void*)(cell.mesh.verts + (size_t)v0 * sizeof(float3)),
+                          vadd.data(), extraVerts * sizeof(float3), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((void*)(cell.mesh.uvs + (size_t)v0 * sizeof(float2)),
+                          uvadd.data(), extraVerts * sizeof(float2), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((void*)(cell.mesh.idx + (size_t)i0 * sizeof(uint32_t)),
+                          iadd.data(), extraIdx * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((void*)(cell.mesh.mat + (size_t)(i0 / 3) * sizeof(uint8_t)),
+                          madd.data(), (extraIdx / 3) * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy((void*)(cell.mesh.nrm + (size_t)(i0 / 3) * sizeof(unsigned)),
+                          nadd.data(), (extraIdx / 3) * sizeof(unsigned), cudaMemcpyHostToDevice));
+    cell.mesh.vertCount = v0 + extraVerts;
+    cell.mesh.idxCount = i0 + extraIdx;
+    return true;
+}
+
 OptixTraversableHandle buildCellGas(Cell& cell) {
     if (cell.mesh.idxCount == 0) return {};
     OptixBuildInput bi = {};
@@ -419,6 +501,11 @@ bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double off
         aabb[i * 6 + 2] = s.z - s.r; aabb[i * 6 + 3] = s.x + s.r;
         aabb[i * 6 + 4] = s.y + s.r; aabb[i * 6 + 5] = s.z + s.r;
     }
+    // the buffers are re-created on every call, so the previous ones have
+    // to be released first - otherwise every frame leaked the sphere data
+    if (dev.sphereData) cudaFree((void*)dev.sphereData);
+    if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
+    dev.sphereData = 0; dev.sphereAabb = 0;
     CUDA_CHECK(cudaMalloc((void**)&dev.sphereData, (size_t)n * sizeof(SphereObj)));
     CUDA_CHECK(cudaMalloc((void**)&dev.sphereAabb, aabb.size() * sizeof(float)));
     CUDA_CHECK(cudaMemcpy((void*)dev.sphereData, spheres.data(),
@@ -454,6 +541,7 @@ bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double off
 
 // ---------------------------------------------------------------------- API
 bool rt3_sync_world(World& w) {
+    g_planWorld = &w;
     Plan p;
     p.cX = w.winChunksX; p.cY = w.winChunksY; p.cZ = w.winChunksZ;
     p.ringX = w.ringX; p.ringY = w.ringY; p.ringZ = w.ringZ;
@@ -486,7 +574,18 @@ bool rt3_sync_world(World& w) {
     std::sort(p.dirty.begin(), p.dirty.end());
     p.dirty.erase(std::unique(p.dirty.begin(), p.dirty.end()), p.dirty.end());
     p.valid = true;
-    p.version = g_plan.version + 1;
+    // The version only changes when the plan really changed: the set of
+    // cells in the window, the cells that have to be re-meshed, or the
+    // window geometry. Bumping it on every sync made the "nothing changed"
+    // early-out in rt3_sync_device() unreachable, and the cluster IAS + TLAS
+    // were rebuilt on every single frame.
+    const bool planChanged =
+        !g_plan.valid || !p.dirty.empty() || g_plan.keys != p.keys ||
+        g_plan.cX != p.cX || g_plan.cY != p.cY || g_plan.cZ != p.cZ ||
+        g_plan.ringX != p.ringX || g_plan.ringY != p.ringY || g_plan.ringZ != p.ringZ ||
+        g_plan.originChunkX != p.originChunkX || g_plan.originChunkY != p.originChunkY ||
+        g_plan.originChunkZ != p.originChunkZ;
+    p.version = planChanged ? g_plan.version + 1 : g_plan.version;
     g_plan = p;
     return true;
 }
@@ -625,6 +724,15 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
                     (long long)c.cx, (long long)c.cy, (long long)c.cz);
             return false;
         }
+        // Small-block (MAT_SUBDIV) geometry is appended on the CPU, using the
+        // same reference mesher as the CUDA/OptiX paths. VOXELRT_RT3_NO_SUBDIV=1
+        // disables the pass (bisecting aid, and the pre-fix behaviour).
+        static const bool noSubdiv = std::getenv("VOXELRT_RT3_NO_SUBDIV") != nullptr;
+        if (g_planWorld && !noSubdiv) {
+            if (!appendSubdivGeometry(*g_planWorld, c, list.data(), origins.data(),
+                                      (unsigned)list.size()))
+                return false;
+        }
         c.gas = buildCellGas(c);
         checkCuda("cell gas build");
         c.valid = true;
@@ -697,8 +805,19 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         inst.instanceId = (unsigned)i;
         inst.sbtOffset = (unsigned)c.slot;
         inst.visibilityMask = 0xFF;
-        setTranslation(inst, (double)c.ox - g_rebaseX, (double)c.oy - g_rebaseY,
-                       (double)c.oz - g_rebaseZ);
+        // The child instance of a multi-level IAS is positioned in its
+        // PARENT's local space: OptiX composes these transforms, so a cell
+        // has to be placed relative to its cluster origin - not at its
+        // absolute world origin. Using the absolute origin double-counted
+        // the translation and pushed the whole world twice as far from the
+        // camera as soon as the window was anchored away from the origin
+        // (= any real gameplay): every voxel ended up outside every ray,
+        // while the sphere GAS (a separate TLAS instance) stayed visible.
+        const Cluster& cl = dev.clusters[c.cluster];
+        setTranslation(inst,
+                       (double)c.ox - (double)cl.cx * (double)kClusterCells * (double)kCellBlocks,
+                       (double)c.oy - (double)cl.cy * (double)kClusterCells * (double)kCellBlocks,
+                       (double)c.oz - (double)cl.cz * (double)kClusterCells * (double)kCellBlocks);
         dev.clusters[c.cluster].instances.push_back(inst);
     }
     for (auto& cl : dev.clusters)
@@ -774,7 +893,20 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
             CUDA_CHECK(cudaMemcpy((void*)dev.dRaygen, &rg, sizeof(rg), cudaMemcpyHostToDevice));
             CUDA_CHECK(cudaMemcpy((void*)dev.dMiss, &ms, sizeof(ms), cudaMemcpyHostToDevice));
         }
-        if (!dev.dHit) CUDA_CHECK(cudaMalloc((void**)&dev.dHit, dev.hitRecords.size()));
+        // The number of hit records follows the number of cells that carry
+        // geometry, so it grows and shrinks whenever a cell enters or leaves
+        // the window (a window slide, a scene change). The buffer therefore
+        // has to grow with it - it used to be allocated exactly once, and the
+        // copy below then failed with CUDA_ERROR_INVALID_VALUE as soon as
+        // the record count grew (that killed the game on the first frame
+        // after switching to the RT3 backend).
+        if (!dev.dHit || dev.hitRecords.size() > dev.dHitCap) {
+            if (dev.dHit) cudaFree((void*)dev.dHit);
+            dev.dHit = 0;
+            dev.dHitCap = 0;
+            CUDA_CHECK(cudaMalloc((void**)&dev.dHit, dev.hitRecords.size()));
+            dev.dHitCap = dev.hitRecords.size();
+        }
         CUDA_CHECK(cudaMemcpy((void*)dev.dHit, dev.hitRecords.data(),
                               dev.hitRecords.size(), cudaMemcpyHostToDevice));
         dev.sbt = {};
@@ -822,6 +954,12 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     RtParams p{};
     p.cam = c;
     p.world = world;
+    // The RT3 traces in world space (absolute minus the floating origin), so
+    // tell the shader where the fine window sits in that space; the far-LOD
+    // skip uses it.
+    p.world.windowOrigin = f3((float)cam.originX - (float)g_rebaseX,
+                              (float)cam.originY - (float)g_rebaseY,
+                              (float)cam.originZ - (float)g_rebaseZ);
     p.accum = accum; p.albedo = albedo; p.normal = normal; p.depth = depth;
     p.handle = (uint64_t)dev.tlas;
     p.spheres = (const SphereObj*)dev.sphereData;

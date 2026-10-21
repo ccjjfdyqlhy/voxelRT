@@ -31,6 +31,59 @@ if(NOT NVOPTIX_LIBRARY)
     message(WARNING "libnvoptix not found - hardware ray tracing (OptiX) disabled")
 endif()
 
+# ------------------------------------------------- third-party notices header
+# src/third_party_notices.h is generated from THIRD_PARTY_NOTICES.md so the
+# in-game LEGAL tab cannot drift from the file that ships with the source.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_custom_command(
+        OUTPUT ${CMAKE_SOURCE_DIR}/src/third_party_notices.h
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/gen_notices.py
+        DEPENDS ${CMAKE_SOURCE_DIR}/THIRD_PARTY_NOTICES.md
+                ${CMAKE_SOURCE_DIR}/tools/gen_notices.py
+        COMMENT "Generating src/third_party_notices.h from THIRD_PARTY_NOTICES.md"
+        VERBATIM)
+    add_custom_target(notices_header ALL
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/third_party_notices.h)
+endif()
+
+# ------------------------------------------------------------- GMP
+# Arbitrary-precision absolute coordinates (mpf_class in src/main.cpp).
+#
+# GMP is LGPL-3.0-or-later, NOT MIT. Linking it statically into a binary makes
+# you responsible for the LGPL "relink a modified library" obligation
+# (LGPL-3.0 sec. 4), which is why the default is DYNAMIC linking against the
+# system libgmp: the user can then swap the library. VOXELRT_GMP_MODE=static
+# links the vendored archives instead (offline/air-gapped builds); if you
+# ship such a binary you must satisfy the LGPL relink rule yourself.
+# See THIRD_PARTY_NOTICES.md.
+set(VOXELRT_GMP_MODE "dynamic" CACHE STRING "GMP linkage: dynamic (default, LGPL friendly) or static (vendored archives)")
+set_property(CACHE VOXELRT_GMP_MODE PROPERTY STRINGS dynamic static)
+
+set(GMP_LIBS "")
+set(GMP_INCLUDE_DIR "")
+if(VOXELRT_GMP_MODE STREQUAL "dynamic")
+    # runtime soname + headers. The headers are vendored (same 6.2.1 version
+    # as libgmp.so.10) so a machine without libgmp-dev still builds.
+    find_library(GMP_SHARED_LIB NAMES gmp libgmp.so.10 libgmp.so
+        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/local/lib /lib)
+    if(GMP_SHARED_LIB)
+        # only the C library is used (the C++ wrapper was removed so that no
+        # static LGPL archive has to be linked into the binary)
+        set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
+        list(APPEND GMP_LIBS ${GMP_SHARED_LIB})
+        message(STATUS "GMP: dynamic (${GMP_SHARED_LIB}) - LGPL friendly, no static archive")
+    else()
+        message(WARNING "no shared libgmp found, falling back to the vendored static archives")
+        set(VOXELRT_GMP_MODE "static")
+    endif()
+endif()
+if(NOT GMP_LIBS)
+    set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
+    set(GMP_LIBS ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmp.a)
+    message(STATUS "GMP: static (vendored) - LGPL relink obligation applies to redistributed binaries")
+endif()
+
 # PTX for the OptiX device programs. Must be compiled standalone (the main
 # renderer.cu is built as a CUDA runtime object; OptiX loads its kernels from
 # PTX through optixModuleCreateFromPTX). The first requested arch is used.
@@ -74,13 +127,11 @@ add_executable(voxelrt
 )
 
 target_include_directories(voxelrt PRIVATE src third_party/gmp/include
-    ${OPTIX_INCLUDE_DIR})
-# GMP (vendored static libs): arbitrary-precision absolute coordinates
+    ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
 # dl: NVML is dlopened at runtime for the Infra hardware monitor
 # nvoptix: OptiX runtime stub (the real driver implementation is loaded by it)
-target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
-    ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmpxx.a
-    ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmp.a)
+# GMP: see the VOXELRT_GMP_MODE block above (dynamic by default, LGPL)
+target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS} ${GMP_LIBS})
 if(NVOPTIX_LIBRARY)
     target_link_libraries(voxelrt PRIVATE ${NVOPTIX_LIBRARY})
 endif()
@@ -176,6 +227,26 @@ add_dependencies(rt3meshbench voxelrt_optix_ptx)
 target_compile_options(rt3meshbench PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-O3>
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
+# Small-block (MAT_SUBDIV) regression: the RT3 backend meshes large blocks on
+# the GPU and appends the small-block geometry on the CPU. This checks that
+# the appended triangles are actually linked (index bias) and reach the GAS.
+add_executable(rt3_subdiv_test src/rt3/rt3_subdiv_test.cpp
+    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_include_directories(rt3_subdiv_test PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(rt3_subdiv_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(rt3_subdiv_test PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(rt3_subdiv_test voxelrt_optix_ptx)
+target_compile_options(rt3_subdiv_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME rt3_subdiv COMMAND rt3_subdiv_test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
+set_tests_properties(rt3_subdiv PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
+    SKIP_RETURN_CODE 77)
 
 # Smoke test for the M0 spike: builds a small scene, checks that the three
 # acceleration-structure topologies resolve the same geometry.

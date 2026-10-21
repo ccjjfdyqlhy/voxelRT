@@ -24,6 +24,19 @@ fi
 if [[ -e "$dest/rt_optix_kernels.ptx" ]]; then
   cp -p -- "$dest/rt_optix_kernels.ptx" "$dest/backups/rt_optix_kernels-$stamp.ptx"
 fi
+# License compliance: the notices and license texts must travel with the
+# binary (LGPL-3.0 and OFL-1.1 both require the text to be redistributed).
+mkdir -p -- "$dest/licenses"
+for doc in LICENSE THIRD_PARTY_NOTICES.md; do
+  [[ -e "$root/$doc" ]] && cp -p -- "$root/$doc" "$dest/licenses/$doc"
+done
+for doc in third_party/gmp/COPYING third_party/gmp/COPYING.LESSER \
+           third_party/lanapixel/OFL.txt third_party/cuda/README-NOTICE.txt \
+           third_party/optix/LICENSE.txt third_party/optix/license_info.txt; do
+  [[ -e "$root/$doc" ]] || continue
+  name=$(echo "$doc" | tr '/' '_')
+  cp -p -- "$root/$doc" "$dest/licenses/$name"
+done
 # Ship textures only when the user has no version of that file already.
 for texture in "$root"/textures/*.ppm; do
   [[ -e "$texture" ]] || continue

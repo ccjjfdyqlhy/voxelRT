@@ -573,7 +573,18 @@ bool rt_optix_sync(World& w) {
         g_chunks.assign(nc,ChunkAS{});g_cX=w.winChunksX;g_cY=w.winChunksY;g_cZ=w.winChunksZ;g_nchunks=nc;
         for(int i=0;i<nc;++i)if(!rebuildChunk(w,i))return false;
     } else {
-        for(int i:w.pendingMeshChunks())if(!rebuildChunk(w,i))return false;
+        // A window slide pushes every chunk on the entering faces into the
+        // pending-mesh list so their LOD level can be re-evaluated. Rebuilding
+        // the mesh + BLAS of all of them was the 500 ms slide hitch: skip the
+        // ones whose voxels and LOD level are both unchanged (the LOD loop
+        // below still catches the ones that really changed).
+        std::vector<char> voxelChanged(nc, 0);
+        for(int i:w.pendingChunks()) if(i>=0&&i<nc) voxelChanged[i]=1;
+        for(int i:w.pendingMeshChunks()) {
+            if(i<0||i>=nc) continue;
+            if(!voxelChanged[i] && g_chunks[i].lod==w.chunkLODLevel(i)) continue;
+            if(!rebuildChunk(w,i))return false;
+        }
         for(int i=0;i<nc;++i)if(g_chunks[i].lod!=w.chunkLODLevel(i)) {
             if(!rebuildChunk(w,i))return false;changed.push_back(i);
             // Its SBT geometry pointers changed even though voxel data did not.

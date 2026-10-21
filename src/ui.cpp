@@ -4,6 +4,7 @@
 #include "hwinfo.h"
 #include "textures.h"
 #include "lanapixel_font.h"   // baked LanaPixel bitmap atlas (tools/bake_font.py)
+#include "third_party_notices.h" // generated from THIRD_PARTY_NOTICES.md (tools/gen_notices.py)
 #include <GL/gl.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -43,7 +44,16 @@ void buildFont() {
 }
 
 // draw text; (x, y) = left edge of the em box baseline row (em box bottom)
+//
+// The atlas is sampled with GL_NEAREST, so the glyph quads have to be texel
+// exact: the fragment centres must land on the texel centres. A fractional
+// origin (centred labels, half-pixel offsets) shifts the sampling by half a
+// texel and silently drops the last column of every glyph - the letters come
+// out with a missing left/right pixel column. Therefore the origin and the
+// quad size are snapped to whole pixels here.
 void drawText(float x, float y, float scale, const char* s) {
+    x = floorf(x + 0.5f);
+    y = floorf(y + 0.5f);
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, g_fontTex);
     glBegin(GL_QUADS);
@@ -53,7 +63,9 @@ void drawText(float x, float y, float scale, const char* s) {
         if (w > 0 && h > 0) {
             float qx = x + LP_XOFF[g] * scale;
             float qy = y + (LP_CELL_H - LP_YTOP[g] - h) * scale;
-            float qw = w * scale, qh = h * scale;
+            // whole-pixel quads keep the texel grid aligned with the pixels
+            float qw = roundf(w * scale); if (qw < 1.f) qw = 1.f;
+            float qh = roundf(h * scale); if (qh < 1.f) qh = 1.f;
             float u0 = (float)(g * LP_CELL_W + LP_XOFF[g]) / LP_ATLAS_W;
             float u1 = u0 + (float)w / LP_ATLAS_W;
             float v0 = (float)(LP_CELL_H - LP_YTOP[g] - h) / LP_CELL_H;
@@ -235,7 +247,8 @@ int catalogN() { return (int)g_catEntries.size(); }
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
-enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_OVERLAY, TAB_INFRA, TAB_KEYBIND };
+enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_OVERLAY, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL };
+constexpr int OPT_TAB_COUNT = 6;
 
 int  g_winW = 0, g_winH = 0;
 Item g_slots[9] = {};
@@ -332,12 +345,19 @@ float g_optScrollMax = 0.f;    // content height - viewport height
 int   g_optScrollDrag = -1;    // dragging the scrollbar: 0 none, 1 active
 
 int   opScroll() { return (int)lroundf(g_optScroll); }
-// content rows are laid out from the top of the viewport and shifted up by
-// the scroll amount
-int   opRowY(int fromTop) { return opY() + OP_H - 96 - fromTop + opScroll(); }
-int   opViewTop() { return opY() + OP_H - 96; }              // first row top (20px headroom)
+int   opViewTop() { return opY() + OP_H - 96; }              // clip: top edge
 int   opViewBottom() { return opY() + 56; }                  // above the Back button
 int   opViewH() { return opViewTop() - opViewBottom(); }
+// A row is anchored at its baseline, but the ink (the 16 px font cell) and
+// the control boxes reach UP to 32 px above that anchor. The viewport is
+// clipped to [opViewBottom(), opViewTop()], so the content needs that much
+// headroom - otherwise the scissor cuts the top row (and the first half row
+// of the keybind list) in half.
+constexpr int OP_HEAD = 34;      // headroom above the first row anchor
+constexpr int OP_TAIL = 16;      // padding below the last row
+// content rows are laid out from the top of the viewport and shifted up by
+// the scroll amount
+int   opRowY(int fromTop) { return opViewTop() - OP_HEAD - fromTop + opScroll(); }
 
 // scenes panel
 constexpr int SC_W = 780, SC_H = 560, SC_ROW_H = 38, SC_MAX_ROWS = 9;
@@ -356,10 +376,10 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
 // share one vertical pitch so the tab stays tidy, and the whole block
 // scrolls inside the panel.
 constexpr int SLIDERS = 8;
-constexpr int G_CYCLES = 3;
+constexpr int G_CYCLES = 4;
 constexpr int G_ROWS = SLIDERS + G_CYCLES;
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
-constexpr int CY_W = 360, CY_H = 26;
+constexpr int CY_W = 360, CY_H = 26, CY_LBL_W = 150;
 
 int  g_cycRect[G_CYCLES][4];   // recorded while drawing, used by clicks
 void sliderLabelPos(int i, int& x, int& y) {
@@ -369,9 +389,11 @@ void sliderLabelPos(int i, int& x, int& y) {
 void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
     x = opContentX(); y = opRowY(12 + i * SL_ROW) - 28; w = SL_W; h = SL_H;
 }
-// the two cycling rows sit below the sliders
+// the three cycling rows sit below the sliders; the label is on the left,
+// the value box on the right (drawing the box over the label hid it)
 void cycleRowRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX(); y = opRowY(12 + (SLIDERS + i) * SL_ROW) - 12; w = CY_W; h = CY_H;
+    x = opContentX() + CY_LBL_W; y = opRowY(12 + (SLIDERS + i) * SL_ROW) - 12;
+    w = CY_W; h = CY_H;
 }
 
 // keybind rows (ACT_FLY is hidden: fly is toggled by double-tapping jump)
@@ -437,6 +459,7 @@ const CycleDef CYCLE_DEFS[G_CYCLES] = {
     { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can)" },
     { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
     { "RENDER ENGINE", "Renderer backend: CUDA DDA, OptiX (per chunk) or RT3 (cells). Takes effect on restart" },
+    { "ADAPTIVE RES",  "Lower the internal resolution automatically when the frame rate drops, and raise it again when there is headroom" },
 };
 
 int cycleCount(int i) { return i == 0 ? kMaxFpsCount : 2; }
@@ -449,6 +472,7 @@ int cycleValue(int i) {
         return 0;
     }
     if (i == 1) return g_cfg.vsync ? 1 : 0;
+    if (i == 3) return g_cfg.adaptiveRes ? 1 : 0;
     return g_cfg.renderBackend;
 }
 
@@ -457,6 +481,7 @@ const char* cycleLabel(int i, int v) {
     if (i == 0)
         return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
     if (i == 1) return v ? "ON" : "OFF";
+    if (i == 3) return v ? "ON" : "OFF";
     switch (v) {
         case 0:  return "CUDA DDA";
         case 1:  return "OPTIX";
@@ -469,6 +494,8 @@ void cycleApply(int i, int dir) {
         g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
     } else if (i == 1) {
         g_cfg.vsync = g_cfg.vsync ? 0 : 1;
+    } else if (i == 3) {
+        g_cfg.adaptiveRes = g_cfg.adaptiveRes ? 0 : 1;
     } else {
         int v = g_cfg.renderBackend + (dir > 0 ? 1 : -1);
         if (v < 0) v = 2;
@@ -1106,6 +1133,132 @@ void overlayTabDraw() {
                  "Preview ghost transparency (0.05 = barely visible)");
 }
 
+// ---------------------------------------------------------------- legal tab
+// Third-party notices (THIRD_PARTY_NOTICES.md, compiled in through
+// src/third_party_notices.h). The body is plain wrapped text; the rows are
+// laid out once and cached, so both the drawing code and optContentHeight()
+// measure exactly the same thing.
+struct NoticeLine { int section; bool title; std::string text; };
+std::vector<NoticeLine> g_noticeLines;   // built lazily, cache key = width
+
+constexpr int LG_TITLE_H = 22;   // section title row
+constexpr int LG_LINE_H  = 16;   // body text line
+constexpr int LG_GAP     = 18;   // gap after a section
+constexpr int LG_CHAR_W  = 6;    // approximate advance at scale 1
+
+int noticeMaxCells() {
+    int cells = (opContentW() - 6) / LG_CHAR_W;
+    return cells < 24 ? 24 : cells;
+}
+
+// Greedy word wrap of one paragraph into `cells` cells per line.
+void wrapNoticeParagraph(const char* text, int cells, int section,
+                         std::vector<NoticeLine>& out) {
+    std::string line;
+    const char* p = text;
+    while (*p) {
+        while (*p == ' ') ++p;
+        const char* w = p;
+        while (*w && *w != ' ') ++w;
+        if (w == p) break;
+        std::string word(p, w);
+        if (!line.empty() && (int)(line.size() + 1 + word.size()) > cells) {
+            out.push_back({ section, false, line });
+            line.clear();
+        }
+        if (!line.empty()) line += ' ';
+        line += word;
+        p = w;
+    }
+    if (!line.empty()) out.push_back({ section, false, line });
+}
+
+// Build (or rebuild after a resize) the wrapped notices. The body text is
+// plain text with '-' bullets and blank lines, so blank lines become a
+// small gap and lines starting with '-' keep their bullet.
+void buildNoticeLines() {
+    static int cachedWidth = -1;
+    const int cells = noticeMaxCells();
+    if (cachedWidth == cells && !g_noticeLines.empty()) return;
+    cachedWidth = cells;
+    g_noticeLines.clear();
+    for (int i = 0; i < NOTICE_COUNT; ++i) {
+        g_noticeLines.push_back({ i, true, NOTICES[i].title });
+        std::string body = NOTICES[i].body;
+        // split into paragraphs on newlines, wrapping each
+        size_t pos = 0;
+        std::string para;
+        auto flushPara = [&]() {
+            if (para.empty()) return;
+            wrapNoticeParagraph(para.c_str(), cells, i, g_noticeLines);
+            para.clear();
+        };
+        while (pos <= body.size()) {
+            size_t nl = body.find('\n', pos);
+            if (nl == std::string::npos) nl = body.size();
+            std::string ln = body.substr(pos, nl - pos);
+            if (ln.empty() || ln == "---") {
+                flushPara();
+            } else if (ln.compare(0, 2, "- ") == 0) {
+                flushPara();
+                // a bullet: keep the marker, wrap the rest with an indent
+                wrapNoticeParagraph(ln.c_str(), cells, i, g_noticeLines);
+            } else if (ln.size() >= 2 && ln[0] == ' ' && ln[1] == ' ') {
+                // indented continuation: wrap as its own paragraph
+                flushPara();
+                wrapNoticeParagraph(ln.c_str(), cells, i, g_noticeLines);
+            } else {
+                if (!para.empty()) para += ' ';
+                para += ln;
+            }
+            if (nl == body.size()) break;
+            pos = nl + 1;
+        }
+        flushPara();
+        g_noticeLines.push_back({ i, false, "" }); // gap marker
+    }
+}
+
+void legalTabDraw() {
+    buildNoticeLines();
+    char buf[192];
+    float x = (float)opContentX();
+    float y = (float)opRowY(0);
+    glColor4f(0.92f, 0.92f, 0.97f, 1.f);
+    drawText(x, y, 1.0f, "Third-party notices");
+    y -= LG_TITLE_H;
+    glColor4f(0.62f, 0.62f, 0.70f, 1.f);
+    snprintf(buf, sizeof(buf), "%d bundled components  -  full text: THIRD_PARTY_NOTICES.md",
+             NOTICE_COUNT);
+    drawText(x, y, 1.0f, buf);
+    y -= LG_TITLE_H;
+    for (const NoticeLine& ln : g_noticeLines) {
+        if (ln.title) {
+            glColor4f(0.88f, 0.86f, 0.55f, 1.f);
+            drawText(x, y, 1.0f, ln.text.c_str());
+            y -= LG_TITLE_H;
+        } else if (ln.text.empty()) {
+            y -= LG_GAP;
+        } else {
+            glColor4f(0.76f, 0.76f, 0.83f, 1.f);
+            drawText(x, y, 1.0f, ln.text.c_str());
+            y -= LG_LINE_H;
+        }
+        // stop drawing well below the viewport; the scissor clips anyway
+        if (y < (float)opViewBottom() - 200.f) break;
+    }
+}
+
+// Height of the legal tab content, in pixels (for the scroll range).
+// Declared at namespace scope below, next to optContentHeight().
+static int legalContentHeightImpl() {
+    buildNoticeLines();
+    int h = LG_TITLE_H * 2;   // header + subtitle
+    for (const NoticeLine& ln : g_noticeLines)
+        h += ln.title ? LG_TITLE_H : (ln.text.empty() ? LG_GAP : LG_LINE_H);
+    return h;
+}
+
 // ---------------------------------------------------------------- key names
 void keyName(int ks, char* out, int outSize) {
     const char* s = XKeysymToString((KeySym)ks);
@@ -1277,7 +1430,7 @@ void uiOpenPause()   { g_screen = SCR_PAUSE; }
 void uiResume()      { g_screen = SCR_GAME; g_bindWait = -1; g_dragSlider = -1; }
 void uiOptionsTab(int tab) {
     if (tab < 0) tab = 0;
-    if (tab > 4) tab = 4;
+    if (tab > OPT_TAB_COUNT - 1) tab = OPT_TAB_COUNT - 1;
     g_optTab = tab;
     g_optScroll = g_optScrollTarget = 0.f;
 }
@@ -1409,7 +1562,7 @@ void uiClick(int x, int yTop) {
     }
 
     if (g_screen == SCR_OPTIONS) {
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < OPT_TAB_COUNT; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             if (inRect(x, y, opX() + 12, ry, OP_SIDE - 24, 38)) {
                 g_optTab = i; g_bindWait = -1; g_ddOpen = -1;
@@ -1624,18 +1777,33 @@ void uiClick(int x, int yTop) {
 
 // ---------------------------------------------------------------- draw
 // ---------------------------------------------------------------- options scroll
-// Content height of the active tab, in pixels (rows laid out from opRowY(0)).
+// Content height of the active tab, in pixels. The rows are laid out from
+// opRowY(0): the last row's anchor is `last` below that origin and reaches
+// `below` pixels past it. OP_HEAD reserves the room the first row needs
+// above its anchor (the scissor would otherwise cut it), OP_TAIL leaves a
+// gap under the last row when the content is scrolled to the end.
+// legal-tab content height lives in the anonymous namespace (it needs the
+// wrapped-line cache); expose it where optContentHeight() can see it.
+int uiLegalContentHeight() { return legalContentHeightImpl(); }
+
 int optContentHeight() {
+    int last = 0, below = 0;
     switch (g_optTab) {
-        case TAB_GRAPHICS: return 12 + G_ROWS * SL_ROW + 16;
-        case TAB_RENDERER: return 12 + 19 * RN_ROW + 16;
-        case TAB_OVERLAY:  return 12 + 19 * RN_ROW + 16;
-        case TAB_INFRA:    return 12 + (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
+        case TAB_LEGAL: return uiLegalContentHeight();
+        case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * SL_ROW; below = 12; break;
+        case TAB_RENDERER: last = 6 + 18 * RN_ROW;           below = 4;  break;
+        case TAB_OVERLAY:  last = 6 + 11 * RN_ROW;           below = 4;  break;
+        case TAB_INFRA:
+            below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
+            break;
         default: {
             int rows[ACT_COUNT];
-            return 12 + keybindRows(rows) * KB_ROW + 16;
+            int n = keybindRows(rows);
+            last = 6 + (n - 1) * KB_ROW;                     below = 0;
+            break;
         }
     }
+    return OP_HEAD + last + below + OP_TAIL;
 }
 
 // Ease the drawn offset towards the wheel target. Called once per frame.
@@ -1815,8 +1983,8 @@ void uiDraw() {
         rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-        const char* tabs[5] = { "Graphics", "Renderer", "Overlay", "Infra", "Keybind" };
-        for (int i = 0; i < 5; ++i) {
+        const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Renderer", "Overlay", "Infra", "Keybind", "Legal" };
+        for (int i = 0; i < OPT_TAB_COUNT; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             bool selTab = (i == g_optTab);
             bool hover = inRect(g_mx, g_my, opX() + 12, ry, OP_SIDE - 24, 38);
@@ -1846,6 +2014,9 @@ void uiDraw() {
         } else if (g_optTab == TAB_INFRA) {
             infraTabDraw();
             defaultTip = "GPU strategy applies instantly (the world re-uploads)";
+        } else if (g_optTab == TAB_LEGAL) {
+            legalTabDraw();
+            defaultTip = "Third-party licenses of everything bundled or linked";
         } else {
             defaultTip = "Click a binding, then press a key  (double-tap JUMP toggles fly)";
             int rows[ACT_COUNT];

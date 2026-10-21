@@ -76,6 +76,7 @@ struct Config {
     int   maxFps;           // frame cap: 0 = unlimited, else 24..300
     int   vsync;            // 0 = off (frame pacer owns timing), 1 = on
     int   renderBackend;    // 0 = CUDA DDA, 1 = OptiX per chunk, 2 = RT3 cells
+    int   adaptiveRes;      // 1 = scale the internal resolution to hold the fps
     // ---- Overlay (screen-space crosshair + world-space outlines/previews)
     int   crosshairEnabled;    // 0/1 draw the center crosshair
     float crosshairSize;       // crosshair pixel size

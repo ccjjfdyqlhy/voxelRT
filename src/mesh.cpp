@@ -214,6 +214,72 @@ void meshSmallGrid(const World& w,ChunkMesh& out,int bx,int by,int bz,int lx,int
 }
 
 }
+// Append only the small-block geometry of one chunk (see mesh.h). This
+// mirrors the MAT_SUBDIV branches of meshBuildChunkDetailed() exactly, so the
+// RT3 backend ends up with the same subdiv triangles the CPU/DDA path has.
+bool meshAppendSubdivChunk(const World& w, int wci, ChunkMesh& out) {
+    const int cX = w.winChunksX, cY = w.winChunksY, cZ = w.winChunksZ;
+    (void)cX; (void)cY; (void)cZ;
+    int wx,wy,wz; w.windowChunkCoords(wci,wx,wy,wz);
+    const int bx0 = wx * CHUNK, by0 = wy * CHUNK, bz0 = wz * CHUNK; // window-local
+    bool any = false;
+    for (int lz = 0; lz < CHUNK; ++lz)
+    for (int ly = 0; ly < CHUNK; ++ly)
+    for (int lx = 0; lx < CHUNK; ++lx) {
+        const int x = bx0 + lx, y = by0 + ly, z = bz0 + lz; // window-local
+        const uint8_t m = largeAt(w, x, y, z);
+        if (m == MAT_SUBDIV) {
+            const int ci = w.windowCellIndex(x,y,z);
+            const int slot = w.winSubdiv[ci];
+            if (slot < 0) continue;
+            const uint8_t* sub = &w.winPool[(size_t)slot * SUB_CELLS];
+            meshSmallGrid(w, out, x, y, z, lx, ly, lz, sub);
+            any = true;
+        } else if (m != MAT_EMPTY) {
+            // a large face that borders a subdivided cell is split into 8x8
+            // patches so the interface with the small blocks is watertight
+            for (int f = 0; f < 6; ++f) {
+                const int axis = f >> 1;
+                const int sign = (f & 1) ? 1 : -1;
+                const int nx = x + DIR[f][0], ny = y + DIR[f][1], nz = z + DIR[f][2];
+                const uint8_t nm = largeAt(w, nx, ny, nz);
+                if (nm != MAT_SUBDIV) continue;
+                for (int a = 0; a < SUB_SCALE; ++a)
+                for (int b = 0; b < SUB_SCALE; ++b) {
+                    int sx2, sy2, sz2;
+                    if (axis == 0) { sx2 = sign > 0 ? 0 : 7; sy2 = a; sz2 = b; }
+                    else if (axis == 1) { sx2 = a; sy2 = sign > 0 ? 0 : 7; sz2 = b; }
+                    else { sx2 = a; sy2 = b; sz2 = sign > 0 ? 0 : 7; }
+                    const uint8_t sm = smallAt(w, nx * SUB_SCALE + sx2,
+                                               ny * SUB_SCALE + sy2,
+                                               nz * SUB_SCALE + sz2);
+                    if (!visibleFace(m, sm)) continue;
+                    float wox = (axis == 0) ? (sign > 0 ? (float)(x + 1) : (float)x)
+                                            : ((float)nx + a * SMALL_SIZE);
+                    float woy = (axis == 1) ? (sign > 0 ? (float)(y + 1) : (float)y)
+                                            : ((float)ny + b * SMALL_SIZE);
+                    float woz = (axis == 2) ? (sign > 0 ? (float)(z + 1) : (float)z)
+                                            : ((float)nz + b * SMALL_SIZE);
+                    float3 c[4];
+                    wox -= axis == 0 && sign > 0 ? SMALL_SIZE : 0.f;
+                    woy -= axis == 1 && sign > 0 ? SMALL_SIZE : 0.f;
+                    woz -= axis == 2 && sign > 0 ? SMALL_SIZE : 0.f;
+                    faceCorners(wox, woy, woz, SMALL_SIZE, axis, sign, c);
+                    float2 uvs[4];
+                    for (int k = 0; k < 4; ++k)
+                        uvs[k] = faceUVLocal(c[k].x, c[k].y, c[k].z,
+                                             (float)x, (float)y, (float)z, 1.f, axis);
+                    // chunk-local, like the large geometry
+                    emitFace(out, wox - bx0, woy - by0, woz - bz0,
+                             SMALL_SIZE, axis, sign, m, uvs);
+                    any = true;
+                }
+            }
+        }
+    }
+    return any;
+}
+
 void meshBuildChunk(const World& w,int slot,ChunkMesh& out) {
     out.clear();if(!w.winMeta[slot].nonempty)return;
     int wx,wy,wz;w.windowChunkCoords(slot,wx,wy,wz);
