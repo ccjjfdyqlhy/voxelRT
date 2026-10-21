@@ -31,3 +31,17 @@ struct ChunkMesh {
 // sampled in the full window so chunk borders are watertight; cells at the
 // window edge see MAT_EMPTY outside.
 void meshBuildChunk(const World& w, int wci, ChunkMesh& out);
+
+// Append only the SUBDIV (small-block) geometry of window chunk `wci` to
+// `out`, which must already hold the chunk's large-block geometry. Vertices
+// are written in the same chunk-local block coordinates as meshBuildChunk(),
+// so a caller that offsets the large pass by the chunk origin can offset this
+// one by the same amount.
+//
+// This exists for the RT3 GPU mesher, which produces the large-block
+// triangles on the device and then uses this CPU path for the small blocks
+// (they are rare, so the CPU cost is negligible, and it guarantees the same
+// geometry as the CPU reference mesher, including the 8x8 patch subdivision
+// of a large face that borders a subdivided cell).
+// Returns false if `out` was empty (nothing to append to).
+bool meshAppendSubdivChunk(const World& w, int wci, ChunkMesh& out);

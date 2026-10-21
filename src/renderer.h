@@ -196,6 +196,10 @@ struct WorldGPU {
     const SphereObj* spheres;
     int              numSpheres;
     int              cX, cY, cZ; // window size in chunks
+    // Origin of the fine window in the same coordinate space as the ray
+    // origins: (0,0,0) for the window-local CUDA / OptiX paths, the absolute
+    // window origin minus the RT3 rebase for the world-anchored RT3 path.
+    float3           windowOrigin{};
     const float4* cloudMap = nullptr;
     int cloudMapW = 0, cloudMapH = 0;
     const ChunkMeta* meta = nullptr;

@@ -43,6 +43,8 @@ int main() {
         const char* be = getenv("VOXELRT_BACKEND");
         if (be && (strcmp(be, "optix") == 0 || strcmp(be, "1") == 0))
             backend = RT_BACKEND_OPTIX;
+        else if (be && (strcmp(be, "rt3") == 0 || strcmp(be, "2") == 0))
+            backend = RT_BACKEND_RT3;
         rt_set_backend(backend);
     }
     if (!rt_init(W, H)) { fprintf(stderr, "rt_init failed\n"); return 1; }

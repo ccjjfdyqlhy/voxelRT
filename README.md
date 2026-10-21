@@ -90,7 +90,12 @@ Requirements:
 - Linux with X11 and GL/GLX development headers
 - NVIDIA GPU with the CUDA Toolkit (sm_75 by default)
 - CMake ≥ 3.18, C++17 / CUDA 17
-- GMP is **vendored** under `third_party/gmp` (static libs), no system install needed
+- GMP: linked **dynamically** against the system `libgmp` by default (LGPL-3.0
+  compliance: the user can swap the library). Headers are vendored under
+  `third_party/gmp/include`, so no `libgmp-dev` is needed. Pass
+  `-DVOXELRT_GMP_MODE=static` to link the vendored archives instead (offline
+  builds - then the LGPL relink obligation is yours). See
+  `THIRD_PARTY_NOTICES.md`.
 
 ```sh
 ./tools/build.sh
@@ -134,7 +139,22 @@ Two option groups were added to `OPTIONS -> GRAPHICS` (saved instantly):
   locked to 30 - the reason it is off by default).
 - **RENDER ENGINE** - backend: `CUDA DDA` (default), `OPTIX` (per-chunk
   hardware ray tracing) or `RT3` (cell GAS -> cluster IAS -> TLAS). Applies on
-  the next start.
+  the next start. All three render the same geometry, including subdivided
+  (`MAT_SUBDIV`) small blocks.
+- **ADAPTIVE RES** (default on) - the internal render resolution is scaled
+  down automatically when a frame blows the budget and back up when there is
+  headroom, so a heavy preset (many samples, volumetric clouds, a big window)
+  still gives a smooth frame instead of a slideshow. `RENDER SCALE` acts as
+  the ceiling. The HUD (F3) shows the current frame time, the FPS and the
+  effective render resolution.
+- **1 spp while moving** - while the camera moves the temporal filter
+  hard-replaces the frame, so the extra samples of a high preset are thrown
+  away; the game traces one path per pixel then and returns to the configured
+  sample count as soon as the view settles (that is when the accumulation
+  actually converges). This is part of ADAPTIVE RES.
+
+The **LEGAL** tab lists the licenses of everything bundled or linked (GMP,
+LanaPixel, NVIDIA OptiX/CUDA); the same text is in `THIRD_PARTY_NOTICES.md`.
 
 When a tab is taller than the panel the content scrolls smoothly with the
 wheel and a scrollbar shows the position.

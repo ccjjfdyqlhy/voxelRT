@@ -32,7 +32,7 @@
 #include <GL/gl.h>
 #include <GL/glx.h>
 
-#include <gmpxx.h>
+#include <gmp.h>
 
 #include <array>
 #include <vector>
@@ -46,6 +46,7 @@
 #include <cstring>
 
 #include "renderer.h"
+#include "rt3/rt3_backend.h"
 #include "world.h"
 #include "physics.h"
 #include "ui.h"
@@ -91,6 +92,8 @@ unsigned g_accumSamples = 0; // effective path samples since last camera reset
 bool     g_frozen = false;   // converged + time paused: stop re-rendering
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
+float    g_adaptiveScale = 1.f; // extra multiplier from adaptive resolution
+float    g_frameWorkMs = 0.f;   // the last frame's work time (excludes the cap)
 float    g_appliedTrace = -1.f;
 // cap for the RNG frame sequence. It must stay independent of max_accum_frames:
 // the frame index drives the per-pixel RNG seed, so a frozen frame would make
@@ -115,6 +118,7 @@ int      g_prevCloudQ = -1, g_prevTonemap = -1, g_prevDenoiseR = -1;
 float    g_prevCloudDensity = -1.f, g_prevWind = -1.f, g_prevDenoiseS = -1.f;
 float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
+float    g_frameMs = 0.f;      // the real duration of the last frame
 double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 
 inline int64_t floorDivM(int64_t v, int64_t d) {
@@ -541,16 +545,27 @@ void drawHud(int fps) {
     static char l1[256], l2[192], l3[128], l4[128], l5[192];
     static int tick = 0;
     if ((tick++ & 7) == 0) { // refresh text ~8x/s, draw every frame
-        mpf_class ax = mpf_class((long)g_world.originBlockX()) +
-                       mpf_class(g_player.pos.x);
-        mpf_class ay = mpf_class((long)g_world.originBlockY()) +
-                       mpf_class(g_player.pos.y);
-        mpf_class az = mpf_class((long)g_world.originBlockZ()) +
-                       mpf_class(g_player.pos.z);
+        // plain C API (no gmpxx): the only GMP dependency is libgmp itself,
+        // which the build links dynamically (LGPL, see THIRD_PARTY_NOTICES.md)
+        mpf_t ax, ay, az;
+        mpf_init(ax); mpf_init(ay); mpf_init(az);
+        mpf_set_si(ax, (long)g_world.originBlockX());
+        mpf_set_si(ay, (long)g_world.originBlockY());
+        mpf_set_si(az, (long)g_world.originBlockZ());
+        mpf_t px, py, pz;
+        mpf_init(px); mpf_init(py); mpf_init(pz);
+        mpf_set_d(px, (double)g_player.pos.x);
+        mpf_set_d(py, (double)g_player.pos.y);
+        mpf_set_d(pz, (double)g_player.pos.z);
+        mpf_add(ax, ax, px);
+        mpf_add(ay, ay, py);
+        mpf_add(az, az, pz);
         char sx[80], sy[80], sz[80];
-        gmp_snprintf(sx, sizeof(sx), "%.2Ff", ax.get_mpf_t());
-        gmp_snprintf(sy, sizeof(sy), "%.2Ff", ay.get_mpf_t());
-        gmp_snprintf(sz, sizeof(sz), "%.2Ff", az.get_mpf_t());
+        gmp_snprintf(sx, sizeof(sx), "%.2Ff", ax);
+        gmp_snprintf(sy, sizeof(sy), "%.2Ff", ay);
+        gmp_snprintf(sz, sizeof(sz), "%.2Ff", az);
+        mpf_clear(ax); mpf_clear(ay); mpf_clear(az);
+        mpf_clear(px); mpf_clear(py); mpf_clear(pz);
         snprintf(l1, sizeof(l1), "XYZ %s / %s / %s", sx, sy, sz);
 
         int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
@@ -565,9 +580,9 @@ void drawHud(int fps) {
         snprintf(l2, sizeof(l2), "Chunk %lld %lld %lld   Set %lld %lld %lld",
                  (long long)pcx, (long long)pcy, (long long)pcz,
                  (long long)sx8, (long long)sy8, (long long)sz8);
-        snprintf(l3, sizeof(l3), "%d fps   samples %u%s   chunks %zu",
-                 fps, g_accumSamples, g_frozen ? "  FROZEN" : "",
-                 g_world.cache().size());
+        snprintf(l3, sizeof(l3), "%d fps   %.1f ms   %dx%d   samples %u%s   chunks %zu",
+                 fps, g_frameMs, rt_width(), rt_height(), g_accumSamples,
+                 g_frozen ? "  FROZEN" : "", g_world.cache().size());
 
         int mins = (int)(g_dayTime / 600.0 * 24.0 * 60.0) % (24 * 60);
         int ph = (int)(g_playSeconds / 3600.0);
@@ -1563,18 +1578,27 @@ int main() {
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
         if (!strcmp(sui, "options") || !strcmp(sui, "graphics") ||
             !strcmp(sui, "renderer") || !strcmp(sui, "overlay") ||
-            !strcmp(sui, "infra") || !strcmp(sui, "keybind")) {
+            !strcmp(sui, "infra") || !strcmp(sui, "keybind") ||
+            !strcmp(sui, "legal")) {
             uiShowOptions();
             if (!strcmp(sui, "renderer")) uiOptionsTab(1);
             if (!strcmp(sui, "overlay"))  uiOptionsTab(2);
             if (!strcmp(sui, "infra"))    uiOptionsTab(3);
             if (!strcmp(sui, "keybind"))  uiOptionsTab(4);
+            if (!strcmp(sui, "legal"))    uiOptionsTab(5);
         }
         // scroll the options content by N wheel notches (for smoke checks)
         if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))
             for (int i = 0; i < atoi(sc); ++i) uiOptionsScroll(-1);
     }
-    if(std::getenv("VOXELRT_SMOKE_GAME")){if(!save_scene_exists("_smoke"))save_scene_create("_smoke");startLoadingScene("_smoke");}
+    if(std::getenv("VOXELRT_SMOKE_GAME")){
+        // VOXELRT_SMOKE_SCENE=<name> loads that scene instead of the "_smoke"
+        // scratch world (used to reproduce a player's own world headlessly)
+        const char* sname=std::getenv("VOXELRT_SMOKE_SCENE");
+        if(!sname||!*sname) sname="_smoke";
+        if(!save_scene_exists(sname))save_scene_create(sname);
+        startLoadingScene(sname);
+    }
 
     auto tPrev = std::chrono::steady_clock::now();
     double fpsAccum = 0, saveAccum = 0;
@@ -1585,6 +1609,8 @@ int main() {
     const char* gameSmoke=std::getenv("VOXELRT_SMOKE_GAME_FRAMES");
     const int gameFrameLimit=gameSmoke?std::max(1,atoi(gameSmoke)):0;
     int gameFrameCount=0;
+    float smokeAvgMs = 0.f; int smokeFramesDone = 0;
+    int rt3StatTick = 0;
     auto prevFrameStart = std::chrono::steady_clock::now();
     while (g_running) {
         if(smokeLimit && ++smokeFrames>smokeLimit)break;
@@ -1598,14 +1624,46 @@ int main() {
         }
         // Pace from the previous frame's start: the loop has early exits
         // (loading, menu), and pacing at the top covers all of them.
+        // The work time is measured BEFORE the pacing sleep, so a frame cap
+        // does not make the adaptive resolution think the frame is slow.
+        g_frameWorkMs = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - prevFrameStart).count() * 1000.f;
         paceFrame(prevFrameStart, g_cfg.maxFps);
         const auto frameStart = std::chrono::steady_clock::now();
         auto tNow = frameStart;
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
         tPrev = tNow;
+        // The simulation step is clamped so that a slow frame cannot make
+        // the physics tunnel. The frame counter must NOT use the clamped
+        // value: it used to, which pinned the reported rate at 30 fps no
+        // matter how slow the frame really was.
+        const float frameDt = dt;
+        g_frameMs = frameDt * 1000.f;
         dt = (smokeLimit||gameFrameLimit)?1.f/60.f:fminf(dt,0.033f);
-        fpsAccum += dt; fpsCount++;
+        fpsAccum += frameDt; fpsCount++;
         if (fpsAccum >= 0.5) { fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
+        // smoke runs report the real frame time so the measurements are not
+        // distorted by the forced simulation step
+        if (smokeLimit || gameFrameLimit) {
+            smokeAvgMs += frameDt * 1000.f; ++smokeFramesDone;
+            if (smokeFramesDone == 30 || smokeFramesDone == 60 || smokeFramesDone == 120) {
+                fprintf(stderr, "smoke: %d frames, avg %.1f ms/frame (%.1f fps)  "
+                                "res %dx%d (scale %.2f, adaptive %.2f)\n",
+                        smokeFramesDone, smokeAvgMs / smokeFramesDone,
+                        1000.f / (smokeAvgMs / smokeFramesDone),
+                        rt_width(), rt_height(), g_appliedScale, g_adaptiveScale);
+                smokeAvgMs = 0.f; smokeFramesDone = 0;
+            }
+        }
+        // the RT3 backend reports what its structures cost (and how much of
+        // them was rebuilt), so a slow frame can be traced
+        if (g_cfg.renderBackend == 2 && (++rt3StatTick % 120) == 0) {
+            const Rt3Stats& st = rt3_stats();
+            fprintf(stderr, "rt3: %d cells %d clusters %d tris | rebuild %d | "
+                            "mesh %.1f ms gas %.1f ms ias %.1f ms tlas %.1f ms total %.1f ms\n",
+                    st.cells, st.clusters, st.triangles, st.rebuiltCells,
+                    st.meshMs, st.gasMs, st.iasMs, st.tlasMs, st.totalMs);
+        }
 
         if (g_app == APP_GAME) {
             // advance the day/night clock + total open time
@@ -1634,9 +1692,31 @@ int main() {
         }
         if (uiTakeBackToMenu()) backToMenu();
 
+        // Adaptive resolution: when the frame budget is blown the internal
+        // render resolution is scaled down (and back up when there is
+        // headroom), so a heavy default preset still gives a smooth frame
+        // instead of a slideshow. The user's RENDER SCALE stays the ceiling.
+        if (g_cfg.adaptiveRes && g_app != APP_MENU && !g_loading) {
+            static float emaMs = 0.f; static int tick = 0;
+            // cap a single sample so an isolated hitch (a window slide, a
+            // scene load) cannot drag the whole resolution down
+            const float sample = fminf(g_frameWorkMs, 60.f);
+            emaMs += (sample - emaMs) * 0.10f;
+            if (++tick >= 20) {
+                tick = 0;
+                if (emaMs > 19.f && g_adaptiveScale > 0.35f) {
+                    g_adaptiveScale = fmaxf(0.35f, g_adaptiveScale - 0.05f);
+                } else if (emaMs < 13.f && g_adaptiveScale < 1.f) {
+                    g_adaptiveScale = fminf(1.f, g_adaptiveScale + 0.05f);
+                }
+            }
+        } else {
+            g_adaptiveScale = 1.f;
+        }
         // apply render-scale changes live (both modes)
-        if (g_cfg.renderScale != g_appliedScale) {
-            g_appliedScale = g_cfg.renderScale;
+        const float wantScale = g_cfg.renderScale * g_adaptiveScale;
+        if (fabsf(wantScale - g_appliedScale) > 1e-4f) {
+            g_appliedScale = wantScale;
             int nrw = (int)(WIN_W * g_appliedScale);
             int nrh = (int)(WIN_H * g_appliedScale);
             if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
@@ -1754,6 +1834,9 @@ int main() {
             g_particles.update(g_world, dt);
         }
 
+        // smoke runs can walk the player, to measure the moving-view cost
+        static const bool smokeWalk = std::getenv("VOXELRT_SMOKE_MOVE") != nullptr;
+        if (smokeWalk) g_player.pos += playerForward(g_player) * (5.f * dt);
         // stream the render window along with the player (all three axes)
         maybeRecenter();
 
@@ -1785,9 +1868,17 @@ int main() {
         //        tracking the sun (residual noise removed by the denoiser)
         //      static, time paused   -> keep accumulating and FREEZE the
         //        frame once converged (zero noise, zero GPU cost)
-        const int spp = g_cfg.renderSamples > 0 ? g_cfg.renderSamples : 1;
         float3 eye = g_player.pos + f3(0, Player::EYE, 0);
         float3 cfwd = playerForward(g_player);
+        // A moving view hard-replaces the frame, so the accumulation is thrown
+        // away and the extra samples of a high preset buy nothing. Trace one
+        // path per pixel while moving (4x cheaper, the denoiser hides the
+        // extra noise) and go back to the configured count as soon as the
+        // view settles, which is when the samples actually converge.
+        const int sppConfigured = g_cfg.renderSamples > 0 ? g_cfg.renderSamples : 1;
+        const bool viewMoving = g_needReset ||
+            len3(eye - g_prevEye) > 1e-5f || len3(cfwd - g_prevFwd) > 1e-5f;
+        const int spp = (g_cfg.adaptiveRes && viewMoving) ? 1 : sppConfigured;
         // exposure / contrast / time-flow / renderer-option changes also
         // invalidate a frozen frame and reset the accumulation
         float exposure = 1.15f * g_cfg.brightness;

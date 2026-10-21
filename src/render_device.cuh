@@ -282,7 +282,17 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
         }
         any=true;
     }
-    if(traceFar(w,ray,hit,maxDist))any=true;
+    // Far proxies cannot be in front of a fine voxel for rays launched
+    // inside the fine window, so the coarse traversal is skipped when the
+    // near geometry was hit - exactly like the DDA path does it. Without
+    // this the hardware path walks the whole 192^3 far grid for EVERY ray,
+    // which costs more than the ray tracing itself (and it grew as the far
+    // grid was uploaded in the background).
+    float3 fineMin=w.windowOrigin;
+    float3 fineLimit=fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
+    bool fromFine=ray.o.x>=fineMin.x&&ray.o.y>=fineMin.y&&ray.o.z>=fineMin.z&&
+                  ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
+    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist))any=true;
     return any;
 }
 #else

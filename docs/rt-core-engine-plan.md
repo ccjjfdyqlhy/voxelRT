@@ -116,7 +116,10 @@ TLAS (IAS, 1 个)
 > 📌 **粒度修正**：网格生成单元是 **chunk（8³ block）**，与 `mesh.cpp` 完全一致；**cell（64³）只是 AS 单元** —— 一个 cell 的 GAS 由它 512 个 chunk 的网格拼成。
 > 这样"编辑一个方块 → 重建一个 chunk 的网格 → 重建一个 cell 的 GAS"这条链最短，也天然与现有 `pendingMeshChunks` 对齐。
 
-⛔ 待补：细分方块（`MAT_SUBDIV`）的小方块几何还没搬到 GPU（CPU 侧仍走 `meshSmallGrid`）。
+✅ **已补齐（混合方案）**：大块几何仍由 GPU 贪心网格化；细分方块（`MAT_SUBDIV`）很少见，
+其几何由 CPU 侧 `meshAppendSubdivChunk()`（与 DDA/OptiX 同一套参考网格器）生成后追加到
+cell 的 device mesh，再一起建 GAS。这样既避免了一次 GPU→CPU 全量回读，也保证三条渲染路径的
+小方块几何逐三角形一致（§4.8）。
 
 ### 1.4 LOD：多套 GAS + 实例替换
 
@@ -351,8 +354,76 @@ cell 锚定在**绝对世界坐标**上，所以走路时结构不变；相机�
 
 1. **稀疏场景偏慢**（demo 慢 27%）：64³ 的 cell GAS 对稀疏几何的裁剪粒度太粗。致密场景则反超 2 倍 —— 这个 trade-off 符合 RT3 的目标场景，但小世界应该自适应地退回 chunk 粒度。
 2. **LOD 场景未适配**（far 慢 3.8×）：mesher 不读 LOD 级别，cell 级 LOD 也还没实现（§1.4）。far 场景的 LOD 网格由 CPU 生成而 RT3 用的是全分辨率网格，两者不同且更贵。
-3. **细分方块缺失**：`MAT_SUBDIV` 的小方块几何仍由 CPU 生成，RT3 后端会漏掉这部分（demo 场景 1 个 chunk 受影响）。
+3. ~~**细分方块缺失**~~ → ✅ **已修复**：`MAT_SUBDIV` 小方块几何现由 CPU 参考网格器生成并追加进 cell 的 device mesh，再建 GAS（§4.8）。
 4. 多设备（双 GPU）：RT3 后端已按设备维护状态，但只在单卡配置上验证过。
+
+### 4.7 修复记录：进游戏崩溃与游戏内帧率（2026-10-22）
+
+**崩溃根因（已修复）**：`rt3_sync_device()` 里的 SBT hit-record 设备缓冲
+（`dev.dHit`）只在第一次同步时 `cudaMalloc`，但记录数
+`hitCount = 有几何的 cell 数 + 1` 会随窗口滑动 / 场景切换而变化。
+标题画面的 demo 世界 cell 集合固定（17 条记录），所以不崩；进游戏后 cell 数
+跳到 61 → `cudaMemcpy` 写入超出 1632 B 的分配 → `cudaErrorInvalidValue` →
+`CUDA_CHECK` 打印并 `exit(1)`。修复：按需增长（`dev.dHitCap`）。
+
+**为什么 bench 测不到**：`voxelbench` 只在开始时同步一次，cell 集合恒定；
+它最后的 1-chunk 滑动发生在最后一次渲染之后，SBT 不再重建。
+
+**游戏内帧率**（RTX 2080 Ti，1280×720，GI + 体积云 + 6 弹射）：
+
+| 配置 | DDA | OptiX | RT3 |
+|---|---:|---:|---:|
+| 修复前（默认 HIGH 4spp） | 45.2 ms（22 fps） | 48.9 ms（20 fps） | 160.5 ms（6 fps）＋崩溃 |
+| 修复后（ADAPTIVE RES 开，移动视角） | **8.6–22.5 ms（45–117 fps）** | 26–36 ms（28–38 fps） | **10.4–12.0 ms（83–96 fps）** |
+
+帧率提升来自：远景 LOD 遍历跳过（RT3 最大项）、IAS/TLAS 不再每帧重建、
+OptiX 滑动只重建真正变化的 chunk、移动时 1 spp、ADAPTIVE RES 兜底。
+
+**F3 帧率显示错误（已修复）**：主循环把 `dt` 钳到 0.033 后再用于帧率统计，
+所以无论真实帧率多低，HUD 都只显示 30 fps。现在统计用真实帧时间，并同时
+显示"毫秒 / 渲染分辨率"。
+
+**方块不渲染（已修复，2026-10-22）**：RT3 下所有体素消失、但球体正常、描边正常。
+根因是**多级 IAS 的变换语义**：cluster IAS 里的 cell 实例变换是在**父级局部空间**
+里生效的（OptiX 会把各级变换复合起来），而代码给的是 cell 的**绝对世界原点**，
+同时 TLAS 那层的 cluster 实例又平移了 cluster 原点 → 平移被算了两次。窗口锚定在
+世界原点附近（bench / 菜单世界）时 cluster 平移为 0，所以看不出来；一旦进游戏
+（窗口锚在绝对坐标 1536 等）整个世界的几何被推到离相机两倍远的地方，
+每条射线都打不到 —— 而球体 GAS 是独立 TLAS 实例、平移为 0，所以只有球体可见；
+描边是 GL 覆盖层，不依赖 RT3 所以也正常。
+修复：cell 实例改用**相对所属 cluster 原点**的平移。验证：主射线命中率从
+**0.0%** 恢复到 **190–280%**（多弹射累计）；bench demo 场景 RT3 vs DDA
+像素平均误差 **2.02/255**（≥32 的像素仅 2.2%）。已知差距仍在：RT3 不生成
+`MAT_SUBDIV` 小方块几何（§1.3 待补项），因此细分小方块与部分装饰细节会缺失。
+
+**已知限制**：OptiX 后端仍是每 chunk 一个 BLAS，滑动时进入面的 chunk 需要
+重建 AS（RT3 的 cell 粒度正是为此设计）；建议在 OPTIONS 里选 `RT3` 或
+`CUDA DDA`。
+
+### 4.8 RT3 小方块（`MAT_SUBDIV`）几何（2026-10-22）
+
+**做法**：GPU mesher 只产出大块面；细分 cell 用 CPU 参考网格器补。
+
+- `meshAppendSubdivChunk()`（`src/mesh.cpp`）：逐 chunk 只输出「细分 cell 的小方块面」以及
+  「与细分 cell 相邻的大块面按 8×8 细分后的面片」（后者是保证交界处不漏水的关键，
+  与 `meshBuildChunkDetailed()` 逐行对齐）。
+- `appendSubdivGeometry()`（`src/rt3/rt3_backend.cu`）：把这些三角形按 chunk 原点平移到
+  cell 局部坐标，追加到 cell 的 device 顶点/索引缓冲（容量不足时整块扩容并 device→device 拷贝），
+  然后才 `buildCellGas()`，所以 GAS 覆盖它们。
+
+**踩到的坑（已写进注释与回归测试）**：追加的**索引**必须统一加上 GPU 大块阶段的顶点数
+`v0`。漏掉这一步时顶点/索引计数、GAS 尺寸、`rt3_tris` 统计全都「看起来正确」，
+但三角形指向的是大块顶点 —— 结果是**小方块不可见**，而且没有任何报错。因此新增
+`rt3_subdiv` 回归测试：对比 CUDA 参考图与 RT3 图（当前像素完全一致，mean 0.00/255；
+带 bug 时 0.38/255 且 70 个像素差 ≥32），并把阈值定在 0.1 以真正卡住这个 bug。
+
+**等价性**：`voxeltest` 的 `small` 视角（专门框住 demo 的小方块楼梯/迷你方块/灯带），
+RT3 vs CUDA 参考从修复前的 **6.28/255（4.87% 像素差 ≥32）** 降到 **0.17/255（0.27%）**。
+
+**性能**：demo 场景三角形 15 542 → 16 414（+872），单帧中位 5.46 ms（修复前 5.45 ms），
+即小方块几何的代价可以忽略。
+
+**开关**：`VOXELRT_RT3_NO_SUBDIV=1` 可关闭该 pass（用于二分/复现修复前行为）。
 
 ---
 
@@ -474,3 +545,7 @@ ctest --test-dir build --output-on-failure
 | 2026-10-20 | **M0 尖刺完成**：新增 `src/rt3/`（`rt3_kernels.cu` + `rt3_bench.cpp`）与 `rt3bench` 工具、ctest 用例 `rt3_spike`。R1 风险解除（面数 ×10 → 耗时 +35%）；R2 多级 IAS 可用且几何一致、refit 可换 child handle；新增"cell GAS 构建成本"为主要风险（§4） |
 | 2026-10-20 | **M1 第一步：GPU 贪心网格化落地**。新增 `src/rt3/rt3_mesh.{h,cu}` 与 `rt3meshbench` 工具、ctest 用例 `rt3_mesh`。输出与 CPU 网格化**逐字节相同**（48³ 窗口 110 592 个 chunk 全部一致），速度快 13×（199.4 ms → 15.1 ms）。网格粒度确认为 chunk，cell 只作 AS 单元（§1.3 / §4.4） |
 | 2026-10-21 | **M1 完成，RT3 后端可渲染**。新增 `src/rt3/rt3_backend.{h,cu}`（cell GAS → cluster IAS → TLAS、绝对世界锚定、浮动原点、增量更新）并接入渲染器（`RT_BACKEND_RT3`，`--rt3 1`）。首帧结构构建 **26 ms**（对比现状 4.73 s）；terrain 场景快于现有 OptiX **2.04×**；demo 场景图像与 OptiX 差 **0.104/255**（§4.6） |
+| 2026-10-22 | **UI 修复**。① 设置页滚动区域第一行被 scissor 裁掉（行以基线为锚点向上延伸 16–32 px，而裁剪区顶边正好在锚点处）：内容下方新增 `OP_HEAD=34` 头部留白，内容高度按"最后一行锚点 + 下探量"重算，Graphics/Renderer/Keybind/Infra 各页第一行完整可见。② 文本每个字母缺一列像素：字体图集用 `GL_NEAREST` 采样，而居中的标签/数值把原点放在半像素上，采样整体偏移半个 texel → 每个字形丢掉最后一列。`drawText()` 现在把原点和字块尺寸吸附到整像素。③ MAX FPS / VSYNC / RENDER ENGINE 的标签被数值框盖住（两者同在 `opContentX()`），标签移到左侧。④ 新增 ADAPTIVE RES 行。 |
+| 2026-10-22 | **RT3 小方块几何接入**。新增 `meshAppendSubdivChunk()`（CPU 参考网格器，只出细分 cell 的小方块面与相邻大块面的 8×8 细分片）与 `appendSubdivGeometry()`（追加进 cell device mesh 后再建 GAS）。新增 `rt3_subdiv` 回归测试（CUDA 参考图 vs RT3，阈值 0.1/255，可捕获"索引没加 v0 偏移"这类静默错误）。demo 场景小方块视角误差 6.28 → 0.17/255（§4.8）。|
+| 2026-10-22 | **许可证合规**。`LICENSE`（MIT）+ `THIRD_PARTY_NOTICES.md`；GMP 改为**动态链接**（`VOXELRT_GMP_MODE=dynamic` 默认，满足 LGPL-3.0 §4 可替换要求），并把 `mpf_class` 换成 C API 以去掉静态 `libgmpxx` 依赖；LanaPixel 图集附 OFL-1.1 与版权行；OptiX / CUDA 附 NVIDIA EULA 说明（商业分发需按 SDK §1.5 通知 NVIDIA）。游戏内新增 `OPTIONS -> LEGAL` 页展示全部声明（`tools/gen_notices.py` 从 markdown 生成 `src/third_party_notices.h`）。|
+| 2026-10-22 | **RT3 进游戏崩溃 / 帧率修复**。① `rt3_sync_device()` 的 SBT hit-record 设备缓冲只分配一次，而记录数随进出窗口的 cell 数变化 → 进游戏第一帧 `cudaMemcpy` 越界（`CUDA_ERROR_INVALID_VALUE`，进程退出）。改为按需增长（§4.7）。② `rt3_sync_world()` 每次 sync 都 `version+1`，使 `rt3_sync_device()` 的"无变化"早退永远不成立，cluster IAS + TLAS **每帧全量重建**；版本号现在只在 plan 真正变化（cell 集合 / 待重建 cell / 窗口几何）时才变。稳态 `rebuild 0 / total 0.0 ms`。③ `buildSphereGas()` 每次调用重新 `cudaMalloc` 却不释放旧缓冲 → 每帧显存泄漏，已修。④ OptiX/RT3 的 `traceScene()` 对**每一条**射线都走 192³ 远景 LOD 遍历（DDA 命中近场即跳过），远景网格在后台逐步上传时开销随之增长（实测单帧 18 ms → 350 ms）；现与 DDA 一致：命中近场即跳过，并用 `WorldGPU::windowOrigin` 把精细窗口换算到 RT3 的世界坐标。⑤ OptiX 后端窗口滑动时把进入面的全部 chunk（约 1024 个）都重建 mesh+BLAS，滑动卡顿 ~587 ms；现只重建体素或 LOD 级别真正变化的 chunk（卡顿降到 ~26 ms）。⑥ 游戏内默认 4 spp、体积云占单帧 62%、远景把 `traceDist` 扩到 768 方块：新增 ADAPTIVE RES（自动降/升内部分辨率）＋移动时 1 spp（§4.7）。|

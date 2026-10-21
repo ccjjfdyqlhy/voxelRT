@@ -65,6 +65,7 @@ void setDefaults() {
     g_cfg.maxFps = 0;          // unlimited by default
     g_cfg.vsync = 0;           // off: the frame pacer keeps 30/60 from halving
     g_cfg.renderBackend = 0;   // CUDA DDA, the safe default
+    g_cfg.adaptiveRes = 1;     // keep the frame rate smooth on heavy settings
     // ---- Overlay
     g_cfg.crosshairEnabled = 1;
     g_cfg.crosshairSize = 14.f;
@@ -125,6 +126,7 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "max_fps"))      g_cfg.maxFps = (int)v;
     else if (!strcmp(k, "vsync"))        g_cfg.vsync = (int)v;
     else if (!strcmp(k, "render_backend")) g_cfg.renderBackend = (int)v;
+    else if (!strcmp(k, "adaptive_res"))   g_cfg.adaptiveRes = (int)v;
     // ---- Overlay
     else if (!strcmp(k, "crosshair_enabled"))    g_cfg.crosshairEnabled = (int)v;
     else if (!strcmp(k, "crosshair_size"))       g_cfg.crosshairSize = (float)v;
@@ -179,6 +181,21 @@ void config_load() {
     setDefaults();
     FILE* f = fopen(CONFIG_FILE, "r");
     if (!f) return;
+    // Read the file twice: the first pass only learns which preset is saved,
+    // so that preset's values can be laid down BEFORE the individual keys.
+    // (The preset used to be applied after the file, which silently threw
+    // away every per-option tweak - e.g. a saved "render_samples 1" was
+    // overwritten with the preset's 4.)
+    int savedPreset = -1;
+    {
+        char k[64];
+        double v;
+        while (fscanf(f, "%63s %lf", k, &v) == 2)
+            if (!strcmp(k, "render_preset")) { savedPreset = (int)v; break; }
+        rewind(f);
+    }
+    if (savedPreset >= RP_LOW && savedPreset < RP_CUSTOM)
+        renderPresetApply(savedPreset);
     char k[64];
     double v;
     while (fscanf(f, "%63s %lf", k, &v) == 2) applyPair(k, v);
@@ -191,9 +208,7 @@ void config_load() {
     g_cfg.vsync = g_cfg.vsync ? 1 : 0;
     if(g_cfg.maxFps>300)g_cfg.maxFps=300;
     if(g_cfg.renderBackend<0||g_cfg.renderBackend>2)g_cfg.renderBackend=0;
-    // a saved non-custom preset re-applies its full set of values
-    if (g_cfg.renderPreset >= RP_LOW && g_cfg.renderPreset < RP_CUSTOM)
-        renderPresetApply(g_cfg.renderPreset);
+    g_cfg.adaptiveRes = g_cfg.adaptiveRes ? 1 : 0;
 }
 
 void config_save() {
@@ -210,6 +225,7 @@ void config_save() {
     fprintf(f, "max_fps %d\n", g_cfg.maxFps);
     fprintf(f, "vsync %d\n", g_cfg.vsync);
     fprintf(f, "render_backend %d\n", g_cfg.renderBackend);
+    fprintf(f, "adaptive_res %d\n", g_cfg.adaptiveRes);
     // ---- Overlay
     fprintf(f, "crosshair_enabled %d\n", g_cfg.crosshairEnabled);
     fprintf(f, "crosshair_size %.0f\n", g_cfg.crosshairSize);
