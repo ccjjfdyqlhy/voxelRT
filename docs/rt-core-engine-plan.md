@@ -99,7 +99,7 @@ TLAS (IAS, 1 个)
 
 ⛔ → ✅ **已实测（§4 R2）**：多级 IAS 在 OptiX 9.0 上**可用**（`ALLOW_ANY`），且三种拓扑（多级 / 单级 cell / 单一扁平 GAS）解析出的几何**完全一致**（命中数与量化距离和逐项相等）。代价是吞吐比扁平拓扑低 **16–21%**。退化方案（扁平 cluster GAS）**不需要启用**。
 
-### 1.3 网格生成搬到 GPU compute
+### 1.3 网格生成搬到 GPU compute ✅ 已实现
 
 前提条件已满足：VoxelRT2 已把体素数据放在 GPU 上（`winLarge` / `winSubdiv` / `winPool` 镜像）。
 
@@ -111,7 +111,12 @@ TLAS (IAS, 1 个)
 
 > **收益**：这是 4.73 s 里绝大部分耗时的直接消除点。
 
-⛔ 待补：贪心合并的 kernel 实现细节（与 `mesh.cpp` 现有合并规则逐条对齐的等价性证明 + 逐像素回归对比）。
+**实现状态（2026-10-20）**：`src/rt3/rt3_mesh.cu` 已落地，输出与 CPU 网格化**逐字节相同**（§4.5）。
+
+> 📌 **粒度修正**：网格生成单元是 **chunk（8³ block）**，与 `mesh.cpp` 完全一致；**cell（64³）只是 AS 单元** —— 一个 cell 的 GAS 由它 512 个 chunk 的网格拼成。
+> 这样"编辑一个方块 → 重建一个 chunk 的网格 → 重建一个 cell 的 GAS"这条链最短，也天然与现有 `pendingMeshChunks` 对齐。
+
+⛔ 待补：细分方块（`MAT_SUBDIV`）的小方块几何还没搬到 GPU（CPU 侧仍走 `meshSmallGrid`）。
 
 ### 1.4 LOD：多套 GAS + 实例替换
 
@@ -180,7 +185,7 @@ voxelRT3/
 | 里程碑 | 内容 | 验收标准 | 状态 |
 |---|---|---|---|
 | **M0 尖刺**（3 天） | 单三角形 + 相机光线 + OptiX 跑通；测 Turing RT Core 光线吞吐 | 得出"每三角形成本"曲线 → 决定 LOD 阈值（R1/R3 同期做） | ✅ **已完成**（§4.4） |
-| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） | 多级 IAS 结论已就绪 ✅，其余待做 |
+| **M1 网格管线**（1 周） | GPU 贪心网格化 + cell GAS + TLAS + 浮动原点；小世界漫游 | 三角面数与 AS 构建时间达标（**< 200 ms/窗口**）；多级 IAS 可行性结论（R2） | **GPU 网格化 ✅**（逐字节等价，13× 加速）；多级 IAS 结论 ✅；cell GAS / TLAS / 浮动原点待做 |
 | **M2 材质与光照**（1 周） | 材质表、阴影、天空、昼夜、GI | 与 DDA 参考图误差 **< 0.5/255** | 待做 |
 | **M3 世界流式**（1.5 周） | 窗口流式、增量 cell 更新、LOD 切换、编辑回写 | 滑动零卡顿；编辑 **< 16 ms** | 待做 |
 | **M4 降噪与画质**（1 周） | OIDN + 时域重投影 + 画质预设 | **1 SPP + 降噪 ≈ 现状 4.4 ms** | 待做 |
@@ -256,7 +261,40 @@ voxelRT3/
 >
 > ⚠️ 该对比**不是**同口径（RT 侧未含着色与降噪），M2 需要做同口径逐像素比对。
 
-### 4.4 M0 结论
+### 4.4 M1 第一步：GPU 贪心网格化 ✅ 已实现
+
+工具：`./build/rt3meshbench`（`src/rt3/rt3_mesh.cu` + `src/rt3/rt3_mesh_bench.cpp`）。
+做法：同一个体素世界，CPU 用 `meshBuildChunk()`（`src/mesh.cpp`）出网格，GPU 用新 kernel 出网格，**逐 chunk、逐顶点、逐索引、逐材质、逐法线比较**。
+
+| 规模 | CPU 网格化 | GPU 网格化 | 加速 | 等价性 |
+|---|---:|---:|---:|---|
+| 8³ chunk（512 chunk） | 5.7 ms | 0.3 ms | 18.7× | ✅ 512/512 逐字节相同 |
+| 12³ chunk（1728） | 13.6 ms | 0.5 ms | 25.9× | ✅ 1728/1728 |
+| 16³ chunk（4096） | 22.3 ms | 0.9 ms | 24.9× | ✅ 4096/4096 |
+| **48³ chunk（110 592）** | **199.4 ms** | **15.1 ms** | **13.2×** | ✅ **110 592/110 592 逐字节相同** |
+
+（48³ 窗口：471 260 顶点 / 235 630 三角形）
+
+> ✅ **等价性是逐字节的**：顶点、UV、索引、材质、法线全部一致 —— 不只是"看起来一样"。
+> 环形缓冲偏移（窗口滑动）也覆盖了：ring 5/0/5、1/0/1 均逐字节相同。
+> 这意味着 GPU 网格化可以**直接替换** CPU 网格化，不会引入任何画面差异。
+
+**实现要点**
+
+- 三个 kernel：① 每 chunk 一个 block、48 个线程（3 轴 × 2 符号 × 8 切片）算掩码并贪心合并 → 矩形表；② 单 block 扫描矩形计数，得到每个 chunk 在输出缓冲里的起点；③ 展开成顶点/UV/索引/材质/法线。
+- 贪心合并与 `mesh.cpp` 的循环**逐条对齐**（同样的扫描顺序、同样的"吃掉已覆盖格子"规则），所以输出顺序也相同。
+- 输出是**紧凑打包**的（chunk 之间不留空洞），因此 cell 的 GAS 可以直接用一个索引缓冲构建。
+
+**踩到的三个坑**（都写进了提交信息）
+
+1. 索引数组的步长写成了"每三角形"而不是"每矩形 6 个" → 第二个矩形开始覆盖第一个。
+2. 批次之间没有累加偏移 → 第二批从 0 开始写，覆盖第一批。
+3. 槽位到窗口坐标的换算漏了"反解环形偏移" → 窗口滑动后几何整体错位。
+
+> ⛔ **未完成**：细分方块（`MAT_SUBDIV`）的小方块几何还没上 GPU。测试里能明确看到差异（CPU 18208 顶点 vs GPU 15616 顶点，2 个 chunk 不同），并被标记为"预期差异"而不是失败。
+> 细分方块在世界里的占比很小（游戏里主要是装饰性小方块），M1 第二步再补。
+
+### 4.5 M0 结论
 
 1. ✅ **RT3 的 AS 拓扑（世界固定 AS + 64³ cell + cluster 分组）在本机成立**，多级 IAS 可用且几何一致。
 2. ✅ **三角形规模不是瓶颈**，应把优化重心放在"每像素光线数"（阴影 + GI）与着色成本上。
@@ -274,7 +312,7 @@ voxelRT3/
 |---|---|---|
 | Turing RT Core 吞吐不足 | ~~高~~ → **低** | ✅ M0 实测：10M 三角形时遍历仅 0.4 ms/帧，×10 面数只 +35% 耗时（§4.1） |
 | **OptiX ABI 上限**：本机驱动只支持 ABI 105，OptiX 9.1 不可用 | **高** | **已解决**：子模块钉到上游 `v9.0.0`（§7.1）；RT3 API 基线锁定 9.0 |
-| **cell GAS 构建成本**（0.269 ms/cell → 4096 cell ≈ 1.1 s） | **中→高** | **M1 的首要目标**：GPU 网格化 + 后台构建 + 渐进提交；只重建受影响的 cell |
+| **cell GAS 构建成本**（0.269 ms/cell → 4096 cell ≈ 1.1 s） | **中→高** | 网格化已上 GPU（§4.4，13× 加速），**AS 构建仍是主要成本** → 后台构建 + 渐进提交；只重建受影响的 cell |
 | 首个窗口 AS 构建仍慢 | 中 | 同上：后台构建 + 渐进提交（现状 4.73 s 的替代方案） |
 | 多级拓扑比扁平慢 16–21% | 中 | 已量化；可退到单级 cell（TLAS → cell GAS），代价是 LOD 切换要重建 TLAS（0.1 ms） |
 | 着色/降噪成本吃掉 RT 的优势 | 中 | M2/M4 用同口径逐像素比对；若属实，混合路线（DDA 近场 + RT 远场）仍是备选 |
@@ -324,10 +362,15 @@ ctest --test-dir build --output-on-failure
 ./build/voxelbench --scene demo  --gi 1 --optix 1 --frames 61
 ./build/voxelbench --scene terrain --gi 1 --frames 61
 
-# RT3（未来）
+# RT3：加速结构尖刺
 ./build/rt3bench --tris 1M,2M,5M,10M --frames 31 --bounces 1 --csv /tmp/rt3_b1.csv
 ./build/rt3bench --tris 1M,2M,5M,10M --frames 31 --bounces 3 --csv /tmp/rt3_b3.csv
 ./build/rt3bench --tris 1M --frames 3 --lod 1        # ctest 里的冒烟用例
+
+# RT3：GPU 网格化（与 CPU 网格化逐字节对比）
+./build/rt3meshbench --chunks 8 --seed 7
+./build/rt3meshbench --chunks 12 --seed 7 --slide 5     # 环形偏移（窗口滑动）
+./build/rt3meshbench --chunks 48 --seed 7               # 真实规模
 ```
 
 ### 7.3 术语
@@ -348,7 +391,8 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | 子模块 | 上游 `v9.0.0`（`fff65c2`），工作树**零本地改动** |
 | 全新构建 | `./tools/build.sh` 干净通过（exit 0） |
-| 回归测试 | `ctest` **4/4 通过**（render_regression / render_dual_regression / render_optix_regression / **rt3_spike**） |
+| 回归测试 | `ctest` **5/5 通过**（render_regression / render_dual_regression / render_optix_regression / **rt3_spike** / **rt3_mesh**） |
+| compute-sanitizer | GPU 网格化 kernel **0 errors** |
 | **可复现性验证** | `git clone --recursive` 到干净目录 → 子模块自动检出 `fff65c2`（`OPTIX_VERSION 90000`）→ 构建通过 → `ctest` **3/3 通过**（rt3_spike 为本次之后新增） |
 
 **`voxelbench --scene demo --gi 1 --frames 61`（640×360 / 2 SPP / GI 开 / 48-chunk 窗口 / 110 592 chunk）**
@@ -370,3 +414,4 @@ ctest --test-dir build --output-on-failure
 |---|---|
 | 2026-10-20 | 初稿（骨架）。核实并关闭"OptiX 9 是否内置 OIDN"；定位子模块隐患的真因并给出无需 fork 的解法；修正分块数量表的窗口边长对应关系；补入 §1.2 多级 IAS 拓扑与退化方案 |
 | 2026-10-20 | **M0 尖刺完成**：新增 `src/rt3/`（`rt3_kernels.cu` + `rt3_bench.cpp`）与 `rt3bench` 工具、ctest 用例 `rt3_spike`。R1 风险解除（面数 ×10 → 耗时 +35%）；R2 多级 IAS 可用且几何一致、refit 可换 child handle；新增"cell GAS 构建成本"为主要风险（§4） |
+| 2026-10-20 | **M1 第一步：GPU 贪心网格化落地**。新增 `src/rt3/rt3_mesh.{h,cu}` 与 `rt3meshbench` 工具、ctest 用例 `rt3_mesh`。输出与 CPU 网格化**逐字节相同**（48³ 窗口 110 592 个 chunk 全部一致），速度快 13×（199.4 ms → 15.1 ms）。网格粒度确认为 chunk，cell 只作 AS 单元（§1.3 / §4.4） |

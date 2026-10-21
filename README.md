@@ -106,6 +106,7 @@ This produces:
 - `build/voxelregress` — headless GPU regression tests (DDA, dual, OptiX)
 - `build/voxelbench` — reproducible image and timing benchmarks
 - `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
+- `build/rt3meshbench` — VoxelRT3 GPU mesher: compares the GPU greedy mesher against the CPU mesher chunk by chunk
 
 Run the game:
 
