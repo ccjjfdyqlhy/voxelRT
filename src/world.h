@@ -147,6 +147,17 @@ public:
     bool setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m);
     bool setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m);
 
+    // ---- water sources for the fluid simulation
+    // The water the player places is a source: it feeds the simulation
+    // forever. Natural terrain water (the sea, the lakes) is NOT a source --
+    // it is scenery and never drains.
+    std::unordered_set<I64Key, I64Hash> waterSources;
+    bool addWaterSourceAbs(int64_t x, int64_t y, int64_t z);
+    void removeWaterSourceAbs(int64_t x, int64_t y, int64_t z);
+    bool isWaterSource(int64_t x, int64_t y, int64_t z) const {
+        return waterSources.count(I64Key{x, y, z}) != 0;
+    }
+
     // ---- spheres (absolute coordinates)
     bool addSphereAbs(double x, double y, double z, float r, int mat);
     bool removeSphere(int idx);

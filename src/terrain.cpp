@@ -1,5 +1,6 @@
 #include "terrain.h"
 #include "renderer.h"
+#include "water.h"
 #include "world.h"
 
 #include <cmath>
@@ -98,7 +99,7 @@ float fbm3(double x, double y, double z, int oct,
 // smoothly into the natural terrain so there is no visible wall.
 constexpr int64_t FLAT_CX = 64, FLAT_CZ = 90, FLAT_R = 240;
 constexpr float  FLAT_BLEND = 24.f;
-constexpr int    SEA_LEVEL = 3; // first empty Y above the water surface
+constexpr int    SEA_LEVEL = WATER_SEA_LEVEL; // first empty Y above the water surface
 
 inline float flatMask(int64_t bx, int64_t bz) {
     int64_t dx = bx > FLAT_CX ? bx - FLAT_CX : FLAT_CX - bx;

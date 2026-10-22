@@ -1,5 +1,6 @@
 // Reproducible offline workloads. Run from a scratch directory: no save writes.
 #include "renderer.h"
+#include "water.h"
 #include "rt3/rt3_backend.h"
 #include "mesh.h"
 #include "world.h"
@@ -21,7 +22,7 @@ int main(int argc,char** argv) {
     int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0;
     const char* workload="demo";const char* image=nullptr;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
@@ -42,6 +43,25 @@ int main(int argc,char** argv) {
     c.spp=spp;c.bounces=6;c.gi=gi;c.cloudQuality=2;c.cloudCache=cache;c.reproject=history;c.reference=reference;
     if(!strcmp(workload,"demo")||!strcmp(workload,"sky")) {
         w.buildDemo();if(!strcmp(workload,"sky"))target=f3(64,70,87);
+    } else if(!strcmp(workload,"ocean")) {
+        // A pool of water with a sandy floor, seen from just above the
+        // surface: the scene exercises the wave normals, the refraction and
+        // the depth-dependent absorption.
+        w.winCX=0;w.winCZ=0;w.winCY=0;
+        for(int x=-60;x<60;++x)for(int z=-60;z<60;++z) {
+            w.setLargeAbs(x,0,z,MAT_SAND);
+            for(int y=1;y<=5;++y) w.setLargeAbs(x,y,z,MAT_WATER);
+            for(int y=6;y<=14;++y) w.setLargeAbs(x,y,z,MAT_EMPTY);
+        }
+        // a few rocks breaking the surface
+        for(int i=0;i<6;++i) {
+            const int rx=-40+i*17, rz=-30+i*11;
+            w.setLargeAbs(rx,1,rz,MAT_STONE);
+            w.setLargeAbs(rx,2,rz,MAT_STONE);
+        }
+        w.windowDirty=true;
+        c.pos=f3(6.f,6.6f,44.f);target=f3(-2.f,2.6f,-40.f);c.cloudQuality=0;
+        c.dayTime=250;
     } else {
         w.winCX=48;w.winCZ=48;int top;uint8_t material;bool water;
         int center=w.winChunksX*CHUNK/2;terrainLODColumn(w.originBlockX()+center,w.originBlockZ()+center,top,material,water);
@@ -56,6 +76,7 @@ int main(int argc,char** argv) {
     }
     c.fwd=norm3(target-c.pos);c.right=norm3(cross3(c.fwd,f3(0,1,0)));c.up=norm3(cross3(c.right,c.fwd));
     c.originX=(float)w.originX();c.originY=(float)w.originY();c.originZ=(float)w.originZ();
+    setWaterParams(c,(double)c.dayTime,w.originX(),w.originZ());
     w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
     auto t=Clock::now();w.syncGPU();rt_wait();printf("initial_sync_ms=%.3f chunks=%zu\n",elapsed(t),w.cache().size());
     if(lod){t=Clock::now();w.waitFarLOD();printf("far_build_wait_ms=%.3f grid=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().cells.size());}

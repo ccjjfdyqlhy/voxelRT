@@ -106,6 +106,21 @@ inline const char* matName(uint8_t m) {
     }
 }
 
+// ---------------------------------------------------------------- water
+// Number of directional waves in the shared wave field (the table itself lives
+// in water.h). Declared here because WaterParams travels to the GPU inside
+// CamParams, and water.h includes renderer.h -- so the struct must live here.
+static constexpr int WATER_NWAVES = 4;
+
+// Per-frame GPU-side water state. Each wave's origin phase is pre-reduced on
+// the host in double precision so window-relative float coordinates stay exact
+// even arbitrarily far from the world origin; see water.h for why.
+struct WaterParams {
+    float t;                    // absolute time, seconds
+    float px[WATER_NWAVES];     // fmod(kx_i * originX, 2*pi)
+    float pz[WATER_NWAVES];     // fmod(kz_i * originZ, 2*pi)
+};
+
 // ---------------------------------------------------------------- objects
 struct SphereObj {
     float x, y, z, r;
@@ -170,6 +185,12 @@ struct CamParams {
     int    resetHistory = 0; // scene edits / lighting discontinuities
     int    tileY0 = 0;  // first absolute frame row rendered by this device
     int    tileH  = 0;  // rows rendered by this device (includes denoise halo)
+    // ---- water: built on the host from the double absolute window origin, so
+    // the shared wave field stays exact far from the world origin (water.h)
+    WaterParams water{};
+    // the eye is below the water surface: the primary ray then starts inside
+    // the water body, so the whole path is attenuated and tinted by it
+    int    underwater = 0;
 };
 
 // Occupancy is conservative. Coarse materials are used only for explicit LOD.

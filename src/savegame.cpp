@@ -22,7 +22,8 @@ const uint32_t JRN_MAGIC   = 0x324A5756; // 'VWJ2'
 const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3,
-                         REC_MEDIUM = 4 }; // aligned 4x4x4 small-slot group
+                         REC_MEDIUM = 4,     // aligned 4x4x4 small-slot group
+                         REC_WATER_SOURCE = 5 }; // a water source for the fluid
 
 const long JOURNAL_COMPACT_BYTES = 8L * 1024 * 1024;
 
@@ -295,6 +296,17 @@ size_t applyJournalRecord(World& w, uint8_t type, const uint8_t* p,
         if (type == REC_SPH_ADD) w.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
         else                     w.removeSphereNear(s);
         return 32;
+    }
+    if (type == REC_WATER_SOURCE) {
+        if (!take(25)) return 0;
+        int64_t x, y, z;
+        std::memcpy(&x, p, 8); p += 8;
+        std::memcpy(&y, p, 8); p += 8;
+        std::memcpy(&z, p, 8); p += 8;
+        const uint8_t add = *p; p += 1;
+        if (add) w.addWaterSourceAbs(x, y, z);
+        else     w.removeWaterSourceAbs(x, y, z);
+        return 25;
     }
     return 0; // unknown record type: stop
 }
@@ -571,6 +583,12 @@ void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat) {
     jput((uint8_t)REC_MEDIUM);
     jput(sx); jput(sy); jput(sz);
     jput(mat);
+}
+
+void save_journal_water_source(int64_t x, int64_t y, int64_t z, bool add) {
+    jput((uint8_t)REC_WATER_SOURCE);
+    jput(x); jput(y); jput(z);
+    jput((uint8_t)(add ? 1 : 0));
 }
 
 void save_journal_sphere_add(const SphereD& s) {
