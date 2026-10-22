@@ -176,7 +176,20 @@ int main(int argc,char** argv) {
         auto c=camera();rt_render(c);std::vector<unsigned char> original(rt_pixels(),rt_pixels()+c.width*c.height*4);auto serial=rt_frame_serial();c.exposure=.5f;rt_postprocess(c);
         require(rt_frame_serial()==serial+1,"postprocess serial");
         c.exposure=1.15f;rt_postprocess(c);require(std::equal(original.begin(),original.end(),rt_pixels()),"tonemap changes must not discard HDR samples");
-        require(rt_resize(192,108),"frame resize");rt_render(camera(192,108));
+        require(rt_resize(192,108),"frame resize");
+        // The temporal history has to survive a resolution change: the
+        // adaptive resolution walks the render scale up and down while the
+        // view settles, and dropping the history on every change restarted
+        // the accumulation - the noise re-converged three or four times
+        // before the scale stopped moving.
+        {
+            auto resized=moving;resized.width=192;resized.height=108;resized.tileH=108;
+            resized.resetHistory=0;++resized.frame;rt_render(resized);
+            int reusedAfterResize=rt_debug_history_reuse();
+            printf("history reused after resize=%d\n",reusedAfterResize);
+            require(reusedAfterResize>50,"a resolution change must keep the temporal history");
+        }
+        rt_render(camera(192,108));
         double cost=benchmark(camera(192,108),21);printf("backend=%s gpu_mode=%d median_ms=%.4f\n",optix?"optix":"dda",rt_gpu_mode(),cost);
         require(rt_resize(160,90),"save fixture frame resize");savedFarRegression();
         rt_shutdown();puts("PASS optimization regressions");return 0;
