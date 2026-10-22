@@ -248,6 +248,45 @@ add_test(NAME rt3_subdiv COMMAND rt3_subdiv_test
 set_tests_properties(rt3_subdiv PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
     SKIP_RETURN_CODE 77)
 
+# RT3 backend regressions: the far-LOD proxies must not float above the
+# ground (coordinate space) and a newly placed block must show its material.
+add_executable(rt3_regress_test src/rt3/rt3_regress_test.cpp
+    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_include_directories(rt3_regress_test PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(rt3_regress_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(rt3_regress_test PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(rt3_regress_test voxelrt_optix_ptx)
+target_compile_options(rt3_regress_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME rt3_regress COMMAND rt3_regress_test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
+set_tests_properties(rt3_regress PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
+    SKIP_RETURN_CODE 77)
+
+# M2 acceptance: every material (and every texture material) has to render
+# the same in the RT3 backend as in the reference backends, with the full
+# lighting path (sun + shadows + GI + sky).
+add_executable(rt3_material_test src/rt3/rt3_material_test.cpp
+    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_include_directories(rt3_material_test PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(rt3_material_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(rt3_material_test PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(rt3_material_test voxelrt_optix_ptx)
+target_compile_options(rt3_material_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME rt3_material COMMAND rt3_material_test
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(rt3_material PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
+    SKIP_RETURN_CODE 77)
+
 # Smoke test for the M0 spike: builds a small scene, checks that the three
 # acceleration-structure topologies resolve the same geometry.
 add_test(NAME rt3_spike COMMAND rt3bench --tris 1M --frames 3 --lod 1)

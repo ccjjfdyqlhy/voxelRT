@@ -71,7 +71,12 @@ constexpr int kCellChunks = 8;                    // chunks per cell edge
 constexpr int kChunksPerCell = kCellChunks * kCellChunks * kCellChunks;      // 512
 constexpr int kClusterCells = 8;                  // cells per cluster edge
 constexpr int kCellsPerCluster = kClusterCells * kClusterCells * kClusterCells;
-constexpr double kRebaseLimit = 262144.0;         // 2^18 blocks
+// The floating origin follows the camera: it is moved once the camera
+// walked this many blocks away from it. 256 blocks keeps every float32
+// coordinate of the instance translations well below a thousandth of a block
+// (float32 has ~7 decimal digits), while the rebase itself only rebuilds
+// the TLAS (0.1 ms), never the geometry.
+constexpr double kRebaseLimit = 256.0;            // blocks
 constexpr int kCellBlocks = kCellChunks * 8;      // 64 blocks per cell edge
 
 uint64_t cellKey(int64_t cx, int64_t cy, int64_t cz) {
@@ -118,6 +123,14 @@ struct Plan {
     int cellMaxX = 0, cellMaxY = 0, cellMaxZ = 0;
     std::vector<uint64_t> keys;          // the cells in the window, in order
     std::vector<uint64_t> dirty;         // the cells whose content changed
+    // The dirty cells ACCUMULATE over the plans of one frame. The world
+    // clears its pending list after every sync, so a second sync before the
+    // next render (a window slide, a render distance change) would drop the
+    // cells that the first sync had marked - and the edited cell would keep
+    // its old mesh forever (the placed block stayed invisible). Every entry
+    // remembers the plan version that introduced it, so a device picks up
+    // exactly the cells it has not applied yet.
+    std::vector<std::pair<uint64_t, uint64_t>> dirtyQueue;   // (version, cell)
     bool fullRebuild = true;
     uint64_t version = 0;                // bumped for every new plan
 };
@@ -138,6 +151,7 @@ struct Device {
     CUdeviceptr sphereData = 0;
     CUdeviceptr sphereAabb = 0;
     unsigned sphereCount = 0;
+    uint64_t sphereHash = 0;          // detects a change of the sphere set
 
     // the work this device still has to do
     uint64_t appliedVersion = 0;
@@ -470,25 +484,46 @@ bool initRuntime() {
 }
 
 // ------------------------------------------------------------------ spheres
+// The spheres are analytic primitives in their own GAS. They live in the
+// window-local mirror, so they are copied to the host and moved into the
+// world relative frame before the GAS is built. The GAS is only rebuilt when
+// the sphere set (or the frame offset, which a rebase changes) actually
+// changed - otherwise every sync would rebuild it.
+// Returns true when the GAS was rebuilt.
 bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double offsetY,
                     double offsetZ) {
     const unsigned n = (unsigned)gpu.numSpheres;
-    if (dev.sphereCount != n || !dev.sphereGas) {
-        if (dev.sphereData) cudaFree((void*)dev.sphereData);
-        if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
-        if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
-        dev.sphereData = dev.sphereAabb = dev.sphereStorage = 0;
-        dev.sphereGas = {};
-        dev.sphereCount = n;
+    std::vector<SphereObj> spheres(n);
+    if (n) {
+        if (!gpu.spheres) return false;
+        CUDA_CHECK(cudaMemcpy(spheres.data(), (void*)gpu.spheres,
+                              (size_t)n * sizeof(SphereObj), cudaMemcpyDeviceToHost));
     }
+    // The hash covers the count, the frame offset and every sphere, so a
+    // rebase (which moves all of them) rebuilds the GAS as well.
+    uint64_t hash = 1469598103934665603ull;
+    auto mix = [&hash](uint64_t v) { hash ^= v; hash *= 1099511628211ull; };
+    auto mixCoord = [&mix](double v) { mix((uint64_t)(int64_t)std::llround(v * 64.0)); };
+    mix(n);
+    mixCoord(offsetX); mixCoord(offsetY); mixCoord(offsetZ);
+    for (unsigned i = 0; i < n; ++i) {
+        mix((uint64_t)(uint32_t)spheres[i].mat);
+        mixCoord(spheres[i].x); mixCoord(spheres[i].y); mixCoord(spheres[i].z);
+        mixCoord(spheres[i].r);
+    }
+    if (hash == dev.sphereHash && dev.sphereCount == n) return false;
+    dev.sphereHash = hash;
+
+    if (dev.sphereData) cudaFree((void*)dev.sphereData);
+    if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
+    if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
+    dev.sphereData = dev.sphereAabb = dev.sphereStorage = 0;
+    dev.sphereGas = {};
+    dev.sphereCount = n;
     if (n == 0) return true;
-    if (!gpu.spheres) return false;
 
     // the sphere data lives on the device: bring it over, move it into the
     // world relative frame and upload it again
-    std::vector<SphereObj> spheres(n);
-    CUDA_CHECK(cudaMemcpy(spheres.data(), (void*)gpu.spheres,
-                          (size_t)n * sizeof(SphereObj), cudaMemcpyDeviceToHost));
     for (unsigned i = 0; i < n; ++i) {
         spheres[i].x = (float)(spheres[i].x + offsetX);
         spheres[i].y = (float)(spheres[i].y + offsetY);
@@ -501,11 +536,6 @@ bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double off
         aabb[i * 6 + 2] = s.z - s.r; aabb[i * 6 + 3] = s.x + s.r;
         aabb[i * 6 + 4] = s.y + s.r; aabb[i * 6 + 5] = s.z + s.r;
     }
-    // the buffers are re-created on every call, so the previous ones have
-    // to be released first - otherwise every frame leaked the sphere data
-    if (dev.sphereData) cudaFree((void*)dev.sphereData);
-    if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
-    dev.sphereData = 0; dev.sphereAabb = 0;
     CUDA_CHECK(cudaMalloc((void**)&dev.sphereData, (size_t)n * sizeof(SphereObj)));
     CUDA_CHECK(cudaMalloc((void**)&dev.sphereAabb, aabb.size() * sizeof(float)));
     CUDA_CHECK(cudaMemcpy((void*)dev.sphereData, spheres.data(),
@@ -586,6 +616,30 @@ bool rt3_sync_world(World& w) {
         g_plan.originChunkX != p.originChunkX || g_plan.originChunkY != p.originChunkY ||
         g_plan.originChunkZ != p.originChunkZ;
     p.version = planChanged ? g_plan.version + 1 : g_plan.version;
+
+    // The dirty cells go into the queue with the version that introduced
+    // them. The world clears its pending list after every sync, so without
+    // the queue the cells of an edit would be lost when a second sync (the
+    // window slide of the same frame) recomputed the plan with an empty
+    // pending list - the edited cell would keep its old mesh and a block
+    // that was placed would stay invisible until the game was restarted.
+    p.dirtyQueue = g_plan.dirtyQueue;
+    for (uint64_t key : p.dirty)
+        p.dirtyQueue.push_back({p.version, key});
+
+    // Drop the entries that every device has applied.
+    uint64_t oldest = UINT64_MAX;
+    for (const auto& d : g_devices)
+        if (d.appliedVersion > 0) oldest = std::min(oldest, d.appliedVersion);
+    if (oldest != UINT64_MAX) {
+        auto& q = p.dirtyQueue;
+        q.erase(std::remove_if(q.begin(), q.end(),
+                               [oldest](const std::pair<uint64_t, uint64_t>& e) {
+                                   return e.first <= oldest;
+                               }),
+                q.end());
+    }
+
     g_plan = p;
     return true;
 }
@@ -600,6 +654,49 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     if ((int)g_devices.size() <= device) g_devices.resize(device + 1);
     Device& dev = g_devices[device];
 
+    // ---- the floating origin: the structures and the camera live in world
+    // coordinates, relative to a rebase point that follows the camera. The
+    // rebase keeps every float32 coordinate small (the cell geometry is
+    // cell-local, so only the instance translations are large), which is what
+    // makes the RT3 image match the DDA reference bit for bit.
+    //
+    // A rebase only changes the TLAS instance translations - the cell
+    // geometry and the cluster IAS (whose cell transforms are relative to the
+    // cluster origin) stay untouched, so nothing has to be re-meshed.
+    bool rebaseMoved = false;
+    {
+        const double camWX = cam.originX + cam.pos.x;
+        const double camWY = cam.originY + cam.pos.y;
+        const double camWZ = cam.originZ + cam.pos.z;
+        if (!g_rebaseSet) {
+            // The first rebase centres the frame on the camera: from then on
+            // the coordinates stay within a few hundred blocks, whatever the
+            // absolute position in the (infinite) world is.
+            g_rebaseX = camWX; g_rebaseY = camWY; g_rebaseZ = camWZ;
+            g_rebaseSet = true;
+            rebaseMoved = true;
+        } else {
+            const double dx = camWX - g_rebaseX, dy = camWY - g_rebaseY,
+                         dz = camWZ - g_rebaseZ;
+            if (std::fabs(dx) > kRebaseLimit || std::fabs(dy) > kRebaseLimit ||
+                std::fabs(dz) > kRebaseLimit) {
+                g_rebaseX = camWX; g_rebaseY = camWY; g_rebaseZ = camWZ;
+                rebaseMoved = true;
+            }
+        }
+        if (rebaseMoved) dev.structuresDirty = true;
+    }
+
+    // ---- the spheres: analytic primitives in their own GAS. They are not
+    // part of the voxel plan, so they are updated before the early-out: a
+    // sphere that is placed at runtime has to show up even when no voxel
+    // changed (that is what the early-out would have skipped).
+    const bool spheresChanged =
+        buildSphereGas(dev, gpu, (double)p.originChunkX * 8.0 - g_rebaseX,
+                       (double)p.originChunkY * 8.0 - g_rebaseY,
+                       (double)p.originChunkZ * 8.0 - g_rebaseZ);
+    if (spheresChanged) dev.structuresDirty = true;
+
     // Nothing changed since the last sync: the structures are still valid.
     if (!dev.structuresDirty && p.version == dev.appliedVersion) {
         g_stats.rebuiltCells = 0;
@@ -612,6 +709,10 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     Rt3Stats stats;
 
     // ---- the cells that the window covers
+    // cellsChanged tracks whether the cell set or the cell geometry moved:
+    // only then do the cluster IAS and the shader binding table have to be
+    // rebuilt. A floating origin shift only changes the TLAS translations.
+    bool cellsChanged = false;
     std::vector<uint64_t> wanted = p.keys;
     std::sort(wanted.begin(), wanted.end());
     // drop the cells that left the window
@@ -624,6 +725,7 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
             dev.cells[i] = Cell{};
             dev.cells.erase(dev.cells.begin() + i);
             dev.structuresDirty = true;
+            cellsChanged = true;
         }
     }
     // add the cells that entered the window
@@ -637,15 +739,23 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         dev.cellIndex[key] = (int)dev.cells.size();
         dev.cells.push_back(c);
         dev.structuresDirty = true;
+        cellsChanged = true;
     }
 
     // ---- the cells to rebuild. Every device applies every plan exactly
-    // once, so a change is not repeated on every frame.
-    if (p.version != dev.appliedVersion) {
+    // once, so a change is not repeated on every frame. The cells come from
+    // the queue, so a cell that was marked by an earlier plan of the same
+    // frame (an edit, followed by a window slide) is not lost.
+    const uint64_t applied = dev.appliedVersion;
+    if (p.version != applied) {
         dev.appliedVersion = p.version;
         if (p.fullRebuild) dev.pendingFull = true;
-        dev.pendingDirty.insert(dev.pendingDirty.end(), p.dirty.begin(), p.dirty.end());
-        if (p.fullRebuild || !p.dirty.empty()) dev.structuresDirty = true;
+        for (const auto& e : g_plan.dirtyQueue)
+            if (e.first > applied) dev.pendingDirty.push_back(e.second);
+        std::sort(dev.pendingDirty.begin(), dev.pendingDirty.end());
+        dev.pendingDirty.erase(std::unique(dev.pendingDirty.begin(), dev.pendingDirty.end()),
+                               dev.pendingDirty.end());
+        if (p.fullRebuild || !dev.pendingDirty.empty()) dev.structuresDirty = true;
     }
     std::vector<uint64_t> dirty;
     if (dev.pendingFull) {
@@ -736,96 +846,76 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         c.gas = buildCellGas(c);
         checkCuda("cell gas build");
         c.valid = true;
+        cellsChanged = true;      // the geometry (and maybe the buffers) moved
         ++stats.rebuiltCells;
     }
     stats.meshMs = msSince(t0);
-
-    // ---- the floating origin: the structures and the camera are both in
-    // world coordinates, relative to a rebase point that starts at the world
-    // origin and only moves once the camera walks 2^18 blocks away.
-    {
-        const double camWX = cam.originX + cam.pos.x;
-        const double camWY = cam.originY + cam.pos.y;
-        const double camWZ = cam.originZ + cam.pos.z;
-        // Centre the frame on the camera the first time: this keeps every
-        // float32 coordinate small even when the absolute world position is
-        // large. The structures and the camera move together, so the images
-        // do not change - only their precision does.
-        if (!g_rebaseSet) {
-            // start at the world origin: the structures and the camera are
-            // both absolute, which keeps the topology stable while walking
-            g_rebaseX = 0.0; g_rebaseY = 0.0; g_rebaseZ = 0.0;
-            g_rebaseSet = true;
-        }
-        const double dx = camWX - g_rebaseX, dy = camWY - g_rebaseY, dz = camWZ - g_rebaseZ;
-        if (std::fabs(dx) > kRebaseLimit || std::fabs(dy) > kRebaseLimit ||
-            std::fabs(dz) > kRebaseLimit) {
-            g_rebaseX = camWX; g_rebaseY = camWY; g_rebaseZ = camWZ;
-            for (auto& c : dev.cells) c.valid = false;   // the transforms changed
-            dev.structuresDirty = true;
-        }
-    }
 
     // ---- the shader binding table slots of the cells
     int slot = 0;
     for (auto& c : dev.cells) c.slot = c.gas ? slot++ : -1;
     const unsigned hitCount = (unsigned)slot + 1u;   // the last record is for the spheres
 
-    // ---- the clusters
+    // ---- the clusters. Their instance transforms are relative to the
+    // cluster origin, so a floating origin shift does not touch them.
     const auto t1 = Clock::now();
-    for (auto& cl : dev.clusters)
-        if (cl.storage) { cudaFree((void*)cl.storage); cl.storage = 0; }
-    dev.clusters.clear();
-    std::map<uint64_t, int> clusterOf;
-    for (size_t i = 0; i < dev.cells.size(); ++i) {
-        Cell& c = dev.cells[i];
-        const int64_t clx = floorDiv(c.cx, kClusterCells);
-        const int64_t cly = floorDiv(c.cy, kClusterCells);
-        const int64_t clz = floorDiv(c.cz, kClusterCells);
-        const uint64_t key = cellKey(clx, cly, clz);
-        auto it = clusterOf.find(key);
-        if (it == clusterOf.end()) {
-            const int index = (int)dev.clusters.size();
-            Cluster cl;
-            cl.cx = clx; cl.cy = cly; cl.cz = clz;
-            dev.clusters.push_back(cl);
-            clusterOf[key] = index;
-            c.cluster = index;
-        } else {
-            c.cluster = it->second;
+    if (cellsChanged) {
+        for (auto& cl : dev.clusters)
+            if (cl.storage) { cudaFree((void*)cl.storage); cl.storage = 0; }
+        dev.clusters.clear();
+        std::map<uint64_t, int> clusterOf;
+        for (size_t i = 0; i < dev.cells.size(); ++i) {
+            Cell& c = dev.cells[i];
+            const int64_t clx = floorDiv(c.cx, kClusterCells);
+            const int64_t cly = floorDiv(c.cy, kClusterCells);
+            const int64_t clz = floorDiv(c.cz, kClusterCells);
+            const uint64_t key = cellKey(clx, cly, clz);
+            auto it = clusterOf.find(key);
+            if (it == clusterOf.end()) {
+                const int index = (int)dev.clusters.size();
+                Cluster cl;
+                cl.cx = clx; cl.cy = cly; cl.cz = clz;
+                dev.clusters.push_back(cl);
+                clusterOf[key] = index;
+                c.cluster = index;
+            } else {
+                c.cluster = it->second;
+            }
         }
+        for (auto& cl : dev.clusters) cl.instances.clear();
+        for (size_t i = 0; i < dev.cells.size(); ++i) {
+            Cell& c = dev.cells[i];
+            if (!c.gas || c.slot < 0) continue;
+            OptixInstance inst = {};
+            inst.traversableHandle = c.gas;
+            inst.flags = OPTIX_INSTANCE_FLAG_NONE;
+            inst.instanceId = (unsigned)i;
+            inst.sbtOffset = (unsigned)c.slot;
+            inst.visibilityMask = 0xFF;
+            // The child instance of a multi-level IAS is positioned in its
+            // PARENT's local space: OptiX composes these transforms, so a cell
+            // has to be placed relative to its cluster origin - not at its
+            // absolute world origin. Using the absolute origin double-counted
+            // the translation and pushed the whole world twice as far from the
+            // camera as soon as the window was anchored away from the origin
+            // (= any real gameplay): every voxel ended up outside every ray,
+            // while the sphere GAS (a separate TLAS instance) stayed visible.
+            const Cluster& cl = dev.clusters[c.cluster];
+            setTranslation(inst,
+                           (double)c.ox - (double)cl.cx * (double)kClusterCells * (double)kCellBlocks,
+                           (double)c.oy - (double)cl.cy * (double)kClusterCells * (double)kCellBlocks,
+                           (double)c.oz - (double)cl.cz * (double)kClusterCells * (double)kCellBlocks);
+            dev.clusters[c.cluster].instances.push_back(inst);
+        }
+        for (auto& cl : dev.clusters)
+            cl.ias = buildIas(cl.instances, &cl.storage, &dev.tlasInstances, false);
+        checkCuda("cluster ias build");
     }
-    for (auto& cl : dev.clusters) cl.instances.clear();
-    for (size_t i = 0; i < dev.cells.size(); ++i) {
-        Cell& c = dev.cells[i];
-        if (!c.gas || c.slot < 0) continue;
-        OptixInstance inst = {};
-        inst.traversableHandle = c.gas;
-        inst.flags = OPTIX_INSTANCE_FLAG_NONE;
-        inst.instanceId = (unsigned)i;
-        inst.sbtOffset = (unsigned)c.slot;
-        inst.visibilityMask = 0xFF;
-        // The child instance of a multi-level IAS is positioned in its
-        // PARENT's local space: OptiX composes these transforms, so a cell
-        // has to be placed relative to its cluster origin - not at its
-        // absolute world origin. Using the absolute origin double-counted
-        // the translation and pushed the whole world twice as far from the
-        // camera as soon as the window was anchored away from the origin
-        // (= any real gameplay): every voxel ended up outside every ray,
-        // while the sphere GAS (a separate TLAS instance) stayed visible.
-        const Cluster& cl = dev.clusters[c.cluster];
-        setTranslation(inst,
-                       (double)c.ox - (double)cl.cx * (double)kClusterCells * (double)kCellBlocks,
-                       (double)c.oy - (double)cl.cy * (double)kClusterCells * (double)kCellBlocks,
-                       (double)c.oz - (double)cl.cz * (double)kClusterCells * (double)kCellBlocks);
-        dev.clusters[c.cluster].instances.push_back(inst);
-    }
-    for (auto& cl : dev.clusters)
-        cl.ias = buildIas(cl.instances, &cl.storage, &dev.tlasInstances, false);
-    checkCuda("cluster ias build");
     stats.iasMs = msSince(t1);
 
-    // ---- the top level
+    // ---- the top level. Its instance transforms carry the floating origin,
+    // so it has to be rebuilt when the clusters change AND when the origin
+    // moves.
     const auto t2 = Clock::now();
     dev.tlasHost.clear();
     {
@@ -844,15 +934,6 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
             dev.tlasHost.push_back(inst);
         }
     }
-    dev.tlas = buildIas(dev.tlasHost, &dev.tlasStorage, &dev.tlasInstances, false);
-    checkCuda("tlas build");
-    stats.tlasMs = msSince(t2);
-
-    // ---- the spheres: analytic primitives in their own gas
-    buildSphereGas(dev, gpu, (double)p.originChunkX * 8.0 - g_rebaseX,
-                    (double)p.originChunkY * 8.0 - g_rebaseY,
-                    (double)p.originChunkZ * 8.0 - g_rebaseZ);
-    checkCuda("sphere gas build");
     if (dev.sphereGas) {
         OptixInstance inst = {};
         inst.traversableHandle = dev.sphereGas;
@@ -862,12 +943,15 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         inst.visibilityMask = 0xFF;
         setTranslation(inst, 0, 0, 0);
         dev.tlasHost.push_back(inst);
-        dev.tlas = buildIas(dev.tlasHost, &dev.tlasStorage, &dev.tlasInstances, false);
-        checkCuda("tlas build with the spheres");
     }
+    if (cellsChanged || rebaseMoved || spheresChanged) {
+        dev.tlas = buildIas(dev.tlasHost, &dev.tlasStorage, &dev.tlasInstances, false);
+        checkCuda("tlas build");
+    }
+    stats.tlasMs = msSince(t2);
 
     // ---- the shader binding table
-    {
+    if (cellsChanged) {
         dev.hitRecords.assign(hitCount * sizeof(VoxelSbtRecord), 0);
         VoxelSbtRecord* records = (VoxelSbtRecord*)dev.hitRecords.data();
         for (size_t i = 0; i < dev.cells.size(); ++i) {
@@ -950,6 +1034,14 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     CamParams c = cam;
     c.pos = cam.pos + f3(cam.originX, cam.originY, cam.originZ) -
             f3((float)g_rebaseX, (float)g_rebaseY, (float)g_rebaseZ);
+    // The cloud noise is sampled in ABSOLUTE world coordinates: the shader
+    // adds cam.origin to the ray position, so cam.origin has to be the
+    // offset that turns the (rebase relative) ray position back into the
+    // absolute one - that is the rebase point itself. (Using the window
+    // origin would shift the clouds by the rebase distance.)
+    c.originX = (float)g_rebaseX;
+    c.originY = (float)g_rebaseY;
+    c.originZ = (float)g_rebaseZ;
 
     RtParams p{};
     p.cam = c;
@@ -960,6 +1052,13 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     p.world.windowOrigin = f3((float)cam.originX - (float)g_rebaseX,
                               (float)cam.originY - (float)g_rebaseY,
                               (float)cam.originZ - (float)g_rebaseZ);
+    // The coarse far-LOD grid is uploaded in WINDOW-LOCAL coordinates (the
+    // frame the DDA and OptiX paths trace in), but the RT3 backend traces in
+    // world space. Without the shift the whole coarse terrain was offset by
+    // the window origin - 128 blocks with the default 32 chunk window - so
+    // the distant terrain floated far above the ground and the underground
+    // part of the coarse columns showed up in the sky.
+    p.world.far.origin = p.world.far.origin + p.world.windowOrigin;
     p.accum = accum; p.albedo = albedo; p.normal = normal; p.depth = depth;
     p.handle = (uint64_t)dev.tlas;
     p.spheres = (const SphereObj*)dev.sphereData;

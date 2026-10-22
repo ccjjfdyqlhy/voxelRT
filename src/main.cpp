@@ -1723,7 +1723,13 @@ int main() {
                 rt_resize(nrw, nrh);
                 ensureTexture(nrw, nrh);
             }
-            g_needReset = true;
+            // The temporal history is resampled by rt_resize(), so the
+            // accumulated samples survive the change. Resetting the
+            // accumulation here (g_needReset) used to restart the path
+            // tracing from a single sample: while the adaptive resolution
+            // walked the scale up and down after the view had settled, the
+            // noise re-converged three or four times before the scale
+            // stopped moving.
             g_menuAccum = 1;
         }
 
