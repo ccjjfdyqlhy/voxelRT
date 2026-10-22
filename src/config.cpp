@@ -58,6 +58,7 @@ void setDefaults() {
     g_cfg.brightness = 1.0f;
     g_cfg.contrast = 1.0f;
     g_cfg.renderScale = 1.0f;
+    g_cfg.resMultiplier = 1.0f; // manual multiplier (adaptive off)
     g_cfg.renderDistChunks = 32.f; // render window (chunks)
     g_cfg.lodStartChunks=12.f;g_cfg.farDistChunks=96.f;
     g_cfg.historyReprojection=1;g_cfg.cloudCache=0;
@@ -117,6 +118,7 @@ void applyPair(const char* k, double v) {
     else if (!strcmp(k, "brightness"))   g_cfg.brightness = (float)v;
     else if (!strcmp(k, "contrast"))     g_cfg.contrast = (float)v;
     else if (!strcmp(k, "render_scale")) g_cfg.renderScale = (float)v;
+    else if (!strcmp(k, "resolution_multiplier")) g_cfg.resMultiplier = (float)v;
     else if (!strcmp(k, "render_distance")) g_cfg.renderDistChunks = (float)v;
     else if(!strcmp(k,"lod_start_chunks"))g_cfg.lodStartChunks=(float)v;
     else if(!strcmp(k,"far_lod_radius"))g_cfg.farDistChunks=(float)v;
@@ -201,6 +203,9 @@ void config_load() {
     while (fscanf(f, "%63s %lf", k, &v) == 2) applyPair(k, v);
     fclose(f);
     g_cfg.renderScale=std::max(.35f,std::min(1.5f,g_cfg.renderScale));
+    // the manual multiplier is applied on top of nothing else: 50%..100% of
+    // the window (RENDER SCALE is the separate ceiling of the adaptive mode)
+    g_cfg.resMultiplier=std::max(.5f,std::min(1.f,g_cfg.resMultiplier));
     g_cfg.renderDistChunks=std::max(8.f,std::min(128.f,g_cfg.renderDistChunks));
     g_cfg.lodStartChunks=std::max(2.f,std::min(128.f,g_cfg.lodStartChunks));
     g_cfg.farDistChunks=std::max(0.f,std::min(128.f,g_cfg.farDistChunks));
@@ -219,6 +224,7 @@ void config_save() {
     fprintf(f, "brightness %.3f\n", g_cfg.brightness);
     fprintf(f, "contrast %.3f\n", g_cfg.contrast);
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
+    fprintf(f, "resolution_multiplier %.3f\n", g_cfg.resMultiplier);
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
     fprintf(f,"lod_start_chunks %.0f\nfar_lod_radius %.0f\nhistory_reprojection %d\ncloud_cache %d\n",g_cfg.lodStartChunks,g_cfg.farDistChunks,g_cfg.historyReprojection,g_cfg.cloudCache);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);

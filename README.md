@@ -153,31 +153,64 @@ If your GPU is not Turing (sm_75), pass the right architecture:
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 ```
 
-## Frame rate and render engine
+## Frame rate, resolution and render engine
 
-Two option groups were added to `OPTIONS -> GRAPHICS` (saved instantly):
+The **GRAPHICS** tab is ordered "what you see first": the internal resolution,
+then the render view, then the world view, and finally the frame pacing and
+the engine that needs a restart. Every row is saved instantly.
 
-- **MAX FPS** - frame cap: `UNLIMITED` (default) or 300 / 240 / 180 / 144 /
-  120 / 90 / 75 / 60 / 50 / 45 / 40 / 36 / 30 / 27 / 24. Click the left half
-  of the box to step down, the right half to step up. Vertical sync is off by
-  default so the game owns the pacing; turning **VSYNC** on follows the
-  display refresh (on a 60 Hz panel a frame that overruns slightly then gets
-  locked to 30 - the reason it is off by default).
-- **RENDER ENGINE** - backend: `CUDA DDA` (default), `OPTIX` (per-chunk
-  hardware ray tracing) or `RT3` (cell GAS -> cluster IAS -> TLAS). Applies on
-  the next start. All three render the same geometry, including subdivided
-  (`MAT_SUBDIV`) small blocks.
-- **ADAPTIVE RES** (default on) - the internal render resolution is scaled
-  down automatically when a frame blows the budget and back up when there is
-  headroom, so a heavy preset (many samples, volumetric clouds, a big window)
-  still gives a smooth frame instead of a slideshow. `RENDER SCALE` acts as
-  the ceiling. The HUD (F3) shows the current frame time, the FPS and the
-  effective render resolution.
-- **1 spp while moving** - while the camera moves the temporal filter
-  hard-replaces the frame, so the extra samples of a high preset are thrown
-  away; the game traces one path per pixel then and returns to the configured
-  sample count as soon as the view settles (that is when the accumulation
-  actually converges). This is part of ADAPTIVE RES.
+| # | Row | What it does |
+|---|-----|--------------|
+| 0 | **RESOLUTION MULT** | Manual internal resolution (50%..100% of the window). Only adjustable while **ADAPTIVE RES** is off |
+| 1 | **ADAPTIVE RES** | ON/OFF: the controller owns the resolution (default ON) |
+| 2 | **RENDER SCALE** | Ceiling of the adaptive resolution (35%..150%); shows `AUTO` while ADAPTIVE RES is on |
+| 3 | **FOV** | Camera field of view |
+| 4 | **BRIGHTNESS** | Exposure |
+| 5 | **CONTRAST** | Shadow strength |
+| 6 | **RENDER DISTANCE** | Near render window (chunks) |
+| 7 | **LOD START** | Full-detail radius before 2/4-block LOD |
+| 8 | **FAR LOD RADIUS** | Coarse distant proxy radius (0 disables) |
+| 9 | **TIME SPEED** | Day/night cycle (0 pauses time, which enables the freeze) |
+| 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX` / `RT3`, applies on the next start |
+| 11 | **MAX FPS** | `UNLIMITED` (default) or 300 down to 24 |
+| 12 | **VSYNC** | Locks to the display refresh (off by default) |
+
+Click the left half of a cycling box to step down, the right half to step up.
+
+### ADAPTIVE RES
+
+The controller holds the frame rate of the clock in force: the **MAX FPS**
+cap, or the display refresh when it is `UNLIMITED` (60 Hz fallback; the
+refresh is read through XRandR). It is deliberately conservative:
+
+- **Only rendered frames are measured.** A frozen frame renders nothing, so
+  it looks free on the wall clock. Judging it used to walk the scale back to
+  100% right after a freeze - and the frame that froze next was the worst
+  one. A frozen frame now never moves the scale.
+- **The decision is taken once the view has converged.** While the
+  accumulation is still running, the frame cost depends on how much
+  path-tracing work is in flight; only the settled cost describes the frame
+  that will be frozen.
+- **The freeze happens at a scale that fits the budget.** When the frame is
+  about to freeze (time paused, FREEZE on) and the settled frame is still
+  over budget, the scale keeps stepping down *before* the freeze, instead of
+  freezing the first converged frame and leaving it that way.
+- **Hysteresis, not oscillation.** A settled frame between 75% and 110% of
+  the budget holds the scale; only a clear excess steps it down and only
+  persistent headroom (1 s of frames under 75%) steps it up by 5% - then it
+  measures again before going further. A view never walks back up while it
+  is idle.
+- **1 spp while moving** - the temporal filter hard-replaces the frame on
+  motion, so the extra samples buy nothing; one path per pixel is traced
+  while the camera moves and the configured count returns as soon as the
+  view settles. Moving frames never move the scale.
+
+The HUD (F3) shows the frame time, the FPS and the effective render
+resolution; the smoke runs report the scale as `adaptive`.
+
+When ADAPTIVE RES is turned off the internal resolution is exactly
+**RESOLUTION MULT**, so switching the mode back and forth restores the
+hand-picked value instead of inheriting the last scale the controller chose.
 
 The **LEGAL** tab lists the licenses of everything bundled or linked (GMP,
 LanaPixel, NVIDIA OptiX/CUDA); the same text is in `THIRD_PARTY_NOTICES.md`.
