@@ -87,6 +87,17 @@ __global__ void historyCommitKernel(CamParams c,const float3* color,const float3
     int count=c.resetHistory?1:lengths?(int)lengths[i].x:min(32,history[i].length+1);
     history[i]={color[i],len3(normal[i])>1e-6f?norm3(normal[i]):f3(0,0,0),albedo[i],viewDepth(depth[(c.height-1-c.tileY0-y)*c.width+x]),count};
 }
+// Resample the temporal history into a buffer of a different size (the
+// render resolution changed). The accumulated samples are kept, so that a
+// resolution change does not restart the accumulation.
+__global__ void historyResampleKernel(const HistoryPixel* src,int srcW,int srcH,
+                                       HistoryPixel* dst,int dstW,int dstH) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=dstW||y>=dstH)return;
+    int sx=(int)((x+0.5f)*(float)srcW/(float)dstW);if(sx>=srcW)sx=srcW-1;
+    int sy=(int)((y+0.5f)*(float)srcH/(float)dstH);if(sy>=srcH)sy=srcH-1;
+    dst[y*dstW+x]=src[sy*srcW+sx];
+}
 __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int height) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=width||y>=height)return;
@@ -506,12 +517,40 @@ bool rt_init(int w,int h) {
 bool rt_resize(int w,int h) {
     if(w==g_w&&h==g_h)return true;
     rt_wait();rt_gl_unregister_buffers();
+    const int oldW=g_w;
+    // the tile layout depends on the resolution, so remember the old one
+    std::vector<int> oldTileH(g_ndev);
+    for(int i=0;i<g_ndev;++i)oldTileH[i]=g_devs[i].tileH;
+    g_w=w;g_h=h;
+    layoutTiles();
+    // Resample the temporal history into buffers of the new size. A
+    // resolution change must NOT throw the accumulated samples away: the
+    // adaptive resolution walks the scale up and down while the view
+    // settles, and every step used to restart the accumulation - so the
+    // noise re-converged three or four times before the scale settled.
+    std::vector<HistoryPixel*> resampled(g_ndev,nullptr);
+    for(int i=0;i<g_ndev;++i){
+        DevCtx& d=g_devs[i];
+        if(!d.history)continue;
+        cudaSetDevice(d.id);
+        const size_t pixels=(size_t)w*d.tileH;
+        HistoryPixel* nh=nullptr;
+        if(cudaMalloc(&nh,pixels*sizeof(HistoryPixel))!=cudaSuccess)continue;
+        cudaMemset(nh,0,pixels*sizeof(HistoryPixel));
+        dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
+        historyResampleKernel<<<grid,block,0,d.stream>>>(d.history,oldW,oldTileH[i],nh,w,d.tileH);
+        resampled[i]=nh;
+    }
     for(int i=0;i<g_ndev;++i)devFreeFrame(g_devs[i]);
     cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
-    g_w=w;g_h=h;layoutTiles();
     CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
     for(int i=0;i<g_ndev;++i)if(!devAllocFrame(g_devs[i],w,h))return false;
+    // install the resampled history (devFreeFrame released the old one)
+    for(int i=0;i<g_ndev;++i){
+        DevCtx& d=g_devs[i];
+        if(resampled[i]){d.history=resampled[i];d.historyValid=true;}
+    }
     return true;
 }
 void rt_shutdown() {

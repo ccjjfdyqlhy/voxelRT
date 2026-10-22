@@ -239,7 +239,14 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
     if(!rayBox(ray,lo,hi,a,b))return false;
     a=fmaxf(a,0.f);b=fminf(b,fminf(maxDist,hit.t));if(a>b)return false;
     float nearA,nearB;
-    bool inNear=rayBox(ray,f3(0,0,0),f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK),nearA,nearB);
+    // The fine window box has to live in the same frame as the ray. That is
+    // the window-local frame for the DDA and OptiX paths (windowOrigin is
+    // (0,0,0) there) and the world frame for the RT3 path, which traces in
+    // absolute coordinates. With the wrong frame the coarse grid was not
+    // skipped inside the fine window, so the 8-block proxies were drawn in
+    // front of the fine geometry.
+    const float3 fineMin=w.windowOrigin;
+    bool inNear=rayBox(ray,fineMin,fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK),nearA,nearB);
     int axis=-1;float t=a;
     for(int i=0;i<f.size*3+6 && t<=b;++i) {
         if(inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
