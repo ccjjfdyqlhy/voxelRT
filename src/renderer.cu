@@ -98,6 +98,18 @@ __global__ void historyResampleKernel(const HistoryPixel* src,int srcW,int srcH,
     int sy=(int)((y+0.5f)*(float)srcH/(float)dstH);if(sy>=srcH)sy=srcH-1;
     dst[y*dstW+x]=src[sy*srcW+sx];
 }
+// The same for the accumulated image (the HDR buffer the path tracer
+// blends into). It has to survive a resolution change as well: the frame
+// is blended with a small factor (spp / accumulated samples), so a cleared
+// accumulation buffer would show a nearly black image that slowly fades in.
+__global__ void accumResampleKernel(const float3* src,int srcW,int srcH,
+                                     float3* dst,int dstW,int dstH) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=dstW||y>=dstH)return;
+    int sx=(int)((x+0.5f)*(float)srcW/(float)dstW);if(sx>=srcW)sx=srcW-1;
+    int sy=(int)((y+0.5f)*(float)srcH/(float)dstH);if(sy>=srcH)sy=srcH-1;
+    dst[y*dstW+x]=src[sy*srcW+sx];
+}
 __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int height) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=width||y>=height)return;
@@ -523,17 +535,29 @@ bool rt_resize(int w,int h) {
     for(int i=0;i<g_ndev;++i)oldTileH[i]=g_devs[i].tileH;
     g_w=w;g_h=h;
     layoutTiles();
-    // Resample the temporal history into buffers of the new size. A
-    // resolution change must NOT throw the accumulated samples away: the
-    // adaptive resolution walks the scale up and down while the view
-    // settles, and every step used to restart the accumulation - so the
-    // noise re-converged three or four times before the scale settled.
+    // Resample the temporal history AND the accumulated image into buffers
+    // of the new size. A resolution change must NOT throw the accumulated
+    // samples away: the adaptive resolution walks the scale up and down
+    // while the view settles, and every step used to restart the
+    // accumulation - so the noise re-converged three or four times before
+    // the scale settled. (The accumulated image has to move as well: the
+    // frame is blended with a small factor, so a cleared buffer would show
+    // a nearly black picture that slowly fades in.)
     std::vector<HistoryPixel*> resampled(g_ndev,nullptr);
+    std::vector<float3*> savedAccum(g_ndev,nullptr);
     for(int i=0;i<g_ndev;++i){
         DevCtx& d=g_devs[i];
-        if(!d.history)continue;
         cudaSetDevice(d.id);
         const size_t pixels=(size_t)w*d.tileH;
+        if(d.accum){
+            float3* tmp=nullptr;
+            if(cudaMalloc(&tmp,(size_t)oldW*oldTileH[i]*sizeof(float3))==cudaSuccess){
+                cudaMemcpyAsync(tmp,d.accum,(size_t)oldW*oldTileH[i]*sizeof(float3),
+                                cudaMemcpyDeviceToDevice,d.stream);
+                savedAccum[i]=tmp;
+            }
+        }
+        if(!d.history)continue;
         HistoryPixel* nh=nullptr;
         if(cudaMalloc(&nh,pixels*sizeof(HistoryPixel))!=cudaSuccess)continue;
         // the clear and the copy run on the device stream: the default
@@ -550,10 +574,24 @@ bool rt_resize(int w,int h) {
     CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
     for(int i=0;i<g_ndev;++i)if(!devAllocFrame(g_devs[i],w,h))return false;
-    // install the resampled history (devFreeFrame released the old one)
     for(int i=0;i<g_ndev;++i){
         DevCtx& d=g_devs[i];
+        cudaSetDevice(d.id);
+        // the accumulated image: the converged picture moves to the new
+        // resolution instead of starting from black
+        if(savedAccum[i]){
+            dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
+            accumResampleKernel<<<grid,block,0,d.stream>>>(savedAccum[i],oldW,oldTileH[i],
+                                                            d.accum,w,d.tileH);
+            cudaStreamSynchronize(d.stream);
+            cudaFree(savedAccum[i]);
+        }
         if(resampled[i]){d.history=resampled[i];d.historyValid=true;}
+        // The history now lives in the new pixel grid, so the reprojection
+        // has to look it up with the new dimensions (it used the width of the
+        // previous camera to index the history).
+        d.previousCam.width=w;d.previousCam.height=h;
+        d.previousCam.tileY0=d.tileY0;d.previousCam.tileH=d.tileH;
     }
     return true;
 }

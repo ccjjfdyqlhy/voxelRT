@@ -90,6 +90,10 @@ ParticleSystem g_particles;
 unsigned g_accumFrame = 1;
 unsigned g_accumSamples = 0; // effective path samples since last camera reset
 bool     g_frozen = false;   // converged + time paused: stop re-rendering
+bool     g_forceRender = false; // the buffers were just re-allocated (a
+                                // resolution change): render once even if
+                                // the frame is frozen, otherwise the fresh
+                                // (black) buffer would never be filled
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
 float    g_adaptiveScale = 1.f; // extra multiplier from adaptive resolution
@@ -1722,6 +1726,12 @@ int main() {
             if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
                 rt_resize(nrw, nrh);
                 ensureTexture(nrw, nrh);
+                // A frozen frame lives in the old buffers; the resize hands
+                // out fresh (black) ones that nothing would fill, because a
+                // frozen frame does not call rt_render(). Force one render so
+                // the new resolution is actually drawn.
+                g_frozen = false;
+                g_forceRender = true;
             }
             // The temporal history is resampled by rt_resize(), so the
             // accumulated samples survive the change. Resetting the
@@ -1997,7 +2007,8 @@ int main() {
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
-        if(!g_frozen)rt_render(cam);else if(postChanged)rt_postprocess(cam);
+        if(!g_frozen || g_forceRender){rt_render(cam);g_forceRender=false;}
+        else if(postChanged)rt_postprocess(cam);
 
         // display: frame + scene depth + break-debris + voxel outline +
         // placement preview + held-item info + HUD + UI overlay
