@@ -112,6 +112,8 @@ This produces:
 - `build/voxelbench` — reproducible image and timing benchmarks
 - `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
 - `build/rt3meshbench` — VoxelRT3 GPU mesher: compares the GPU greedy mesher against the CPU mesher chunk by chunk
+- `build/rt3_regress_test` — VoxelRT3 backend: the far-LOD proxies, blocks and spheres placed at runtime, window slides
+- `build/rt3_material_test` — VoxelRT3 backend: every material against the reference image (sun + shadows + GI + sky)
 
 `voxelbench --rt3 1` renders with the VoxelRT3 backend (cell GAS -> cluster IAS -> TLAS).
 

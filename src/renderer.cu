@@ -536,9 +536,13 @@ bool rt_resize(int w,int h) {
         const size_t pixels=(size_t)w*d.tileH;
         HistoryPixel* nh=nullptr;
         if(cudaMalloc(&nh,pixels*sizeof(HistoryPixel))!=cudaSuccess)continue;
-        cudaMemset(nh,0,pixels*sizeof(HistoryPixel));
+        // the clear and the copy run on the device stream: the default
+        // stream does not order them against a non-blocking stream
+        cudaMemsetAsync(nh,0,pixels*sizeof(HistoryPixel),d.stream);
         dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
         historyResampleKernel<<<grid,block,0,d.stream>>>(d.history,oldW,oldTileH[i],nh,w,d.tileH);
+        // the old history is released right after, so the copy has to be done
+        cudaStreamSynchronize(d.stream);
         resampled[i]=nh;
     }
     for(int i=0;i<g_ndev;++i)devFreeFrame(g_devs[i]);
