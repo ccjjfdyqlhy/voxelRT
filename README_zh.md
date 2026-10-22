@@ -88,6 +88,8 @@ VOXELRT_BACKUP_SAVES=1 ./tools/deploy.sh /path/to/runtime
 - `build/voxelbench` — 离线基准（可选 PNG 转换前的 PPM 输出）
 - `build/rt3bench` — VoxelRT3 尖刺：RT Core 吞吐与加速结构构建耗时（见 `docs/rt-core-engine-plan.md`）
 - `build/rt3meshbench` — VoxelRT3 GPU 网格化：逐 chunk 与 CPU 网格化对比（逐字节）
+- `build/rt3_regress_test` — VoxelRT3 后端：远景 LOD 高度、运行时放置的方块与球、窗口滑动
+- `build/rt3_material_test` — VoxelRT3 后端：每种材质与参考图对比（日光 + 阴影 + GI + 天空）
 
 `voxelbench --rt3 1` 使用 VoxelRT3 后端渲染（cell GAS → cluster IAS → TLAS）。
 
