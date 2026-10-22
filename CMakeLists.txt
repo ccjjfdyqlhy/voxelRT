@@ -119,6 +119,7 @@ add_executable(voxelrt
     src/config.cpp
     src/savegame.cpp
     src/particles.cpp
+    src/fluid.cpp
     src/hwinfo.cpp
     src/textures.cpp
     src/mesh.cpp
@@ -168,6 +169,19 @@ target_compile_options(voxelregress PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 enable_testing()
 add_test(NAME render_regression COMMAND voxelregress)
+
+# Water model and swimming physics (headless, CPU only).
+add_executable(voxelwatertest src/test_water.cpp src/world.cpp src/terrain.cpp
+    src/savegame.cpp src/textures.cpp src/physics.cpp src/renderer.cu src/fluid.cpp
+    src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu src/mesh.cpp)
+target_include_directories(voxelwatertest PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(voxelwatertest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(voxelwatertest voxelrt_optix_ptx)
+target_compile_options(voxelwatertest PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME water_physics COMMAND voxelwatertest)
+set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
 add_test(NAME render_dual_regression COMMAND voxelregress --dual)
 add_test(NAME render_optix_regression COMMAND voxelregress --optix)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")

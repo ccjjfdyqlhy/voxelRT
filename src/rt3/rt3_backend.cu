@@ -22,6 +22,7 @@
 
 #include "../world.h"
 #include "../mesh.h"
+#include "../water.h"
 
 #include <optix.h>
 #include <optix_stubs.h>
@@ -1042,6 +1043,9 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     c.originX = (float)g_rebaseX;
     c.originY = (float)g_rebaseY;
     c.originZ = (float)g_rebaseZ;
+    // the wave phase must be reduced against the SAME frame the RT3 traces in,
+    // which is the floating origin rather than the window corner
+    setWaterParams(c, (double)cam.dayTime, g_rebaseX, g_rebaseZ);
 
     RtParams p{};
     p.cam = c;

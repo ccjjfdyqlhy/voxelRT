@@ -94,6 +94,9 @@ void save_journal_small(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);
 // medium block = one record for an aligned 4x4x4 small-slot group (sx,sy,sz
 // is the group origin in absolute small coordinates)
 void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);
+// a water source for the fluid simulation (the water the player placed).
+// The flow that comes out of it is derived, not journalled.
+void save_journal_water_source(int64_t x, int64_t y, int64_t z, bool add);
 void save_journal_sphere_add(const SphereD& s);
 void save_journal_sphere_remove(const SphereD& s); // matched by value
 

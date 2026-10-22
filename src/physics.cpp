@@ -14,9 +14,67 @@ constexpr float STEP_H = 0.5625f;
 // (this was the "run forward -> teleported on top of buildings" bug)
 constexpr float INSET = 1e-3f;
 
+// ------------------------------------------------------------------ water
+// How much of the body is under water when the player floats at rest. A
+// human floats with the head and the shoulders out, so 0.86 leaves the top
+// of the head and a bit of the chest in the air.
+constexpr float FLOAT_FRACTION = 0.86f;
+
+// Swimming is slower than walking and takes a moment to spin up.
+constexpr float SWIM_SPEED   = 3.4f;   // top swimming speed (walking is 5)
+constexpr float SWIM_ACCEL   = 5.0f;   // how fast the velocity reaches it
+constexpr float SWIM_RISE    = 16.f;   // upward acceleration while swimming
+
+// Drag in water (per second). Applied to the submerged fraction, so a
+// barely-wet player barely feels it.
+constexpr float WATER_DRAG_Y  = 3.2f;
+constexpr float WATER_DRAG_XZ = 2.4f;
+
+// A body counts as wet above this fraction; below it the player is just
+// standing in a puddle.
+constexpr float WET_EPS = 0.02f;
+
 inline bool solidAt(World& w, int sx, int sy, int sz) {
     uint8_t m = w.voxelAtSmall(sx, sy, sz);
-    return m != MAT_EMPTY && m != MAT_WATER; // water is passable (no swim yet)
+    return m != MAT_EMPTY && m != MAT_WATER; // water is passable
+}
+
+// Is this window-local point inside water? Water is a voxel material, so the
+// query is exact and the surface is exactly where the water blocks end.
+//
+// The physics deliberately does NOT use the wave field here. The renderer
+// keeps the water surface on the voxel face (it only tilts the normal, see
+// water.h), so a physics surface that followed the swell would bob the
+// player up and down against a flat water line. Reading the voxels keeps the
+// two in step; the surface only starts to undulate for real when the fluid
+// simulation moves the water blocks themselves.
+bool pointInWater(World& w, float x, float y, float z) {
+    int sx = (int)floorf(x * (float)SUB_SCALE);
+    int sy = (int)floorf(y * (float)SUB_SCALE);
+    int sz = (int)floorf(z * (float)SUB_SCALE);
+    return w.voxelAtSmall(sx, sy, sz) == MAT_WATER;
+}
+
+// How much of the player is under water, and is the eye below the surface.
+// Sampled on a small grid over the body box.
+float submergedFraction(World& w, const Player& p, bool& headUnder) {
+    const int NX = 2, NY = 8, NZ = 2;
+    int wet = 0, total = 0;
+    for (int i = 0; i < NX; ++i) {
+        float fx = (NX > 1) ? (float)i / (float)(NX - 1) : 0.5f;
+        float x = p.pos.x + (fx - 0.5f) * (2.f * Player::HALF_W);
+        for (int k = 0; k < NZ; ++k) {
+            float fz = (NZ > 1) ? (float)k / (float)(NZ - 1) : 0.5f;
+            float z = p.pos.z + (fz - 0.5f) * (2.f * Player::HALF_W);
+            for (int j = 0; j < NY; ++j) {
+                float y = p.pos.y + ((float)j + 0.5f) / (float)NY * Player::HEIGHT;
+                if (pointInWater(w, x, y, z)) ++wet;
+                ++total;
+            }
+        }
+    }
+    headUnder = pointInWater(w, p.pos.x, p.pos.y + Player::EYE, p.pos.z);
+    return total ? (float)wet / (float)total : 0.f;
 }
 
 // Move the player along one axis and resolve collisions at small-block
@@ -102,12 +160,55 @@ void spherePushout(Player& p, World& w) {
 } // namespace
 
 void playerStep(Player& p, World& w, float dt) {
+    // ---- how wet is the player?
+    // Sampled from the voxel field, so this is the same water the renderer
+    // draws. It drives the buoyancy, the drag and the camera's underwater
+    // filter.
+    bool headUnder = false;
+    float sub = submergedFraction(w, p, headUnder);
+    p.submerged = sub;
+    p.headUnder = headUnder;
+    p.inWater = sub > WET_EPS;
+
     if (!p.fly) {
-        p.vel.y -= GRAVITY * dt;
+        // ---- vertical: gravity, buoyancy and water drag
+        if (p.inWater) {
+            // Archimedes: the displaced volume pushes up in proportion to the
+            // submerged fraction. At FLOAT_FRACTION the buoyancy cancels
+            // gravity, so the player floats at the surface; deeper than that
+            // and the net force is upward, shallower and it sinks.
+            float buoy = GRAVITY * (sub / FLOAT_FRACTION);
+            p.vel.y += (buoy - GRAVITY) * dt;
+            p.vel.y -= p.vel.y * WATER_DRAG_Y * sub * dt;
+            p.vel.y += p.waterInput * SWIM_RISE * sub * dt;
+        } else {
+            p.vel.y -= GRAVITY * dt;
+        }
         if (p.vel.y < -50.f) p.vel.y = -50.f;
     }
     bool wasGrounded = p.onGround;
     p.onGround = false;
+
+    // ---- horizontal control
+    // On dry land the movement snaps straight to the wish velocity, which is
+    // what the game has always done. In water the velocity is built up
+    // instead and bled off by the drag, so swimming has weight.
+    if (!p.fly) {
+        // swimming caps the speed: the game hands over the walking speed and
+        // the physics decides what the water allows
+        float sp = p.inWater ? fminf(p.wishSpeed, SWIM_SPEED) : p.wishSpeed;
+        float3 want = sp > 0.f ? norm3(p.wishDir) * sp : f3(0,0,0);
+        if (p.inWater) {
+            float k = 1.f - expf(-SWIM_ACCEL * dt);
+            p.vel.x += (want.x - p.vel.x) * k;
+            p.vel.z += (want.z - p.vel.z) * k;
+            p.vel.x -= p.vel.x * WATER_DRAG_XZ * sub * dt;
+            p.vel.z -= p.vel.z * WATER_DRAG_XZ * sub * dt;
+        } else {
+            p.vel.x = want.x;
+            p.vel.z = want.z;
+        }
+    }
 
     const float3 start = p.pos;
     const float dx = p.vel.x * dt, dz = p.vel.z * dt, dy = p.vel.y * dt;

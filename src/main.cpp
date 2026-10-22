@@ -46,6 +46,7 @@
 #include <cstring>
 
 #include "renderer.h"
+#include "water.h"
 #include "rt3/rt3_backend.h"
 #include "world.h"
 #include "physics.h"
@@ -53,6 +54,7 @@
 #include "config.h"
 #include "savegame.h"
 #include "particles.h"
+#include "fluid.h"
 #include "textures.h"
 
 namespace {
@@ -86,6 +88,8 @@ double g_menuDayTime = 210.0;
 unsigned g_menuAccum = 1;
 Player g_player;
 ParticleSystem g_particles;
+// The water the player places flows: see fluid.h.
+FluidSim g_fluid;
 
 unsigned g_accumFrame = 1;
 unsigned g_accumSamples = 0; // effective path samples since last camera reset
@@ -746,6 +750,33 @@ static float3 breakColor(uint8_t m) {
 // breaks apart instead of bursting from one point. upBias tunes the initial
 // upward burst (kept low for the light small-block debris); round clips the
 // grid back onto the sphere's circular footprint.
+// Splash: droplets thrown up when the player crosses the water surface.
+// The wet fraction of the previous frame decides whether this is an entry or
+// an exit; a jump into a pool throws more water than walking out of it.
+static void splashOnWaterCrossing(const Player& p) {
+    static float prevSub = 0.f;
+    const float wet = 0.02f;
+    const bool nowWet = p.submerged > wet;
+    const bool wasWet = prevSub > wet;
+    prevSub = p.submerged;
+    if (nowWet == wasWet) return;
+
+    const int   n = nowWet ? 12 : 6;
+    const float up = nowWet ? 3.0f : 1.6f;
+    // the surface is roughly at the feet when entering, at the hips when
+    // leaving the water
+    const float surf = nowWet ? p.pos.y + 0.05f : p.pos.y + 0.35f;
+    const float3 tint = f3(0.78f, 0.90f, 1.00f);
+    for (int i = 0; i < n; ++i) {
+        const float a = (float)i * 2.3999632f;     // golden angle spread
+        const float r = 0.16f + 0.10f * (float)((i * 7) % 5) / 5.f;
+        const float j = (float)((i * 3) % 4) / 4.f;
+        g_particles.spawn(f3(p.pos.x + cosf(a) * r, surf, p.pos.z + sinf(a) * r),
+                          f3(cosf(a) * 1.2f, up + j * 1.6f, sinf(a) * 1.2f),
+                          tint, 0.085f, 0.55f, false);
+    }
+}
+
 static void spawnBreakParticles(float3 center, float3 color, bool emissive,
                                 int count, float extent, float cubeSize,
                                 float upBias, bool round) {
@@ -837,9 +868,17 @@ void doBreak() {
         uint8_t m = g_world.largeAtLocal(pk.cx, pk.cy, pk.cz);
         changed = g_world.setLargeLocal(pk.cx, pk.cy, pk.cz, MAT_EMPTY);
         if (changed) {
-            save_journal_large(g_world.originBlockX() + pk.cx,
-                               g_world.originBlockY() + pk.cy,
-                               g_world.originBlockZ() + pk.cz, MAT_EMPTY);
+            const int64_t ax = g_world.originBlockX() + pk.cx;
+            const int64_t ay = g_world.originBlockY() + pk.cy;
+            const int64_t az = g_world.originBlockZ() + pk.cz;
+            save_journal_large(ax, ay, az, MAT_EMPTY);
+            // breaking a source removes it; the water that flowed out of it
+            // is not a source and dries up over the following ticks
+            if (m == MAT_WATER && g_world.isWaterSource(ax, ay, az)) {
+                g_world.removeWaterSourceAbs(ax, ay, az);
+                save_journal_water_source(ax, ay, az, false);
+                g_fluid.invalidateSources();
+            }
             spawnBreakParticles(f3(pk.cx + 0.5f, pk.cy + 0.5f, pk.cz + 0.5f),
                                 breakColor(m), m == MAT_LIGHT, 16,
                                 1.f, 0.09f, 1.0f, false);
@@ -874,10 +913,19 @@ void doPlace() {
         if (canPlaceBlock(t, g_blockSize)) {
             if (g_blockSize == BSIZE_LARGE) {
                 changed = g_world.setLargeLocal(t.tx, t.ty, t.tz, item->mat);
-                if (changed)
-                    save_journal_large(g_world.originBlockX() + t.tx,
-                                       g_world.originBlockY() + t.ty,
-                                       g_world.originBlockZ() + t.tz, item->mat);
+                if (changed) {
+                    const int64_t ax = g_world.originBlockX() + t.tx;
+                    const int64_t ay = g_world.originBlockY() + t.ty;
+                    const int64_t az = g_world.originBlockZ() + t.tz;
+                    save_journal_large(ax, ay, az, item->mat);
+                    // water the player places is a source for the fluid
+                    // simulation: it flows and it never runs dry
+                    if (item->mat == MAT_WATER) {
+                        g_world.addWaterSourceAbs(ax, ay, az);
+                        save_journal_water_source(ax, ay, az, true);
+                        g_fluid.invalidateSources();
+                    }
+                }
             } else if (g_blockSize == BSIZE_MEDIUM) {
                 for (int dz = 0; dz < 4; ++dz)
                     for (int dy = 0; dy < 4; ++dy)
@@ -1822,6 +1870,7 @@ int main() {
 
         if (!suspended) {
             // movement input (keybind-driven)
+            g_player.waterInput = 0.f;   // the swim intent is per frame
             float3 fwd   = playerForward(g_player);
             float3 right = playerRight(g_player);
             float speed  = keyDown((KeySym)g_cfg.bind[ACT_SPRINT]) ? 9.f : 5.f;
@@ -1840,14 +1889,27 @@ int main() {
                 if (keyDown((KeySym)g_cfg.bind[ACT_BACK]))    wish -= fxz;
                 if (keyDown((KeySym)g_cfg.bind[ACT_RIGHT]))   wish += right;
                 if (keyDown((KeySym)g_cfg.bind[ACT_LEFT]))    wish -= right;
-                wish = len3(wish) > 0.01f ? norm3(wish) * speed : f3(0, 0, 0);
-                g_player.vel.x = wish.x;
-                g_player.vel.z = wish.z;
-                if (keyDown((KeySym)g_cfg.bind[ACT_JUMP]) && g_player.onGround)
-                    g_player.vel.y = 7.6f;
+                // The direction and the speed are handed to the physics,
+                // which applies them: on dry land that is the instant
+                // velocity the game has always used, in water it is the
+                // acceleration of a swimmer.
+                g_player.wishDir   = len3(wish) > 0.01f ? norm3(wish) : f3(0, 0, 0);
+                g_player.wishSpeed = len3(wish) > 0.01f ? speed : 0.f;
+                if (keyDown((KeySym)g_cfg.bind[ACT_JUMP])) {
+                    // submerged: swim up; otherwise: jump
+                    if (g_player.submerged > 0.25f) g_player.waterInput = 1.f;
+                    else if (g_player.onGround) g_player.vel.y = 7.6f;
+                }
+                if (g_player.inWater &&
+                    keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN]))
+                    g_player.waterInput = -1.f;
             }
             playerStep(g_player, g_world, dt);
             g_particles.update(g_world, dt);
+            splashOnWaterCrossing(g_player);
+            // the fluid simulation: a bounded tick, so a big spill cannot
+            // stall the frame
+            if (g_fluid.tick(g_world, dt, g_player.pos) > 0) worldEdited();
         }
 
         // smoke runs can walk the player, to measure the moving-view cost
@@ -1991,6 +2053,13 @@ int main() {
         cam.originX = (float)g_world.originX();
         cam.originY = (float)g_world.originY();
         cam.originZ = (float)g_world.originZ();
+        // the eye is below the surface: the path tracer then starts inside
+        // the water body and the whole image is attenuated and tinted by it
+        cam.underwater = g_player.headUnder ? 1 : 0;
+        // Water is built from the DOUBLE window origin: the wave phase is
+        // reduced host-side so it stays exact where the float origin would not
+        // (see water.h).
+        setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
         cam.width = rt_width(); cam.height = rt_height();
         cam.spp = spp;
         cam.denoise = g_cfg.renderDenoise;

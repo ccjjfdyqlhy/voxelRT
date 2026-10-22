@@ -254,6 +254,17 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     return true;
 }
 
+bool World::addWaterSourceAbs(int64_t x, int64_t y, int64_t z) {
+    // The voxel itself is written by the caller (it goes through the journal
+    // like any other edit); this only registers the source.
+    waterSources.insert(I64Key{x, y, z});
+    return true;
+}
+
+void World::removeWaterSourceAbs(int64_t x, int64_t y, int64_t z) {
+    waterSources.erase(I64Key{x, y, z});
+}
+
 bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
     int64_t cx = floorDiv(sx, CHUNK * SUB_SCALE);
     int64_t cy = floorDiv(sy, CHUNK * SUB_SCALE);

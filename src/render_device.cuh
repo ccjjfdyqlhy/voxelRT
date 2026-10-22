@@ -1,5 +1,6 @@
 #pragma once
 #include "renderer.h"
+#include "water.h"
 
 namespace {
 struct Ray { float3 o, d; };
@@ -79,9 +80,19 @@ __device__ inline float3 closestFace(float3 local, float size, int sx, int sy, i
 // ------------------------------------------------------------- sub-cell DDA
 // Trace an 8x8x8 small-block grid inside one large cell. tEnter/tExit bound
 // the ray segment inside the parent cell.
+//
+// 'medium' is the material the ray is currently travelling through (MAT_EMPTY
+// for air). Small slots holding the SAME material are the internal faces of
+// one continuous body and are walked straight through; the first empty slot
+// ENDS the medium and is reported as the exit interface.
+//
+// Template on kMedium so a ray in air compiles to exactly the loop it always
+// had: the medium handling disappears entirely instead of costing a few
+// comparisons on every cell.
+template <bool kMedium>
 __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
                              const uint8_t* sub, float tEnter, float tExit,
-                             Hit& hit) {
+                             Hit& hit, int medium) {
     const float S = SMALL_SIZE;
     float3 base = f3((float)px, (float)py, (float)pz);
     float3 p = ray.o + ray.d * (tEnter + 1e-4f);
@@ -100,6 +111,23 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
     int lastAxis = -1;
     for (int i = 0; i < 26; ++i) {
         uint8_t m = sub[(cz * SUB_SCALE + cy) * SUB_SCALE + cx];
+        float3 cmin = base + f3(cx * S, cy * S, cz * S);
+        if constexpr (kMedium) {
+            // left the medium: the first empty slot ends the body
+            if (m == MAT_EMPTY && medium != MAT_EMPTY) {
+                hit.t = t; hit.pos = ray.o + ray.d * t; hit.mat = (uint8_t)medium;
+                hit.n = lastAxis == 0 ? f3(-(float)stepx, 0, 0)
+                        : lastAxis == 1 ? f3(0, -(float)stepy, 0)
+                        : lastAxis == 2 ? f3(0, 0, -(float)stepz)
+                        : closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
+                hit.uv = faceUV(hit.pos, cmin, S, hit.n);
+                return true;
+            }
+            // an internal face of the same medium is not an optical interface
+            if (m == medium) m = MAT_EMPTY;
+        } else {
+            (void)medium;
+        }
         if (m != MAT_EMPTY) {
             hit.t   = t;
             hit.pos = ray.o + ray.d * t;
@@ -107,11 +135,8 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
             if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
             else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
             else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
-            else {
-                float3 cmin = base + f3(cx * S, cy * S, cz * S);
-                hit.n = closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
-            }
-            hit.uv = faceUV(hit.pos, base + f3(cx * S, cy * S, cz * S), S, hit.n);
+            else hit.n = closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
+            hit.uv = faceUV(hit.pos, cmin, S, hit.n);
             return true;
         }
         if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
@@ -132,7 +157,11 @@ __device__ inline int cellIndex(int x, int y, int z, const WorldGPU& w) {
 }
 
 // ------------------------------------------------------------- voxel DDA
-__device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,float maxDist) {
+// Template on kMedium (see traceSubCell): the air version compiles to the
+// original loop with no medium handling at all.
+template <bool kMedium>
+__device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float maxDist,
+                             int medium) {
     const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
     float t0, t1;
     if (!rayBox(ray, f3(0, 0, 0), f3((float)dimX, (float)dimY, (float)dimZ), t0, t1))
@@ -172,6 +201,29 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,float ma
                 else m=w.large[idx];
             }
         } else m=w.large[idx];
+        // ---- medium handling (compiled out for rays travelling in air)
+        // Cells holding the SAME material as the medium the ray is travelling
+        // through are the internal faces of one continuous body (water next to
+        // water): they are not optical interfaces, so the walk goes straight
+        // through them. The first EMPTY cell ends the body and is reported as
+        // the exit interface, so the path can refract back out and close the
+        // underwater segment at the right distance.
+        if constexpr (kMedium) {
+            if (m != MAT_EMPTY) {
+                // an internal face of one continuous body is not an
+                // optical interface: walk straight through it
+                if (m == medium) m = MAT_EMPTY;
+            } else if (medium != MAT_EMPTY) {
+                // the first empty cell ends the body: report the exit
+                // interface so the path can refract back out
+                float3 cmin=f3((float)cx,(float)cy,(float)cz);
+                hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
+                hit.n=lastAxis==0?f3(-(float)stepx,0,0):lastAxis==1?f3(0,-(float)stepy,0):lastAxis==2?f3(0,0,-(float)stepz):closestFace(hit.pos-cmin,1.f,stepx,stepy,stepz);
+                hit.uv=make_float2(0.f,0.f);return true;
+            }
+        } else {
+            (void)medium;
+        }
         if(step>1) {
             int bx=cx&~(step-1),by=cy&~(step-1),bz=cz&~(step-1);
             if(m!=MAT_EMPTY) {
@@ -204,8 +256,9 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,float ma
             int slot = w.subdivIdx[idx];
             if (slot >= 0) {
                 float tExit = fminf(fminf(tmx, tmy), tmz);
-                if (traceSubCell(ray, cx, cy, cz, w.subpool + (size_t)slot * SUB_CELLS,
-                                 t, tExit, hit))
+                if (traceSubCell<kMedium>(ray, cx, cy, cz,
+                                 w.subpool + (size_t)slot * SUB_CELLS,
+                                 t, tExit, hit, medium))
                     return true;
             }
         } else if (m != MAT_EMPTY) {
@@ -230,8 +283,18 @@ __device__ bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,float ma
     return false;
 }
 
+// Pick the specialisation once per ray instead of paying the medium test on
+// every cell.
+__device__ inline bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,
+                                   float maxDist, int medium) {
+    return (medium == MAT_EMPTY)
+        ? traceVoxelsT<false>(w, ray, hit, maxDist, medium)
+        : traceVoxelsT<true>(w, ray, hit, maxDist, medium);
+}
+
 // ------------------------------------------------------------- scene trace
-__device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist) {
+__device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist,
+                        int medium) {
     const auto& f=w.far;if(!f.cells||!f.size||f.maxY<f.minY)return false;
     float a,b;float extent=(float)f.size*CHUNK;
     float3 lo=f.origin+f3(0,(float)f.minY*CHUNK,0);
@@ -256,6 +319,16 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
         if((unsigned)x>=(unsigned)f.size||(unsigned)y>=(unsigned)f.size||(unsigned)z>=(unsigned)f.size)return false;
         uint8_t m=f.cells[((size_t)z*f.size+y)*f.size+x];
         float3 base=f.origin+f3(x*CHUNK,y*CHUNK,z*CHUNK);
+        // medium handling, same rule as the fine DDA (guarded so a ray in
+        // air only pays one comparison)
+        if(medium!=MAT_EMPTY) {
+            if(m==MAT_EMPTY) {
+                hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
+                hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
+                hit.uv=faceUV(hit.pos,base,(float)CHUNK,hit.n);return true;
+            }
+            if(m==medium) m=MAT_EMPTY;
+        }
         if(m) {
             hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=m;
             hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
@@ -270,7 +343,8 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
     return false;
 }
 #ifdef VOXELRT_OPTIX_DEVICE
-__device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDistance=-1.f) {
+__device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDistance=-1.f,
+                            int medium=MAT_EMPTY) {
     float maxDist=maxDistance>0.f?maxDistance:w.traceDist;
     hit=Hit{};bool any=false;
     unsigned p0=0,p1=0,p2=0,p3=0;
@@ -299,20 +373,21 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
     float3 fineLimit=fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=fineMin.x&&ray.o.y>=fineMin.y&&ray.o.z>=fineMin.z&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist))any=true;
+    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist,medium))any=true;
     return any;
 }
 #else
-__device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDistance=-1.f) {
+__device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDistance=-1.f,
+                            int medium=MAT_EMPTY) {
     float maxDist=maxDistance>0.f?maxDistance:w.traceDist;
     hit=Hit{};
-    bool any=traceVoxels(w,ray,hit,maxDist);
+    bool any=traceVoxels(w,ray,hit,maxDist,medium);
     // Far proxies cannot be in front of a fine voxel for rays launched
     // inside the fine window. Skip the coarse traversal entirely on a hit.
     float3 fineLimit=f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=0&&ray.o.y>=0&&ray.o.z>=0&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist))any=true;
+    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist,medium))any=true;
     if(w.sphereBvh && !w.reference) {
         int node=0;
         while(node<w.sphereNodeCount) {
@@ -321,12 +396,16 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
             if(!n.count){++node;continue;}
             for(int j=0;j<n.count;++j) {
                 const SphereObj s=w.spheres[n.first+j];float t=sphereIntersect(ray,f3(s.x,s.y,s.z),s.r);
+                // a ray refracted INTO this sphere re-hits its entry face at
+                // t~0; skip that one, the exit face comes much later
+                if(medium!=MAT_EMPTY&&s.mat==medium&&t<1e-3f)t=-1.f;
                 if(t>0&&t<hit.t&&t<=maxDist) {hit.t=t;hit.pos=ray.o+ray.d*t;hit.n=norm3(hit.pos-f3(s.x,s.y,s.z));hit.mat=(uint8_t)s.mat;hit.uv=sphereUV(hit.n);any=true;}
             }
             node=n.next;
         }
     } else for(int i=0;i<w.numSpheres;++i) {
         SphereObj s=w.spheres[i];float t=sphereIntersect(ray,f3(s.x,s.y,s.z),s.r);
+        if(medium!=MAT_EMPTY&&s.mat==medium&&t<1e-3f)t=-1.f;
         if(t>0&&t<hit.t&&t<=maxDist){hit.t=t;hit.pos=ray.o+ray.d*t;hit.n=norm3(hit.pos-f3(s.x,s.y,s.z));hit.mat=(uint8_t)s.mat;hit.uv=sphereUV(hit.n);any=true;}
     }
     return any;
@@ -751,20 +830,40 @@ struct RenderOpts {
     int   ao;           // 0/1 contact occlusion sampling
     int   cloudQuality; // 0/1/2 (CQ_*)
     float cloudDensity, windSpeed;
+    int   underwater;   // 1 = the eye is below the water surface
+    // the camera and the size of one pixel at unit distance: the wave field
+    // fades out the waves that are too short to be resolved
+    float3 camPos;
+    float  pixAngle;
 };
 
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const SkyParams& sky, const RenderOpts& opts,
+                            const WaterParams& wp,
                             float3& oAlbedo, float3& oNormal, float& oPrimaryT) {
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
     oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
     bool first = true, bouncedDiffuse=false;
+    // Water body tracking for Beer-Lambert absorption: a ray accumulates the
+    // distance it travels inside water, and the extinction is applied once, on
+    // the way out, over that whole distance. That is what makes shallow water
+    // read as pale turquoise over sand and deep water go dark blue, instead of
+    // the old flat per-interface tint that ignored depth entirely.
+    bool  inWater = opts.underwater != 0;
+    float waterEnterT = 0.f, waterDist = 0.f;
+    // the dielectric the path is currently travelling through (MAT_EMPTY = air)
+    uint8_t medium = opts.underwater ? (uint8_t)MAT_WATER : (uint8_t)MAT_EMPTY;
     const int maxB = opts.bounces > 0 ? opts.bounces : 1;
     for (int b = 0; b <= maxB; ++b) {
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
         if (b == maxB) {
-            L += T * skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
+            float3 tail = skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
+            if (inWater) {
+                float d = waterDist + fmaxf(0.f, w.traceDist - waterEnterT);
+                tail = waterTransmittance(d) * tail + waterInScatter(d) * sky.sunI;
+            }
+            L += T * tail;
             break;
         }
         ray.d = sanitizeDir(ray.d);
@@ -772,15 +871,36 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // Distant geometry is traced at full range for primary/specular rays.
         // Indirect diffuse bounces retain the user's (near) trace budget.
         float pathLimit=bouncedDiffuse?fminf(w.traceDist,w.nearTraceDist):w.traceDist;
-        if (!traceScene(w, ray, hit,pathLimit)) {
+        if (!traceScene(w, ray, hit,pathLimit,medium)) {
             // volumetric clouds only for the first rays (cost control)
             int cq = (b <= 1) ? opts.cloudQuality : 0;
-            L += T * skyColor(sky, ray.o, ray.d, seed, cq,
-                              opts.cloudDensity, opts.windSpeed,&w);
+            float3 env = skyColor(sky, ray.o, ray.d, seed, cq,
+                                  opts.cloudDensity, opts.windSpeed,&w);
+            if (inWater) {
+                // escaped while still submerged: the water column cuts off
+                // everything beyond the trace limit
+                float d = waterDist + fmaxf(0.f, pathLimit - waterEnterT);
+                env = waterTransmittance(d) * env + waterInScatter(d) * sky.sunI;
+            }
+            L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             break;
         }
         uint8_t m = hit.mat;
+        // ---- close out the underwater segment that just ended
+        // One Beer-Lambert pass over the whole submerged distance, plus the
+        // light that was scattered back out of it. This is what gives depth
+        // its colour: sand stays visible under 1-2 units, the seafloor fades
+        // to blue by ~10 and is gone well before 40.
+        if (inWater) {
+            waterDist += fmaxf(0.f, hit.t - waterEnterT);
+            inWater = false;
+            float3 wamb = lerp3(f3(0.05f, 0.06f, 0.10f),
+                                f3(0.30f, 0.36f, 0.46f), sky.daylight)
+                       + sky.sunCol * (sky.sunI * 0.10f);
+            float3 Tr = waterTransmittance(waterDist);
+            T = T * Tr + waterInScatterFrom(Tr) * wamb;
+        }
         if (b == 0 && m != MAT_GLASS && m != MAT_ACRYLIC && m != MAT_WATER)
             oPrimaryT = hit.t;
         if (first) {
@@ -807,7 +927,41 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         }
         if (m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER) {
             float ior = (m == MAT_GLASS) ? 1.52f :
-                        (m == MAT_ACRYLIC) ? 1.49f : 1.33f;
+                        (m == MAT_ACRYLIC) ? 1.49f : WATER_IOR;
+
+            // ---- wave surface: tilt the normal at the top face
+            // Water is the only dielectric whose surface moves, and it uses the
+            // SAME wave field the CPU physics floats the player on (water.h),
+            // so the glints, the refracted image and the water the player is
+            // actually in never disagree.
+            //
+            // The hit point itself stays on the true voxel face. A voxel DDA
+            // has no way to intersect a displaced surface, and moving the
+            // origin up with the wave would push a refracted ray back ABOVE
+            // its own cell, where it would immediately re-hit the same face.
+            // So the wave acts on the normal (and on the physics surface),
+            // while the voxel silhouette stays exact.
+            float3 facePos = hit.pos;
+            if (m == MAT_WATER) {
+                // only the top face seen from above is a surface
+                if (entering && hit.n.y > 0.5f) {
+                    float wdx, wdz;
+                    // the waves shorter than a pixel are faded out, otherwise
+                    // the surface aliases into a field of sparkles at the
+                    // horizon. (Kept inside the water branch on purpose: the
+                    // compiler hoists this pure arithmetic out of the test
+                    // otherwise, and every glass hit would pay for it.)
+                    const float dist = len3(hit.pos - opts.camPos);
+                    const float foot  = dist * opts.pixAngle;
+                    // only the gradient is needed: the normal is the
+                    // gradient, and the height would cost a second sine per
+                    // wave for a value nobody reads
+                    waterGradientLocal(wp, hit.pos.x, hit.pos.z, foot, wdx, wdz);
+                    n  = norm3(f3(-wdx, 1.f, -wdz));
+                    nl = n; // still pointing against the (downward) view ray
+                }
+            }
+
             float eta = entering ? 1.f / ior : ior;
             float ci  = -dot3(ray.d, nl);
             float s2  = eta * eta * (1.f - ci * ci);
@@ -827,18 +981,27 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                         rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
                                      rnd(seed) - 0.5f) * 0.06f;
                         T = T * f3(1.0f, 0.80f, 0.55f);
-                    } else if (m == MAT_WATER && entering) {
-                        // simple water absorption: red is lost faster than blue
-                        T = T * f3(0.72f, 0.86f, 1.00f);
+                    } else if (m == MAT_WATER) {
+                        // Beer-Lambert is applied later, over the full distance
+                        // the path spends submerged; here we only open the
+                        // segment (or close it, when leaving the water).
+                        if (entering) { inWater = true; waterEnterT = hit.t; }
                     }
                 }
             }
+            // Both branches leave the ray INSIDE the medium it is now
+            // travelling through (nl points back at the incoming side). The
+            // DDA is told which medium that is, so it walks straight through
+            // the body instead of re-reporting the face we just crossed.
             if (doReflect) {
                 ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
                 ray.o = hit.pos + nl * 1e-4f;
+                // total internal reflection from inside the water keeps us wet
+                if (m == MAT_WATER && !entering) { inWater = true; waterEnterT = hit.t; }
             } else {
                 ray.d = norm3(rd);
-                ray.o = hit.pos - nl * 1e-4f;
+                ray.o = facePos - nl * 1e-4f; // just inside the voxel we entered
+                medium = entering ? m : MAT_EMPTY;
             }
             continue;
         }
@@ -850,22 +1013,58 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 // no shadow rays: unoccluded sun light everywhere
                 L += T * albedo * sky.sunCol * (ndl * sky.sunI);
             } else {
-                // translucent shadow march: glass / acrylic / water let the sun
-                // through, dimming (and tinting) it per surface crossed
-                // instead of casting an opaque shadow; any other material
-                // along the ray still blocks the sun completely
-                float3 ts = f3(1.f, 1.f, 1.f);
+                // Translucent shadow march. Glass and acrylic let the sun
+                // through with a flat tint; WATER attenuates the beam with
+                // Beer-Lambert over the depth actually traversed, so a shallow
+                // pool barely dims the sun and the bottom of an ocean goes dark.
+                // (Using featureAlbedo as a transmittance -- what this did
+                // before -- is physically wrong: albedo is reflected energy,
+                // and it made every water body dim the sun equally.)
+                //
+                // The sun ray starts in the medium the shaded point is in, so
+                // a point under water measures the water it has to cross to
+                // reach the sun.
+                float3 ts = f3(1.f, 1.f, 1.f); // tint from glass / acrylic panes
+                float  tw = 0.f;               // water depth traversed
+                int    sMedium = medium;       // medium the sun ray is in
                 Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
                 Hit sh;
                 for (int k = 0; k < 8; ++k) { // cost cap: 8 crossings = 4 panes
-                    if (!traceScene(w,sr,sh,pathLimit)) {
-                        L += T * albedo * sky.sunCol * (ndl * sky.sunI) * ts;
+                    if (!traceScene(w,sr,sh,pathLimit,sMedium)) {
+                        float3 sun = ts;
+                        if (tw > 0.f) {
+                            // one exp set for both terms: this runs on EVERY
+                            // shadow ray, so the expf cost matters
+                            float3 Tr = waterTransmittance(tw);
+                            sun = ts * Tr + waterInScatterFrom(Tr) * sky.sunCol *
+                                  (sky.sunI * 0.2f);
+                        }
+                        L += T * albedo * sky.sunCol * (ndl * sky.sunI) * sun;
                         break;
                     }
                     if (sh.mat != MAT_GLASS && sh.mat != MAT_ACRYLIC &&
                         sh.mat != MAT_WATER)
                         break; // opaque blocker: full shadow
-                    ts = ts * featureAlbedo(sh.mat);
+                    // The DDA reports the whole body once, as an entry and
+                    // then as an exit (it walks straight through the cells
+                    // that hold the medium), so one body costs two crossings
+                    // regardless of how thick it is.
+                    if (sMedium == sh.mat) {
+                        // leaving this body
+                        if (sh.mat == MAT_WATER) tw += fmaxf(0.f, sh.t);
+                        sMedium = MAT_EMPTY;
+                    } else {
+                        // entering a body: a pane tints the sun, water does
+                        // not (it attenuates by depth instead)
+                        if (sh.mat != MAT_WATER) ts = ts * featureAlbedo(sh.mat);
+                        sMedium = sh.mat;
+                    }
+                    if (sh.mat == MAT_WATER && sh.n.y > 0.5f) {
+                        // the sun crossing the surface sees the swell too
+                        float wh, wdx, wdz;
+                        waterSampleLocal(wp, sh.pos.x, sh.pos.z, wh, wdx, wdz);
+                        sh.n = norm3(f3(-wdx, 1.f, -wdz));
+                    }
                     float3 sn = dot3(sr.d, sh.n) < 0.f ? sh.n : -sh.n;
                     sr.o = sh.pos - sn * 1e-4f; // step past the surface
                 }
@@ -973,6 +1172,9 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.cloudQuality = cam.cloudQuality;
     opts.cloudDensity = cam.cloudDensity;
     opts.windSpeed    = cam.windSpeed;
+    opts.underwater   = cam.underwater;
+    opts.camPos       = cam.pos;
+    opts.pixAngle     = 2.f * cam.tanHalfFov / (float)max(cam.height, 1);
 
     uint32_t base;
     if (cam.rngSeed) {
@@ -995,7 +1197,7 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
         Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
         float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0);
         float pT = -1.f;
-        Lsum += tracePath(w, ray, seed, sky, opts, alb, nrm, pT);
+        Lsum += tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT);
         Asum += alb;
         Nsum += nrm;
         if (pT > 0.f) {

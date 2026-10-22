@@ -40,6 +40,29 @@ procedurally generated world and arbitrary-precision coordinates.
   view rays *and* transmit sunlight and lamp light, dimming/tinting shadows
   instead of blocking them. Every `textures/*.ppm` also registers as a
   placeable texture material.
+- **Water, as a medium rather than a tint**: the surface is a shared wave
+  field (four directional waves, ~4 degree slope) that tilts the normal and
+  fades out once a wave is shorter than a pixel, so the sea keeps its
+  glitter instead of aliasing into sparkle noise. Light travelling under
+  water is attenuated by **Beer-Lambert over the distance actually
+  traversed** — pale turquoise over sand, blue-black in the deep — and the
+  sun's shadow ray is attenuated by the same depth, not by a flat tint. The
+  path tracer tracks the medium it is in, so a body of water is walked
+  through as one body (two interfaces, however thick it is) and an eye under
+  the surface starts its path already submerged.
+- **Swimming**: buoyancy follows Archimedes — the displaced volume pushes up
+  in proportion to how much of the player's 0.6 x 2.0 x 0.6 box is under
+  water, so a body floats with the head out and has to swim to come up fast.
+  Water drags the movement, `Space` swims up and `C` down, entering or
+  leaving the surface throws a splash of droplets, and the whole image is
+  attenuated and tinted when the eye goes under.
+- **Flowing water**: water the player places is a *source* and feeds a
+  bounded cellular-automaton fluid simulation that runs at a fixed tick rate
+  with a per-tick budget, so a big spill settles over a few ticks instead of
+  stalling the frame. The sea and the lakes are scenery: they are not
+  sources and never drain. Sources are journalled with the save, the flow
+  they produce is derived (and carried by the chunk snapshots), so a reload
+  brings the whole thing back.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
   and moon, stars at night, and wind-driven clouds — planar cirrus and a
   volumetric slab, with three quality levels (off / planar / volumetric).
@@ -109,6 +132,7 @@ This produces:
 - `build/voxelrt`  — the game (X11 + GLX window)
 - `build/voxeltest` — offline multi-view PPM renderer (no X11)
 - `build/voxelregress` — headless GPU regression tests (DDA, dual, OptiX)
+- `build/voxelwatertest` — headless water tests: the shared wave field (CPU vs GPU), buoyancy, swimming and the fluid simulation
 - `build/voxelbench` — reproducible image and timing benchmarks
 - `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
 - `build/rt3meshbench` — VoxelRT3 GPU mesher: compares the GPU greedy mesher against the CPU mesher chunk by chunk
@@ -198,10 +222,10 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | Key | Action |
 | --- | --- |
 | `W A S D` | Move |
-| `Space` | Jump (or fly up while flying) |
+| `Space` | Jump; while submerged, swim up |
 | `Shift` | Sprint |
 | `F` | Toggle fly mode |
-| `C` | Fly down |
+| `C` | Fly down; swim down while submerged |
 | `E` | Item catalog |
 | `X` | Clear selected hotbar slot |
 | `1..9` / mouse wheel | Select hotbar slot |
@@ -227,7 +251,9 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
   - `state.bin` — world clock, window origin + local player position,
     velocity/view, hotbar, block placement size
   - `journal.bin` — incremental edit journal (absolute coordinates),
-    replayed on load; compacted into the set files when it grows large
+    replayed on load; compacted into the set files when it grows large.
+    It also carries the `REC_WATER_SOURCE` records, so the fluid simulation
+    knows which water was placed by the player after a reload
   - `set_<sx>_<sy>_<sz>.bin` — snapshot of one *set* (8×8×8 chunks =
     64×64×64 blocks). Only visited chunks are stored, so saves grow linearly
     with exploration.
@@ -251,6 +277,10 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
   physics.cpp        AABB player physics (large + small blocks + spheres)
   particles.cpp      break-debris particles (voxel collision, GL overlay)
+  water.h            the shared wave field + water optics constants
+                     (one field for the renderer AND the physics)
+  fluid.cpp          the fluid simulation (sources, levels, bounded tick)
+  test_water.cpp     headless water tests (waves, buoyancy, swimming, fluid)
   ui.cpp             hotbar, item catalog, menus/options, infra monitor, HUD
                      (legacy GL; left-docked glass-button menus)
   hwinfo.cpp         NVML (dlopen) + /proc hardware monitor for the Infra tab
@@ -277,6 +307,15 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   0.125-unit resolution, then analytic spheres are intersected. Medium blocks
   add no representation of their own: they are just 4×4×4 filled small slots,
   which is exactly why different sizes mix and align naturally in one cell.
+- **Medium-aware traversal**: the traversal carries the material the ray is
+  currently inside. Cells of that same material are the internal faces of one
+  continuous body (water next to water) and are walked straight through, and
+  the first empty cell is reported as the **exit interface** — so a body of
+  water costs two interfaces however thick it is, a refracted ray actually
+  enters the medium instead of re-hitting the face it just crossed, and the
+  underwater path length (and therefore the Beer-Lambert absorption) is
+  measured exactly. The medium test is specialised at compile time, so a ray
+  travelling in air compiles to the traversal it always had.
 - **Mixed-size editing**: `World::largeCellEmpty` lets a large block overwrite
   a cell whose sub-grid is fully empty, and `Chunk::setSmall` auto-recycles
   the pool slot of a sub-grid that empties out (reverting it to a plain empty
@@ -307,5 +346,7 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   and could be seen through geometry).
 
 Implementation notes and reproducible measurements: [`docs/render-optimization.md`](docs/render-optimization.md).
+The water model (optics, swimming, the fluid simulation) and its measurements:
+[`docs/water.md`](docs/water.md).
 
 Next-stage engine plan (RT Core grid ray tracing, VoxelRT3): [`docs/rt-core-engine-plan.md`](docs/rt-core-engine-plan.md).
