@@ -99,7 +99,10 @@ World* makeGameWorld() {
             w->setLargeAbs(x, 0, z, MAT_STONE);
     w->windowDirty = true;
     w->syncGPU();
-    w->setLOD(true, 12, 96);
+    // The far-LOD grid is active (the far radius covers the horizon), but
+    // the LOD start is beyond the window, so every chunk of the window keeps
+    // the full detail - the scene stays comparable with the reference.
+    w->setLOD(true, 40, 96);
     w->syncGPU();
     w->waitFarLOD();
     w->syncGPU();
