@@ -188,7 +188,50 @@ int main(int argc,char** argv) {
             int reusedAfterResize=rt_debug_history_reuse();
             printf("history reused after resize=%d\n",reusedAfterResize);
             require(reusedAfterResize>50,"a resolution change must keep the temporal history");
+            // The accumulated image has to survive as well: the frame is
+            // blended with a small factor (spp / accumulated samples), so a
+            // cleared accumulation buffer shows a nearly black picture that
+            // slowly fades in.
+            double sum=0;for(int i=0;i<192*108;++i)sum+=rt_pixels()[i*4+1];
+            double mean=sum/(192*108);
+            printf("mean luminance after resize=%.2f\n",mean);
+            require(mean>10,"a resolution change must not clear the accumulated image");
         }
+        {
+            // The other case: the view is still, so the frame is blended into
+            // the accumulation with a small factor (spp / accumulated
+            // samples) and the history is not reprojected. A resolution
+            // change then has to carry the accumulated image over, otherwise
+            // the picture turns almost black and slowly fades in.
+            auto still=camera(192,108);still.blend=.25f;still.reproject=1;
+            for(int i=0;i<8;++i){++still.frame;rt_render(still);}
+            double before=0;for(int i=0;i<192*108;++i)before+=rt_pixels()[i*4+1];
+            require(rt_resize(160,90),"frame resize");
+            auto after=still;after.width=160;after.height=90;after.tileH=90;
+            ++after.frame;rt_render(after);
+            double sum=0;for(int i=0;i<160*90;++i)sum+=rt_pixels()[i*4+1];
+            double meanBefore=before/(192*108),meanAfter=sum/(160*90);
+            printf("accumulated image: %.2f before the resize, %.2f after\n",meanBefore,meanAfter);
+            require(meanAfter>meanBefore*.85,"the accumulated image must survive a resolution change");
+        }
+        {
+            // A frozen frame (the game stops calling rt_render once the image
+            // has converged) must still be displayable after a resolution
+            // change: the postprocess alone has to produce a valid image from
+            // the buffers the resize handed over. It used to come out black,
+            // because the fresh frame buffers were empty and the frozen frame
+            // never rendered into them.
+            auto frozen=camera(192,108);frozen.blend=.05f;frozen.reproject=1;
+            for(int i=0;i<10;++i){++frozen.frame;rt_render(frozen);}
+            require(rt_resize(160,90),"frame resize");
+            auto shown=frozen;shown.width=160;shown.height=90;shown.tileH=90;
+            rt_postprocess(shown);   // what a frozen frame does every frame
+            double sum=0;for(int i=0;i<160*90;++i)sum+=rt_pixels()[i*4+1];
+            double frozenMean=sum/(160*90);
+            printf("frozen frame after a resize: %.2f\n",frozenMean);
+            require(frozenMean>10,"a frozen frame must still display after a resolution change");
+        }
+        require(rt_resize(192,108),"frame resize");
         rt_render(camera(192,108));
         double cost=benchmark(camera(192,108),21);printf("backend=%s gpu_mode=%d median_ms=%.4f\n",optix?"optix":"dda",rt_gpu_mode(),cost);
         require(rt_resize(160,90),"save fixture frame resize");savedFarRegression();
