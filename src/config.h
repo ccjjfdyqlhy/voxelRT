@@ -65,7 +65,11 @@ struct Config {
     float fov;              // camera field of view (degrees)
     float brightness;       // tonemap exposure multiplier
     float contrast;         // tonemap contrast (1 = neutral)
-    float renderScale;      // internal render resolution scale
+    float renderScale;      // internal render resolution scale (the ceiling of
+                            // the adaptive resolution)
+    float resMultiplier;    // manual internal resolution multiplier; only used
+                            // while adaptiveRes is off (its own key so toggling
+                            // the adaptive mode restores the manual setting)
     float renderDistChunks; // the render window: world window size in chunks
                             // (8 blocks each) that the GPU sees around the player
     float lodStartChunks;   // full detail radius, then 2/4-unit chunk LOD

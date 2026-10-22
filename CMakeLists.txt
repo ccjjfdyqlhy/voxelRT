@@ -132,6 +132,16 @@ target_include_directories(voxelrt PRIVATE src third_party/gmp/include
 # dl: NVML is dlopened at runtime for the Infra hardware monitor
 # nvoptix: OptiX runtime stub (the real driver implementation is loaded by it)
 # GMP: see the VOXELRT_GMP_MODE block above (dynamic by default, LGPL)
+# Xrandr: the adaptive resolution reads the display refresh rate when MAX FPS
+# is UNLIMITED (the refresh is the frame budget in that case)
+find_library(XRANDR_LIBRARY NAMES Xrandr
+    PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
+if(XRANDR_LIBRARY)
+    target_compile_definitions(voxelrt PRIVATE VOXELRT_HAVE_XRANDR=1)
+    target_link_libraries(voxelrt PRIVATE ${XRANDR_LIBRARY})
+else()
+    message(WARNING "libXrandr not found - the adaptive resolution assumes 60 Hz")
+endif()
 target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS} ${GMP_LIBS})
 if(NVOPTIX_LIBRARY)
     target_link_libraries(voxelrt PRIVATE ${NVOPTIX_LIBRARY})
@@ -182,6 +192,36 @@ target_compile_options(voxelwatertest PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 add_test(NAME water_physics COMMAND voxelwatertest)
 set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
+# Adaptive-resolution controller state machine (CPU only: it links main.cpp
+# for the controller and drives it through the adaptiveSimulate hook - no
+# window, no world, no GPU work).
+# main.cpp is compiled with VOXELRT_TEST_MAIN so its main() is renamed out of
+# the way and the test provides its own entry point
+add_executable(adaptivetest src/test_adaptive.cpp src/ui.cpp
+    src/config.cpp src/savegame.cpp src/hwinfo.cpp src/world.cpp src/terrain.cpp
+    src/physics.cpp src/particles.cpp src/fluid.cpp src/textures.cpp
+    src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+# (source-file properties are directory-wide, which would rename main() in
+# the game too, so the test compiles a private copy of the file)
+configure_file(${CMAKE_SOURCE_DIR}/src/main.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp COPYONLY)
+target_sources(adaptivetest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp)
+set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp PROPERTIES
+    COMPILE_DEFINITIONS "VOXELRT_TEST_MAIN=1")
+target_include_directories(adaptivetest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_link_libraries(adaptivetest PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
+    ${GMP_LIBS} ${XRANDR_LIBRARY})
+if(XRANDR_LIBRARY)
+    target_compile_definitions(adaptivetest PRIVATE VOXELRT_HAVE_XRANDR=1)
+endif()
+add_dependencies(adaptivetest voxelrt_optix_ptx)
+target_compile_options(adaptivetest PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O2>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME adaptive_controller COMMAND adaptivetest)
+set_tests_properties(adaptive_controller PROPERTIES TIMEOUT 60)
+
 add_test(NAME render_dual_regression COMMAND voxelregress --dual)
 add_test(NAME render_optix_regression COMMAND voxelregress --optix)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")

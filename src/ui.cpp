@@ -247,7 +247,9 @@ int catalogN() { return (int)g_catEntries.size(); }
 
 // ---------------------------------------------------------------- screens
 enum Screen { SCR_GAME = 0, SCR_PAUSE, SCR_OPTIONS, SCR_MAIN, SCR_SCENES };
-enum OptTab { TAB_GRAPHICS = 0, TAB_RENDERER, TAB_OVERLAY, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL };
+// Tabs run display -> render core -> world content -> hardware -> system.
+// The indexes are part of the VOXELRT_SMOKE_UI contract, so they are named.
+enum OptTab { TAB_GRAPHICS = 0, TAB_OVERLAY, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL };
 constexpr int OPT_TAB_COUNT = 6;
 
 int  g_winW = 0, g_winH = 0;
@@ -372,27 +374,50 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
     x = scX() + 470; y = scNewY(); w = 140; h = 32;
 }
 
-// graphics rows: eight sliders followed by two cycling options. All rows
-// share one vertical pitch so the tab stays tidy, and the whole block
-// scrolls inside the panel.
-constexpr int SLIDERS = 8;
+// Graphics rows, in the order the tab shows them (display -> render view ->
+// world view -> frame pacing):
+//   0   RESOLUTION MULTIPLIER  manual slider, only when ADAPTIVE RES is off
+//   1   ADAPTIVE RES           ON/OFF cycling row (always available)
+//   2   RENDER SCALE           the ceiling of the adaptive resolution
+//   3   FOV
+//   4   BRIGHTNESS
+//   5   CONTRAST
+//   6   RENDER DISTANCE
+//   7   LOD START
+//   8   FAR LOD RADIUS
+//   9   TIME SPEED
+//   10  RENDER ENGINE          (restart)
+//   11  MAX FPS
+//   12  VSYNC
+// Every row shares one vertical pitch so the tab stays tidy, and the whole
+// block scrolls inside the panel.
+constexpr int SLIDERS = 11;      // slider rows (row 3 is the disabled one)
+constexpr int G_RES_MULT = 0;    // slider row: manual internal resolution
+constexpr int G_ADAPTIVE = 12;   // cycling row: adaptive resolution on/off
 constexpr int G_CYCLES = 4;
 constexpr int G_ROWS = SLIDERS + G_CYCLES;
-constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54;
+constexpr int G_ROW_PITCH = 64;  // tall enough for a slider and for a cycle box
+constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54; // (SL_ROW kept for the renderer tab)
 constexpr int CY_W = 360, CY_H = 26, CY_LBL_W = 150;
 
 int  g_cycRect[G_CYCLES][4];   // recorded while drawing, used by clicks
 void sliderLabelPos(int i, int& x, int& y) {
     x = opContentX();
-    y = opRowY(12 + i * SL_ROW);
+    y = opRowY(12 + i * G_ROW_PITCH);
 }
 void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX(); y = opRowY(12 + i * SL_ROW) - 28; w = SL_W; h = SL_H;
+    x = opContentX(); y = opRowY(12 + i * G_ROW_PITCH) - 28; w = SL_W; h = SL_H;
 }
-// the three cycling rows sit below the sliders; the label is on the left,
-// the value box on the right (drawing the box over the label hid it)
+// The cycling rows sit below the sliders; the label is on the left, the value
+// box on the right (drawing the box over the label hid it). The row order is
+// the display order: ADAPTIVE RES first, then the engine, then the pacing.
+int cycleRow(int i) {
+    if (i == 0) return G_ADAPTIVE;        // adaptive resolution
+    if (i == 1) return SLIDERS + 2;       // render engine
+    return SLIDERS + 3 + (i - 2);         // max fps, vsync
+}
 void cycleRowRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX() + CY_LBL_W; y = opRowY(12 + (SLIDERS + i) * SL_ROW) - 12;
+    x = opContentX() + CY_LBL_W; y = opRowY(12 + cycleRow(i) * G_ROW_PITCH) - 12;
     w = CY_W; h = CY_H;
 }
 
@@ -409,33 +434,57 @@ void keybindRowRect(int i, int& x, int& y, int& w, int& h) {
 }
 
 // ---------------------------------------------------------------- sliders
+// The Graphics tab is ordered "what you see" first: the internal resolution
+// (manual multiplier or ADAPTIVE RES), then the render view, then the world
+// view, and finally the frame pacing and the engine that has to restart.
+// Rows 0..SLIDERS-1 are sliders, then come the four cycling rows, in the same
+// reading order.
 struct SliderDef { const char* label; float lo, hi, step; const char* tip; };
 
 const SliderDef SLIDER_DEFS[SLIDERS] = {
+    { "RESOLUTION MULT",  0.5f, 1.0f, 0.05f, "Manual internal resolution multiplier (100% = native). Use the wheel or drag the bar. Only adjustable while ADAPTIVE RES is off" },
+    { "ADAPTIVE RES",     0.f,  1.f,  1.f,   "Unused slot (the adaptive row is a switch, not a slider)" },
+    { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Ceiling of the internal render resolution: the adaptive resolution never goes above it, and with ADAPTIVE RES off it is the fixed resolution" },
     { "FOV",              40.f, 110.f, 1.f,   "Camera field of view (degrees)" },
     { "BRIGHTNESS",       0.25f, 2.5f, 0.05f, "Tone mapper exposure multiplier" },
     { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
-    { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Internal render resolution (% of window)" },
     { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
-    { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
     { "LOD START",        2.f, 128.f, 2.f, "Full detail radius; beyond it chunks use 2 / 4 block LOD" },
     { "FAR LOD RADIUS",   0.f, 128.f, 8.f, "Distant coarse chunk radius (0 disables LOD); caves and plants omitted" },
+    { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
+    { "RENDER ENGINE",    0.f,  2.f,  1.f,   "Unused slot (the engine row is a switch, not a slider)" },
 };
 
+// Manual internal resolution multiplier. It is a separate config value from
+// RENDER SCALE so switching ADAPTIVE RES off restores exactly the resolution
+// that was chosen by hand, and switching it on hands the control back to the
+// adaptive controller (which treats RENDER SCALE as its ceiling).
 float* sliderValuePtr(int i) {
     switch (i) {
-        case 0: return &g_cfg.fov;
-        case 1: return &g_cfg.brightness;
-        case 2: return &g_cfg.contrast;
-        case 3: return &g_cfg.renderScale;
-        case 4: return &g_cfg.renderDistChunks;
-        case 5: return &g_cfg.timeSpeed;
-        case 6: return &g_cfg.lodStartChunks;
-        default: return &g_cfg.farDistChunks;
+        case 0:  return &g_cfg.resMultiplier;
+        case 2:  return &g_cfg.renderScale;
+        case 3:  return &g_cfg.fov;
+        case 4:  return &g_cfg.brightness;
+        case 5:  return &g_cfg.contrast;
+        case 6:  return &g_cfg.renderDistChunks;
+        case 7:  return &g_cfg.lodStartChunks;
+        case 8:  return &g_cfg.farDistChunks;
+        case 9:  return &g_cfg.timeSpeed;
+        default: return &g_cfg.renderScale;
     }
 }
 
+// Rows that are not sliders (their widgets are drawn by the cycle rows) and
+// rows that are disabled while ADAPTIVE RES owns the resolution.
+bool sliderIsCycleRow(int i) { return i == 1 || i == 10; }
+bool sliderLocked(int i) {
+    // with ADAPTIVE RES on the controller owns the resolution: neither manual
+    // control applies, and the row says so instead of silently doing nothing
+    return g_cfg.adaptiveRes && (i == G_RES_MULT || i == 2);
+}
+
 void sliderApplyMouse(int i, int mouseX) {
+    if (sliderIsCycleRow(i) || sliderLocked(i)) return;
     int x, y, w, h;
     sliderTrackRect(i, x, y, w, h);
     const SliderDef& d = SLIDER_DEFS[i];
@@ -456,51 +505,53 @@ void sliderApplyMouse(int i, int mouseX) {
 struct CycleDef { const char* label; const char* tip; };
 
 const CycleDef CYCLE_DEFS[G_CYCLES] = {
-    { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can)" },
-    { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
+    { "ADAPTIVE RES",  "Automatically scales the internal resolution to hold the frame rate on the frame cap (or the display refresh when MAX FPS is UNLIMITED). Turn it OFF to set RESOLUTION MULT by hand" },
     { "RENDER ENGINE", "Renderer backend: CUDA DDA, OptiX (per chunk) or RT3 (cells). Takes effect on restart" },
-    { "ADAPTIVE RES",  "Lower the internal resolution automatically when the frame rate drops, and raise it again when there is headroom" },
+    { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can). ADAPTIVE RES holds the frame rate of this cap" },
+    { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
 };
 
-int cycleCount(int i) { return i == 0 ? kMaxFpsCount : 2; }
+int cycleCount(int i) { return i == 2 ? kMaxFpsCount : 2; }
 
 int cycleValue(int i) {
-    if (i == 0) {
+    if (i == 0) return g_cfg.adaptiveRes ? 1 : 0;
+    if (i == 1) return g_cfg.renderBackend;
+    if (i == 2) {
         // index of the current cap in the preset list (0 = unlimited)
         for (int k = 0; k < kMaxFpsCount; ++k)
             if (kMaxFpsOptions[k] == g_cfg.maxFps) return k;
         return 0;
     }
-    if (i == 1) return g_cfg.vsync ? 1 : 0;
-    if (i == 3) return g_cfg.adaptiveRes ? 1 : 0;
-    return g_cfg.renderBackend;
+    return g_cfg.vsync ? 1 : 0;
 }
 
 const char* cycleLabel(int i, int v) {
     static char buf[32];
-    if (i == 0)
-        return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
-    if (i == 1) return v ? "ON" : "OFF";
-    if (i == 3) return v ? "ON" : "OFF";
-    switch (v) {
-        case 0:  return "CUDA DDA";
-        case 1:  return "OPTIX";
-        default: return "RT3";
+    if (i == 0) return v ? "ON" : "OFF";
+    if (i == 1) {
+        switch (v) {
+            case 0:  return "CUDA DDA";
+            case 1:  return "OPTIX";
+            default: return "RT3";
+        }
     }
+    if (i == 2)
+        return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
+    return v ? "ON" : "OFF";
 }
 
 void cycleApply(int i, int dir) {
     if (i == 0) {
-        g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
-    } else if (i == 1) {
-        g_cfg.vsync = g_cfg.vsync ? 0 : 1;
-    } else if (i == 3) {
         g_cfg.adaptiveRes = g_cfg.adaptiveRes ? 0 : 1;
-    } else {
+    } else if (i == 1) {
         int v = g_cfg.renderBackend + (dir > 0 ? 1 : -1);
         if (v < 0) v = 2;
         if (v > 2) v = 0;
         g_cfg.renderBackend = v;
+    } else if (i == 2) {
+        g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
+    } else {
+        g_cfg.vsync = g_cfg.vsync ? 0 : 1;
     }
     config_save();
 }
@@ -534,7 +585,7 @@ void cycleDraw(int i) {
     glColor4f(0.85f, 0.85f, 0.60f, 1.f);
     const float tw = (float)textW(txt, 1.0f);
     drawText((float)x + (w - tw) * 0.5f, ly, 1.0f, txt);
-    if (i == 2) { // the engine only changes on the next start
+    if (i == 1) { // the engine only changes on the next start
         glColor4f(0.70f, 0.70f, 0.75f, 1.f);
         drawText((float)(x + w - 84), ly, 1.0f, "(restart)");
     }
@@ -546,27 +597,49 @@ void sliderDraw(int i) {
     int lx, ly, tx, ty, tw, th;
     sliderLabelPos(i, lx, ly);
     sliderTrackRect(i, tx, ty, tw, th);
+    const bool locked = sliderLocked(i);
     if (inRect(g_mx, g_my, tx - 6, ty - 8, tw + 12, th + 16) ||
         inRect(g_mx, g_my, lx, ly - 4, tw, 22))
         setTip(d.tip);
-    char val[32];
-    if (i == 0)      snprintf(val, sizeof(val), "%d", (int)v);
-    else if (i == 1) snprintf(val, sizeof(val), "%.2fX", v);
-    else if (i == 2) snprintf(val, sizeof(val), "%.2fX", v);
-    else if (i == 3) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 4 || i >= 6) snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
-    else             snprintf(val, sizeof(val), "%dX", (int)v);
-    glColor4f(0.95f, 0.95f, 0.95f, 1.f);
-    drawText((float)lx, (float)ly, 1.0f, d.label);
-    glColor4f(0.85f, 0.85f, 0.60f, 1.f);
-    drawText((float)(lx + textW(d.label, 1.0f) + 14), (float)ly, 1.0f, val);
-    rect((float)tx, (float)ty, (float)tw, (float)th, 0.08f, 0.08f, 0.10f, 0.9f);
-    float t = (v - d.lo) / (d.hi - d.lo);
-    rect((float)tx, (float)ty, tw * t, (float)th, 0.30f, 0.55f, 0.90f, 1.f);
-    borderRect((float)tx, (float)ty, (float)tw, (float)th, 1.f,
-               0.6f, 0.6f, 0.65f, 1.f);
-    float kx = tx + tw * t;
-    rect(kx - 4.f, ty - 4.f, 8.f, th + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
+    char val[40];
+    if (i == G_RES_MULT) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
+    else if (i == 2)     snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
+    else if (i == 3)     snprintf(val, sizeof(val), "%d", (int)v);
+    else if (i == 4 || i == 5) snprintf(val, sizeof(val), "%.2fX", v);
+    else if (i == 9)     snprintf(val, sizeof(val), "%dX", (int)v);
+    else                 snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
+    // rows owned by a cycling switch: their own widget carries the value
+    const bool cycleRow = sliderIsCycleRow(i);
+    if (!cycleRow) {
+        if (locked) {   // the adaptive resolution owns it: state it, do not lie
+            glColor4f(0.55f, 0.55f, 0.60f, 1.f);
+            drawText((float)lx, (float)ly, 1.0f, d.label);
+            glColor4f(0.55f, 0.55f, 0.60f, 1.f);
+            drawText((float)(lx + textW(d.label, 1.0f) + 14), (float)ly, 1.0f, "AUTO");
+        } else {
+            glColor4f(0.95f, 0.95f, 0.95f, 1.f);
+            drawText((float)lx, (float)ly, 1.0f, d.label);
+            glColor4f(0.85f, 0.85f, 0.60f, 1.f);
+            drawText((float)(lx + textW(d.label, 1.0f) + 14), (float)ly, 1.0f, val);
+        }
+        rect((float)tx, (float)ty, (float)tw, (float)th,
+             locked ? 0.06f : 0.08f, locked ? 0.06f : 0.08f,
+             locked ? 0.07f : 0.10f, 0.9f);
+        float t = (v - d.lo) / (d.hi - d.lo);
+        rect((float)tx, (float)ty, tw * t, (float)th,
+             locked ? 0.25f : 0.30f, locked ? 0.28f : 0.55f,
+             locked ? 0.32f : 0.90f, 1.f);
+        borderRect((float)tx, (float)ty, (float)tw, (float)th, 1.f,
+                   locked ? 0.35f : 0.6f, locked ? 0.35f : 0.6f,
+                   locked ? 0.38f : 0.65f, 1.f);
+        float kx = tx + tw * t;
+        rect(kx - 4.f, ty - 4.f, 8.f, th + 8.f,
+             locked ? 0.45f : 0.95f, locked ? 0.45f : 0.95f,
+             locked ? 0.48f : 0.95f, 1.f);
+        return;
+    }
+    // reserved slot for the cycling row that is drawn on top of it: nothing
+    // to paint here, the switch row carries both label and value
 }
 
 // ---------------------------------------------------------------- renderer tab
@@ -1709,6 +1782,9 @@ void uiClick(int x, int yTop) {
 
         if (g_optTab == TAB_GRAPHICS) {
             for (int i = 0; i < SLIDERS; ++i) {
+                // reserved rows are the cycling switches: they handle their
+                // own clicks below; a locked row does nothing at all
+                if (sliderIsCycleRow(i) || sliderLocked(i)) continue;
                 int tx, ty, tw, th;
                 sliderTrackRect(i, tx, ty, tw, th);
                 if (inRect(x, y, tx - 6, ty - 8, tw + 12, th + 16)) {
@@ -1790,7 +1866,7 @@ int optContentHeight() {
     int last = 0, below = 0;
     switch (g_optTab) {
         case TAB_LEGAL: return uiLegalContentHeight();
-        case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * SL_ROW; below = 12; break;
+        case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * G_ROW_PITCH; below = 12; break;
         case TAB_RENDERER: last = 6 + 18 * RN_ROW;           below = 4;  break;
         case TAB_OVERLAY:  last = 6 + 11 * RN_ROW;           below = 4;  break;
         case TAB_INFRA:
@@ -1983,7 +2059,9 @@ void uiDraw() {
         rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
         glColor4f(1.f, 1.f, 1.f, 1.f);
         drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-        const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Renderer", "Overlay", "Infra", "Keybind", "Legal" };
+        // same order as the enum: display, overlay, render core, hardware,
+        // controls, legal
+        const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Overlay", "Renderer", "Infra", "Keybind", "Legal" };
         for (int i = 0; i < OPT_TAB_COUNT; ++i) {
             int ry = opY() + OP_H - 90 - i * 46;
             bool selTab = (i == g_optTab);
