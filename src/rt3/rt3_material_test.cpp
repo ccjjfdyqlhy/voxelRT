@@ -42,6 +42,10 @@ constexpr int kH = 96;
 const uint8_t kBuiltin[] = {
     MAT_QUARTZ, MAT_MIRROR, MAT_GOLD, MAT_GLASS, MAT_ACRYLIC, MAT_LIGHT,
     MAT_STONE, MAT_DIRT, MAT_GRASS, MAT_SAND, MAT_SNOW, MAT_WATER,
+    // the tree series of the material table (materials.cfg)
+    MAT_TREE_BASE + 0, MAT_TREE_BASE + 1, MAT_TREE_BASE + 2, MAT_TREE_BASE + 3,
+    MAT_TREE_BASE + 4, MAT_TREE_BASE + 5, MAT_TREE_BASE + 6, MAT_TREE_BASE + 7,
+    MAT_TREE_BASE + 8,
     // the natural series of the material table (materials.cfg)
     MAT_NAT_BASE + 0, MAT_NAT_BASE + 1, MAT_NAT_BASE + 2, MAT_NAT_BASE + 3,
     MAT_NAT_BASE + 4, MAT_NAT_BASE + 5, MAT_NAT_BASE + 6, MAT_NAT_BASE + 7,
@@ -229,6 +233,10 @@ int main(int argc, char** argv) {
         return renderChild(argv[2], atoi(argv[3]), atoi(argv[4]), argv[5]);
 
     printf("rt3 material test (M2 acceptance): %dx%d, sun + shadows + GI\n", kW, kH);
+    // the acceptance test compares the backends pixel against pixel; the
+    // online stable-light probe cache makes the images depend on how much
+    // each run has already accumulated, so it is disabled here
+    setenv("VOXELRT_NO_PROBES", "1", 1);
     loadTextures();
     for (uint8_t m : kBuiltin) {
         char label[32];

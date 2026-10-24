@@ -26,6 +26,7 @@
 #include <atomic>
 #include <climits>
 #include <string>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -163,6 +164,15 @@ public:
     bool removeSphere(int idx);
     bool removeSphereNear(const SphereD& s);   // nearest match (journal replay)
 
+    // ---- irradiance probe cache (the stable-light cache)
+    // One 2x2x2 probe grid per window chunk holds the chunk's cached
+    // indirect light. The cache is keyed by ABSOLUTE chunk coordinates and
+    // survives window slides: a chunk that re-enters the window loads its
+    // converged probes instead of re-accumulating. Edited chunks and
+    // significant daylight changes invalidate the probes (see resetProbes).
+    void resetProbes();  // zero every probe (daylight changed / scene reset)
+    size_t probeCacheSize() const { return probeCache.size(); }
+
     // ---- streaming / GPU sync
     void markGpuStale() { m_fullUpload=true; } // mirror was reallocated; CPU cache remains valid
     void syncGPU();   // rebuilds/uploads the window when dirty, else uploads
@@ -242,6 +252,12 @@ private:
     std::vector<int> m_pendingChunks; // window chunk indices to upload
     std::vector<int> m_pendingSlots;  // pool slots to upload
     bool             m_spheresDirty = true;
+
+    // ---- irradiance probes (stable light)
+    std::vector<float4> winProbes;    // window mirror: winChunks^3 * 8 float4
+    std::unordered_map<I64Key, std::array<float4, 8>, I64Hash> probeCache;
+    std::vector<int>  m_pendingProbeSlots;
+    bool              m_probesUploaded = false;
 
     // one-entry read cache: physics queries cluster in a few chunks
     const Chunk* m_lastChunk = nullptr;

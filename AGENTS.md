@@ -108,8 +108,9 @@ package also installs with the setuptools that ships with the distribution.
   and the voxel accessors, `src/renderer.h` the format constants
   (`CHUNK`, `SET_CHUNKS`, `SUB_SCALE`, the material id ranges).
 * Material ids are defined by `src/materials.h` / `materials.cfg`: built-ins
-  1..14 (stable, saves reference them), 16..245 reserved for texture
-  materials, 246..255 the natural series (Gravel..Permafrost). The table is
+  1..14 (stable, saves reference them), 16..229 reserved for texture
+  materials, 230..239 the tree series (Wood, per-species foliage, Cactus),
+  246..255 the natural series (Gravel..Permafrost). The table is
   user-editable, so treat unknown-but-plausible ids as opaque.
 * `tools/v2sl/constants.py` mirrors those constants. If you change one
   side, change the other - the self-test will catch it.

@@ -143,6 +143,12 @@ struct Device {
     std::map<uint64_t, int> clusterIndex;
     OptixTraversableHandle tlas = {};
     CUdeviceptr tlasStorage = 0;
+    // streaming readiness mask (bit per cell, indexed window-relative); null
+    // while every cell is valid
+    CUdeviceptr readyMask = 0;
+    size_t readyCap = 0;
+    int readyModX = 0, readyModY = 0, readyModZ = 0;
+    int readyDimX = 0, readyDimY = 0, readyDimZ = 0;
     CUdeviceptr tlasInstances = 0;
     std::vector<OptixInstance> tlasHost;
 
@@ -647,6 +653,8 @@ bool rt3_sync_world(World& w) {
 
 bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     if (!initRuntime()) return false;
+    rt_mirror_wait(); // the mesher reads the device mirror on the default
+                      // stream: order it after the async window uploads
     const Plan& p = g_plan;
     if (!p.valid) return false;
 
@@ -759,6 +767,7 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         if (p.fullRebuild || !dev.pendingDirty.empty()) dev.structuresDirty = true;
     }
     std::vector<uint64_t> dirty;
+    const bool fullBuild = dev.pendingFull;
     if (dev.pendingFull) {
         dirty = p.keys;
         for (auto& c : dev.cells) c.valid = false;
@@ -772,7 +781,16 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         if (it != dev.cellIndex.end()) dev.cells[it->second].valid = false;
     }
 
-    // ---- mesh and build the cells
+    // ---- mesh and build the cells.
+    // A window slide can make a whole slab of cells enter at once; meshing
+    // and building every GAS in one frame stalled the game for seconds. The
+    // initial (full) build runs to completion - the scene loader owns that
+    // stall - but streaming builds stop after the per-frame budget and let
+    // the still-invalid cells render through the far-LOD grid until their
+    // turn comes (traceFar checks the readiness mask).
+    const double buildBudgetMs = fullBuild ? 1e9 : 40.0;
+    const auto tBuild = Clock::now();
+    bool deferredCells = false;
     Rt3MeshWorld mw = {};
     mw.large = gpu.large;
     mw.cX = p.cX; mw.cY = p.cY; mw.cZ = p.cZ;
@@ -784,6 +802,10 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     for (size_t i = 0; i < dev.cells.size(); ++i) {
         Cell& c = dev.cells[i];
         if (c.valid) continue;
+        if (!fullBuild && msSince(tBuild) > buildBudgetMs) {
+            deferredCells = true; // stays invalid: rebuilt on a later frame
+            continue;
+        }
         list.clear();
         origins.clear();
         for (int k = 0; k < kCellChunks; ++k)
@@ -851,7 +873,43 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
         cellsChanged = true;      // the geometry (and maybe the buffers) moved
         ++stats.rebuiltCells;
     }
+    if (deferredCells) dev.structuresDirty = true; // keep building next frame
     stats.meshMs = msSince(t0);
+
+    // ---- the readiness mask for traceFar's streaming fill (see WorldGPU)
+    {
+        const int dimX = p.cellMaxX - p.cellMinX + 1;
+        const int dimY = p.cellMaxY - p.cellMinY + 1;
+        const int dimZ = p.cellMaxZ - p.cellMinZ + 1;
+        const size_t words = ((size_t)dimX * dimY * dimZ + 63) / 64;
+        std::vector<uint64_t> mask(words, 0);
+        bool allReady = true;
+        for (const auto& c : dev.cells) {
+            if (!c.valid) { allReady = false; continue; }
+            size_t bit = ((size_t)(c.cz - p.cellMinZ) * dimY +
+                          (size_t)(c.cy - p.cellMinY)) * dimX +
+                         (size_t)(c.cx - p.cellMinX);
+            mask[bit >> 6] |= 1ull << (bit & 63);
+        }
+        auto mod = [](int64_t v) { return (int)(((v % kCellChunks) + kCellChunks) % kCellChunks); };
+        dev.readyModX = mod(p.originChunkX);
+        dev.readyModY = mod(p.originChunkY);
+        dev.readyModZ = mod(p.originChunkZ);
+        dev.readyDimX = dimX; dev.readyDimY = dimY; dev.readyDimZ = dimZ;
+        if (allReady) {
+            if (dev.readyMask) { cudaFree((void*)dev.readyMask); dev.readyMask = 0; dev.readyCap = 0; }
+        } else if (dev.readyMask || words <= (1u << 20)) {
+            if (words > dev.readyCap) {
+                if (dev.readyMask) cudaFree((void*)dev.readyMask);
+                dev.readyMask = 0; dev.readyCap = 0;
+                if (cudaMalloc((void**)&dev.readyMask, words * 8) == cudaSuccess)
+                    dev.readyCap = words;
+            }
+            if (dev.readyMask)
+                cudaMemcpy((void*)dev.readyMask, mask.data(), words * 8,
+                           cudaMemcpyHostToDevice);
+        }
+    }
 
     // ---- the shader binding table slots of the cells
     int slot = 0;
@@ -1070,6 +1128,16 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     p.numSpheres = dev.sphereCount;
     p.world.spheres = p.spheres;
     p.world.numSpheres = (int)dev.sphereCount;
+    // streaming readiness: while cells are still building, traceFar fills
+    // the unbuilt part of the fine window with far-LOD proxies
+    p.world.cellReady = (const uint64_t*)dev.readyMask;
+    p.world.cellReadyMod[0] = dev.readyModX;
+    p.world.cellReadyMod[1] = dev.readyModY;
+    p.world.cellReadyMod[2] = dev.readyModZ;
+    p.world.cellReadyDim[0] = dev.readyDimX;
+    p.world.cellReadyDim[1] = dev.readyDimY;
+    p.world.cellReadyDim[2] = dev.readyDimZ;
+    p.world.cellReadySpan = kCellChunks;
     CUDA_CHECK(cudaMemcpyAsync((void*)g.dParams, &p, sizeof(p), cudaMemcpyHostToDevice, stream));
     OPTIX_CHECK(optixLaunch(g.pipeline, stream, g.dParams, sizeof(p), &dev.sbt,
                              (unsigned)cam.width, (unsigned)cam.tileH, 1));
@@ -1088,6 +1156,8 @@ void rt3_shutdown() {
         if (dev.sphereStorage) cudaFree((void*)dev.sphereStorage);
         if (dev.sphereData) cudaFree((void*)dev.sphereData);
         if (dev.sphereAabb) cudaFree((void*)dev.sphereAabb);
+        if (dev.readyMask) cudaFree((void*)dev.readyMask);
+        dev.readyMask = 0; dev.readyCap = 0;
         if (dev.dRaygen) cudaFree((void*)dev.dRaygen);
         if (dev.dMiss) cudaFree((void*)dev.dMiss);
         if (dev.dHit) cudaFree((void*)dev.dHit);

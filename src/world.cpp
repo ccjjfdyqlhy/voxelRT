@@ -105,6 +105,8 @@ void World::init() {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
+    winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
+    m_probesUploaded = false;
     winPool.assign((size_t)MAX_SUBDIV * SUB_CELLS, MAT_EMPTY);
     winPoolFree.clear();
     winPoolNum = 0;
@@ -131,6 +133,8 @@ void World::setWindowChunks(int c) {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
+    winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
+    m_probesUploaded = false;
     windowDirty = true;
     m_packed = false; m_fullUpload = true;
     m_preparedChunks.store(0,std::memory_order_relaxed);
@@ -391,6 +395,15 @@ static void uniqueIndices(std::vector<int>& v) {
 void World::markDirty(int slot) {
     m_dirtyChunks.push_back(slot);
     m_pendingMesh.push_back(slot);
+    // the edit invalidates the chunk's cached stable light
+    if ((size_t)slot * 8 + 8 <= winProbes.size()) {
+        float4* p = &winProbes[(size_t)slot * 8];
+        for (int i = 0; i < 8; ++i) p[i] = float4{0.f, 0.f, 0.f, 0.f};
+        int x, y, z; windowChunkCoords(slot, x, y, z);
+        auto& c = probeCache[I64Key{winCX + x, winCY + y, winCZ + z}];
+        for (int i = 0; i < 8; ++i) c[i] = float4{0.f, 0.f, 0.f, 0.f};
+        m_pendingProbeSlots.push_back(slot);
+    }
     int x, y, z; windowChunkCoords(slot, x, y, z);
     const int dirs[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     for (auto& d:dirs) {
@@ -466,6 +479,17 @@ void World::rebuildWindowChunk(int slot) {
         dstSub[i]=pool; m_pendingSlots.push_back(pool);
     }
     buildMeta(slot); m_pendingChunks.push_back(slot);
+    // stable light: the entering chunk loads its cached probes (a chunk
+    // that left the window keeps its converged light in probeCache)
+    if (probeCache.size() > 400000) probeCache.clear();
+    int px, py, pz; windowChunkCoords(slot, px, py, pz);
+    float4* dst = &winProbes[(size_t)slot * 8];
+    auto it = probeCache.find(I64Key{winCX + px, winCY + py, winCZ + pz});
+    if (it != probeCache.end())
+        std::memcpy(dst, it->second.data(), 8 * sizeof(float4));
+    else
+        std::memset(dst, 0, 8 * sizeof(float4));
+    m_pendingProbeSlots.push_back(slot);
 }
 void World::rebuildWindow() {
     m_preparedChunks.store(0,std::memory_order_relaxed);
@@ -476,8 +500,22 @@ void World::rebuildWindow() {
         if(m_farRefreshOnSlide)m_farDirty=true; // deferred near edits just left
         auto mod=[](int64_t v,int n){return (int)((v%n+n)%n);};
         ringX=mod(ringX+dx,winChunksX);ringY=mod(ringY+dy,winChunksY);ringZ=mod(ringZ+dz,winChunksZ);
+        // stable light: pull the GPU-accumulated probe sums back (syncGPU
+        // waited for the render before rebuilding), then every ring slot
+        // writes its probes back to the cache under the chunk that LEAVES
+        // it. Entering chunks re-seed from the cache in rebuildWindowChunk.
+        if(m_probesUploaded)
+            rt_read_probes(winProbes.data(),(int)(winProbes.size()/8));
         for(int z=0;z<winChunksZ;++z) for(int y=0;y<winChunksY;++y) for(int x=0;x<winChunksX;++x) {
             int64_t ax=winCX+x,ay=winCY+y,az=winCZ+z;
+            {
+                int slot=windowChunkIndex(x,y,z);
+                I64Key oldKey{m_packedCX+mod(x+dx,winChunksX),
+                              m_packedCY+mod(y+dy,winChunksY),
+                              m_packedCZ+mod(z+dz,winChunksZ)};
+                std::array<float4,8>& c=probeCache[oldKey];
+                std::memcpy(c.data(),&winProbes[(size_t)slot*8],8*sizeof(float4));
+            }
             if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
                 int slot=windowChunkIndex(x,y,z);rebuildWindowChunk(slot);markDirty(slot);
             } else if(x==0 || y==0 || z==0 || x==winChunksX-1 || y==winChunksY-1 || z==winChunksZ-1)
@@ -599,6 +637,20 @@ void World::updateFarLOD(bool wait) {
     if(m_far.size)rt_set_far_origin(f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)));
 }
 void World::waitFarLOD(){updateFarLOD(true);}
+
+// The cached stable light is only valid for the daylight it accumulated
+// under. A significant change (the sun rising, setting or passing a cloud
+// bank of the day cycle) re-accumulates: every probe's weight is zeroed and
+// the fresh 1/16 sampling rebuilds them within a few frames.
+void World::resetProbes() {
+    for (auto& e : probeCache)
+        for (int i = 0; i < 8; ++i) e.second[i] = float4{0.f, 0.f, 0.f, 0.f};
+    for (auto& p : winProbes) p = float4{0.f, 0.f, 0.f, 0.f};
+    if (m_probesUploaded) {
+        rt_upload_probes(winProbes.data(), (int)(winProbes.size() / 8));
+        // probeCache keep the zeroed entries so entering chunks stay empty
+    }
+}
 void World::syncGPU() {
     static World* active=nullptr;
     bool switched=active!=this;
@@ -629,6 +681,23 @@ void World::syncGPU() {
     }
     if(m_spheresDirty||m_fullUpload) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
+    }
+    // stable light: full upload after (re)allocation, else just the slots
+    // whose chunks entered or were edited
+    {
+        int chunkCount=(int)(winProbes.size()/8);
+        if(chunkCount>0) {
+            if(!m_probesUploaded) {
+                rt_upload_probes(winProbes.data(),chunkCount);
+                m_probesUploaded=true;
+            } else if(!m_pendingProbeSlots.empty()) {
+                uniqueIndices(m_pendingProbeSlots);
+                rt_upload_probes(winProbes.data(),chunkCount,
+                                 m_pendingProbeSlots.data(),
+                                 (int)m_pendingProbeSlots.size());
+            }
+        }
+        m_pendingProbeSlots.clear();
     }
     bool hadUpdates=m_fullUpload||!m_pendingChunks.empty()||m_spheresDirty;
     m_viewChanged=false;

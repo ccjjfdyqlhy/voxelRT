@@ -36,8 +36,18 @@ MAT_SAND = 12
 MAT_SNOW = 13
 MAT_WATER = 14
 MAT_COUNT = 15
-MAT_TEX_BASE = 16             # texture materials: 16..245
-MAT_TEX_MAX = 245
+MAT_TEX_BASE = 16             # texture materials: 16..229
+MAT_TEX_MAX = 229
+MAT_TREE_BASE = 230           # tree series (materials.cfg): 230..238
+MAT_WOOD = 230
+MAT_LEAVES = 231
+MAT_SPRUCE_LEAVES = 232
+MAT_BIRCH_WOOD = 233
+MAT_BIRCH_LEAVES = 234
+MAT_JUNGLE_LEAVES = 235
+MAT_ACACIA_LEAVES = 236
+MAT_PALM_LEAVES = 237
+MAT_CACTUS = 238
 MAT_NAT_BASE = 246            # natural series (materials.cfg): 246..255
 MAT_GRAVEL = 246
 MAT_CLAY = 247
@@ -76,6 +86,15 @@ MATERIAL_NAMES = {
     MAT_MOSS: "Moss",
     MAT_ICE: "Ice",
     MAT_PERMAFROST: "Permafrost",
+    MAT_WOOD: "Wood",
+    MAT_LEAVES: "Leaves",
+    MAT_SPRUCE_LEAVES: "SpruceLeaves",
+    MAT_BIRCH_WOOD: "BirchWood",
+    MAT_BIRCH_LEAVES: "BirchLeaves",
+    MAT_JUNGLE_LEAVES: "JungleLeaves",
+    MAT_ACACIA_LEAVES: "AcaciaLeaves",
+    MAT_PALM_LEAVES: "PalmLeaves",
+    MAT_CACTUS: "Cactus",
 }
 
 # ---------------------------------------------------------------- journal

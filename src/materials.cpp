@@ -92,6 +92,27 @@ void buildDefaults(std::vector<MaterialDef>& v) {
         addDefault(v, m);
     }
 
+    // ---- tree series (solid colours), ids 230..238: one trunk material and
+    // one foliage material per species, so every biome's trees read distinctly
+    addDefault(v, base("Wood",          MAT_TREE_BASE + 0, MK_DIFFUSE, 0.42f, 0.30f, 0.18f));
+    v.back().natural = 1;
+    addDefault(v, base("Leaves",        MAT_TREE_BASE + 1, MK_DIFFUSE, 0.25f, 0.48f, 0.16f));
+    v.back().natural = 1;
+    addDefault(v, base("SpruceLeaves",  MAT_TREE_BASE + 2, MK_DIFFUSE, 0.14f, 0.30f, 0.18f));
+    v.back().natural = 1;
+    addDefault(v, base("BirchWood",     MAT_TREE_BASE + 3, MK_DIFFUSE, 0.74f, 0.72f, 0.66f));
+    v.back().natural = 1;
+    addDefault(v, base("BirchLeaves",   MAT_TREE_BASE + 4, MK_DIFFUSE, 0.45f, 0.58f, 0.20f));
+    v.back().natural = 1;
+    addDefault(v, base("JungleLeaves",  MAT_TREE_BASE + 5, MK_DIFFUSE, 0.16f, 0.52f, 0.12f));
+    v.back().natural = 1;
+    addDefault(v, base("AcaciaLeaves",  MAT_TREE_BASE + 6, MK_DIFFUSE, 0.38f, 0.44f, 0.14f));
+    v.back().natural = 1;
+    addDefault(v, base("PalmLeaves",    MAT_TREE_BASE + 7, MK_DIFFUSE, 0.22f, 0.55f, 0.18f));
+    v.back().natural = 1;
+    addDefault(v, base("Cactus",        MAT_TREE_BASE + 8, MK_DIFFUSE, 0.30f, 0.48f, 0.28f));
+    v.back().natural = 1;
+
     // ---- natural series (solid colours), ids 246..255
     addDefault(v, base("Gravel",     MAT_NAT_BASE + 0, MK_DIFFUSE, 0.54f, 0.52f, 0.50f));
     v.back().natural = 1;
@@ -274,7 +295,8 @@ void writeDefaultFile(const char* path) {
 "# picks the stored voxel id and is part of the SAVE FORMAT:\n"
 "#   1..14    built-ins (never move - existing saves reference them)\n"
 "#   10       SUBDIV marker, not a material\n"
-"#   16..245  reserved for texture materials (textures/*.ppm)\n"
+"#   16..229  reserved for texture materials (textures/*.ppm)\n"
+"#   230..239 the tree series (trunks + per-species foliage)\n"
 "#   246..255 the natural series shipped with the game\n"
 "# Any other free id works for user materials.\n"
 "#\n"
