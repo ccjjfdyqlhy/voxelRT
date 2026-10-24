@@ -1,0 +1,390 @@
+# Binary codecs for the voxelRT2 save files.
+#
+# Four file kinds live in a scene directory (saves/<scene>/):
+#
+#   meta.bin     'VWM1'  scene metadata
+#   state.bin    'VWS4'  world state (raw C struct WorldState)
+#   journal.bin  'VWJ2'  append-only edit journal (raw records, optional magic)
+#   set_*.bin    'VXS2'  snapshot of one 64x64x64-large-block set
+#
+# All of them are little-endian.
+
+import os
+import struct
+
+from . import constants as C
+
+# --------------------------------------------------------------- meta.bin
+_META_FMT = "<4s64sqqd"
+META_SIZE = struct.calcsize(_META_FMT)   # 92
+
+
+def read_meta(path):
+    # -> dict(name, created, lastOpened, playSeconds) or None
+    try:
+        with open(path, "rb") as f:
+            data = f.read(META_SIZE)
+    except OSError:
+        return None
+    if len(data) < META_SIZE:
+        return None
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != C.META_MAGIC:
+        return None
+    _unused, name, created, last_opened, play = struct.unpack(_META_FMT, data)
+    return {
+        "name": name.split(b"\x00")[0].decode("utf-8", "replace"),
+        "created": created,
+        "lastOpened": last_opened,
+        "playSeconds": play,
+    }
+
+
+def write_meta(path, meta):
+    tmp = path + ".tmp"
+    payload = struct.pack(
+        _META_FMT,
+        C.META_MAGIC,
+        meta["name"].encode("utf-8")[:63].ljust(64, b"\x00"),
+        int(meta.get("created", 0)),
+        int(meta.get("lastOpened", 0)),
+        float(meta.get("playSeconds", 0.0)),
+    )
+    with open(tmp, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# -------------------------------------------------------------- state.bin
+# Mirrors "struct WorldState" in src/savegame.h.  The C++ struct is written
+# raw, so the exact byte layout (including the trailing 2 pad bytes that
+# align the struct to 8) matters.
+# NOTE: struct.unpack expands "9B" into nine values, so every field
+# below maps to exactly one value.  The two hotbar arrays are regrouped in
+# read_state().
+_STATE_FIELDS = [
+    ("playSeconds", "d"), ("dayTime", "d"),
+    ("winCX", "q"), ("winCY", "q"), ("winCZ", "q"),
+    ("px", "f"), ("py", "f"), ("pz", "f"),
+    ("vx", "f"), ("vy", "f"), ("vz", "f"),
+    ("yaw", "f"), ("pitch", "f"),
+    ("sphereRadius", "f"), ("zoomLevel", "f"),
+    ("fly", "B"), ("onGround", "B"), ("selected", "B"),
+] + [("slotMat%d" % i, "B") for i in range(9)] + [
+    ("slotShape%d" % i, "B") for i in range(9)
+] + [
+    ("blockSize", "B"),
+]
+_STATE_FMT = "<" + "".join(f for _, f in _STATE_FIELDS)
+STATE_STRUCT_SIZE = struct.calcsize(_STATE_FMT)          # 102
+STATE_SIZE = 4 + 104                                     # magic + padded struct
+
+
+def read_state(path):
+    # -> dict of WorldState fields or None
+    try:
+        with open(path, "rb") as f:
+            data = f.read(STATE_SIZE)
+    except OSError:
+        return None
+    if len(data) < 4 + STATE_STRUCT_SIZE:
+        return None
+    magic = struct.unpack_from("<I", data, 0)[0]
+    if magic != C.STATE_MAGIC:
+        return None
+    values = struct.unpack_from(_STATE_FMT, data, 4)
+    out = {}
+    for (name, _), value in zip(_STATE_FIELDS, values):
+        out[name] = value
+    out["slotMat"] = [out.pop("slotMat%d" % i) for i in range(9)]
+    out["slotShape"] = [out.pop("slotShape%d" % i) for i in range(9)]
+    return out
+
+
+def write_state(path, state):
+    tmp = path + ".tmp"
+    values = []
+    for name, _ in _STATE_FIELDS:
+        if name.startswith("slotMat"):
+            idx = int(name[len("slotMat"):])
+            hotbar = list(state.get("slotMat") or [])
+            value = hotbar[idx] if idx < len(hotbar) else 0
+        elif name.startswith("slotShape"):
+            idx = int(name[len("slotShape"):])
+            shapes = list(state.get("slotShape") or [])
+            value = shapes[idx] if idx < len(shapes) else 0
+        else:
+            value = state.get(name, 0)
+        values.append(value)
+    payload = struct.pack("<I", C.STATE_MAGIC) + struct.pack(_STATE_FMT, *values)
+    # pad the struct out to the C alignment (8) the game writes
+    if len(payload) < STATE_SIZE:
+        payload += b"\x00" * (STATE_SIZE - len(payload))
+    with open(tmp, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# -------------------------------------------------------------- set files
+_SET_HEADER_FMT = "<Iqqq"
+_SET_HEADER_SIZE = struct.calcsize(_SET_HEADER_FMT)      # 28
+_PRESENT_SIZE = 64
+_SPHERE_FMT = "<ddd f i"
+_SPHERE_SIZE = struct.calcsize(_SPHERE_FMT)              # 28
+
+
+class SetFile:
+    # Lazily indexed snapshot of one 64x64x64-large-block set.
+    #
+    # Layout:
+    #   u32 magic, i64 sx, i64 sy, i64 sz
+    #   u8 present[64]  512-bit bitmap over the set's chunks
+    #   for each present chunk (ascending local index):
+    #       u8 cells[512]  then, for every cell == MAT_SUBDIV (cell order),
+    #       u8 sub[512]
+    #   i32 sphereCount, then sphereCount * (f64 x, f64 y, f64 z, f32 r, i32 mat)
+
+    def __init__(self, path):
+        self.path = path
+        self.sx = self.sy = self.sz = 0
+        self.present = bytearray(_PRESENT_SIZE)
+        self.chunks = {}       # local chunk index -> (offset, nsub)
+        self.spheres = []      # list of dicts
+        self.mtime = None
+        self.size = 0
+        self._indexed = False
+        self._fh = None
+
+    def close(self):
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def _handle(self):
+        # Keep the file open: a scene can hold tens of thousands of chunks
+        # and re-opening per chunk dominates the runtime.
+        if self._fh is None:
+            self._fh = open(self.path, "rb")
+        return self._fh
+
+    # -- indexing ------------------------------------------------------
+    def index(self, force=False):
+        # Walk the file once and remember where each chunk blob starts.
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            self._indexed = True
+            self.chunks = {}
+            self.spheres = []
+            return False
+        if self._indexed and not force and self.mtime == st.st_mtime and self.size == st.st_size:
+            return True
+        if self.mtime != st.st_mtime or self.size != st.st_size:
+            self.close()          # the game replaces the file by rename
+        self.mtime = st.st_mtime
+        self.size = st.st_size
+        self.chunks = {}
+        self.spheres = []
+        with open(self.path, "rb") as f:
+            head = f.read(_SET_HEADER_SIZE)
+            if len(head) < _SET_HEADER_SIZE:
+                self._indexed = True
+                return False
+            magic, sx, sy, sz = struct.unpack(_SET_HEADER_FMT, head)
+            if magic != C.SET_MAGIC:
+                self._indexed = True
+                return False
+            self.sx, self.sy, self.sz = sx, sy, sz
+            present = f.read(_PRESENT_SIZE)
+            if len(present) < _PRESENT_SIZE:
+                self._indexed = True
+                return False
+            self.present = bytearray(present)
+            offset = _SET_HEADER_SIZE + _PRESENT_SIZE
+            for idx in range(C.SET_CHUNKS ** 3):
+                if not (self.present[idx >> 3] & (1 << (idx & 7))):
+                    continue
+                f.seek(offset)
+                cells = f.read(C.CHUNK_CELLS)
+                if len(cells) < C.CHUNK_CELLS:
+                    self._indexed = True
+                    return True
+                nsub = cells.count(C.MAT_SUBDIV)
+                self.chunks[idx] = (offset, nsub)
+                offset += C.CHUNK_CELLS + nsub * C.SUB_CELLS
+            f.seek(offset)
+            raw = f.read(4)
+            if len(raw) == 4:
+                count = struct.unpack("<i", raw)[0]
+                if 0 <= count <= C.MAX_SPHERES * 16:
+                    blob = f.read(count * _SPHERE_SIZE)
+                    for i in range(count):
+                        chunk = blob[i * _SPHERE_SIZE:(i + 1) * _SPHERE_SIZE]
+                        if len(chunk) < _SPHERE_SIZE:
+                            break
+                        x, y, z, r, mat = struct.unpack(_SPHERE_FMT, chunk)
+                        self.spheres.append({"x": x, "y": y, "z": z, "r": r, "mat": mat})
+        self._indexed = True
+        return True
+
+    def has_chunk(self, lx, ly, lz):
+        # lx/ly/lz: chunk coordinates inside the set (0..7)
+        idx = (lz * C.SET_CHUNKS + ly) * C.SET_CHUNKS + lx
+        self.index()
+        return idx in self.chunks
+
+    def chunk_index(self, lx, ly, lz):
+        return (lz * C.SET_CHUNKS + ly) * C.SET_CHUNKS + lx
+
+    def read_chunk(self, idx):
+        # -> (cells: bytes(512), subs: list[bytes(512)]) or None
+        self.index()
+        entry = self.chunks.get(idx)
+        if entry is None:
+            return None
+        offset, nsub = entry
+        f = self._handle()
+        f.seek(offset)
+        cells = f.read(C.CHUNK_CELLS)
+        subs = []
+        for _ in range(nsub):
+            sub = f.read(C.SUB_CELLS)
+            if len(sub) < C.SUB_CELLS:
+                break
+            subs.append(sub)
+        return cells, subs
+
+    def chunk_coords(self, idx):
+        # local chunk index -> absolute chunk coordinates
+        lx = idx % C.SET_CHUNKS
+        ly = (idx // C.SET_CHUNKS) % C.SET_CHUNKS
+        lz = idx // (C.SET_CHUNKS * C.SET_CHUNKS)
+        return (self.sx * C.SET_CHUNKS + lx,
+                self.sy * C.SET_CHUNKS + ly,
+                self.sz * C.SET_CHUNKS + lz)
+
+
+def encode_set(sx, sy, sz, chunks, spheres):
+    # chunks: dict local chunk index -> (cells: bytes, subs: list[bytes])
+    # spheres: list of dicts with x, y, z, r, mat
+    out = bytearray()
+    out += struct.pack(_SET_HEADER_FMT, C.SET_MAGIC, sx, sy, sz)
+    present = bytearray(_PRESENT_SIZE)
+    for idx in chunks:
+        present[idx >> 3] |= 1 << (idx & 7)
+    out += present
+    for idx in range(C.SET_CHUNKS ** 3):
+        if not (present[idx >> 3] & (1 << (idx & 7))):
+            continue
+        cells, subs = chunks[idx]
+        out += cells
+        for sub in subs:
+            out += sub
+    out += struct.pack("<i", len(spheres))
+    for s in spheres:
+        out += struct.pack(_SPHERE_FMT, float(s["x"]), float(s["y"]), float(s["z"]),
+                           float(s["r"]), int(s["mat"]))
+    return bytes(out)
+
+
+def write_set(path, sx, sy, sz, chunks, spheres):
+    # Atomic replace: the game may read the old file concurrently.
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    payload = encode_set(sx, sy, sz, chunks, spheres)
+    with open(tmp, "wb") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------- journal
+class Record:
+    __slots__ = ("type", "index", "offset",
+                 "x", "y", "z", "mat",
+                 "sx", "sy", "sz",
+                 "rx", "ry", "rz", "rr", "rmat", "flag")
+
+    def __init__(self, type_, index, offset):
+        self.type = type_
+        self.index = index
+        self.offset = offset
+        self.x = self.y = self.z = 0
+        self.mat = 0
+        self.sx = self.sy = self.sz = 0
+        self.rx = self.ry = self.rz = 0.0
+        self.rr = 0.0
+        self.rmat = 0
+        self.flag = 0
+
+    def to_dict(self):
+        kind = C.RECORD_NAMES.get(self.type, "unknown")
+        if self.type in (C.REC_SPH_ADD, C.REC_SPH_DEL):
+            return {"index": self.index, "type": kind,
+                    "x": self.rx, "y": self.ry, "z": self.rz,
+                    "radius": self.rr, "material": self.rmat}
+        if self.type == C.REC_WATER_SOURCE:
+            return {"index": self.index, "type": kind,
+                    "x": self.x, "y": self.y, "z": self.z,
+                    "add": bool(self.flag)}
+        return {"index": self.index, "type": kind,
+                "x": self.x, "y": self.y, "z": self.z, "material": self.mat}
+
+    def __repr__(self):
+        return "<Record %d %s>" % (self.index, C.RECORD_NAMES.get(self.type, "?"))
+
+
+def parse_journal(data):
+    # -> (records, corrupt_offset)
+    #
+    # The journal is a raw append-only record stream.  A freshly compacted
+    # journal starts with the 'VWJ2' magic; an append-only one does not.
+    records = []
+    pos = 0
+    if len(data) >= 4 and struct.unpack_from("<I", data, 0)[0] == C.JRN_MAGIC:
+        pos = 4
+    index = 0
+    while pos < len(data):
+        rtype = data[pos]
+        payload = C.RECORD_PAYLOAD.get(rtype)
+        if payload is None or pos + 1 + payload > len(data):
+            return records, pos          # unknown type or truncated tail
+        rec = Record(rtype, index, pos)
+        body = pos + 1
+        if rtype in (C.REC_LARGE, C.REC_SMALL, C.REC_MEDIUM):
+            rec.x, rec.y, rec.z = struct.unpack_from("<qqq", data, body)
+            rec.mat = data[body + 24]
+            if rtype in (C.REC_SMALL, C.REC_MEDIUM):
+                # small records carry small-block coordinates; keep both
+                # spellings in sync so no caller can pick the wrong one
+                rec.sx, rec.sy, rec.sz = rec.x, rec.y, rec.z
+        elif rtype in (C.REC_SPH_ADD, C.REC_SPH_DEL):
+            rec.rx, rec.ry, rec.rz, rec.rr, rec.rmat = struct.unpack_from(
+                "<ddd f i", data, body)
+        elif rtype == C.REC_WATER_SOURCE:
+            rec.x, rec.y, rec.z = struct.unpack_from("<qqq", data, body)
+            rec.flag = data[body + 24]
+        records.append(rec)
+        pos += 1 + payload
+        index += 1
+    return records, None
+
+
+def encode_record(rtype, x=0, y=0, z=0, mat=0,
+                  rx=0.0, ry=0.0, rz=0.0, rr=0.0, rmat=0, flag=0):
+    out = bytearray()
+    out.append(rtype)
+    if rtype in (C.REC_LARGE, C.REC_SMALL, C.REC_MEDIUM):
+        out += struct.pack("<qqqB", x, y, z, mat)
+    elif rtype in (C.REC_SPH_ADD, C.REC_SPH_DEL):
+        out += struct.pack("<ddd f i", rx, ry, rz, rr, rmat)
+    elif rtype == C.REC_WATER_SOURCE:
+        out += struct.pack("<qqqB", x, y, z, 1 if flag else 0)
+    return bytes(out)

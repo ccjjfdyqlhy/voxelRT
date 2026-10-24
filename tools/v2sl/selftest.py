@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# Self-test for the v2sl package.
+#
+# The important part is the cross-check against tools/v2sl/verify_format.cpp,
+# an independent C++ implementation of the same save format.  If the Python
+# reader and the C++ reader disagree about a single voxel, the test fails.
+#
+#   python3 tools/v2sl/selftest.py [--saves DIR] [--scene NAME]
+#
+# Exit code 0 = all good, 1 = a check failed.
+
+import argparse
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.dirname(HERE))
+
+import v2sl as vs                                    # noqa: E402
+from v2sl import codec, constants as C               # noqa: E402
+from v2sl import discovery                            # noqa: E402
+
+
+FAILURES = []
+
+
+def check(name, ok, detail=""):
+    status = "PASS" if ok else "FAIL"
+    print("[%s] %s%s" % (status, name, ("  - " + detail) if detail and not ok else ""))
+    if not ok:
+        FAILURES.append(name)
+    return ok
+
+
+def build_verifier(workdir):
+    src = os.path.join(HERE, "verify_format.cpp")
+    exe = os.path.join(workdir, "verify_format")
+    for compiler in ("g++", "clang++"):
+        try:
+            res = subprocess.run([compiler, "-O2", "-std=c++17", "-o", exe, src],
+                                 capture_output=True, text=True)
+        except OSError:
+            continue
+        if res.returncode == 0:
+            return exe
+        print(res.stderr)
+    return None
+
+
+def query_cpp(exe, scene_dir, mode, coords):
+    if not coords:
+        return {}
+    payload = chr(10).join("%d %d %d" % c for c in coords)
+    res = subprocess.run([exe, scene_dir, mode], input=payload,
+                         capture_output=True, text=True)
+    out = {}
+    for line in res.stdout.strip().split(chr(10)):
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 4:
+            continue
+        out[(int(parts[0]), int(parts[1]), int(parts[2]))] = int(parts[3])
+    return out
+
+
+def test_codec_roundtrip():
+    # every record type must encode/decode to the same values
+    ok = True
+    for rtype in (C.REC_LARGE, C.REC_SMALL, C.REC_MEDIUM):
+        blob = codec.encode_record(rtype, x=-12345, y=7, z=1 << 40, mat=C.MAT_GOLD)
+        recs, corrupt = codec.parse_journal(blob)
+        if corrupt is not None or len(recs) != 1:
+            ok = False
+            break
+        r = recs[0]
+        if (r.x, r.y, r.z, r.mat) != (-12345, 7, 1 << 40, C.MAT_GOLD):
+            ok = False
+            break
+        if rtype != C.REC_LARGE and (r.sx, r.sy, r.sz) != (-12345, 7, 1 << 40):
+            ok = False
+            break
+    check("codec: voxel record round-trip", ok)
+
+    blob = codec.encode_record(C.REC_SPH_ADD, rx=1.5, ry=-2.5, rz=3.5, rr=0.25, rmat=C.MAT_GLASS)
+    recs, corrupt = codec.parse_journal(blob)
+    ok = (not corrupt and len(recs) == 1 and recs[0].rx == 1.5 and recs[0].rr == 0.25
+          and recs[0].rmat == C.MAT_GLASS)
+    check("codec: sphere record round-trip", ok)
+
+    blob = codec.encode_record(C.REC_WATER_SOURCE, x=1, y=2, z=3, flag=1)
+    recs, corrupt = codec.parse_journal(blob)
+    ok = (not corrupt and len(recs) == 1 and recs[0].flag == 1)
+    check("codec: water source record round-trip", ok)
+
+    # a truncated tail must be reported, not silently ignored
+    blob = codec.encode_record(C.REC_LARGE, x=1, y=2, z=3, mat=1)[:-3]
+    recs, corrupt = codec.parse_journal(blob)
+    check("codec: truncated record is detected", corrupt is not None)
+
+    # the magic-prefixed and raw journals must both parse
+    body = codec.encode_record(C.REC_LARGE, x=1, y=2, z=3, mat=5)
+    raw = codec.parse_journal(body)
+    withmagic = codec.parse_journal(codec.struct.pack("<I", C.JRN_MAGIC) + body)
+    check("codec: journal with and without magic header",
+          len(raw[0]) == 1 and len(withmagic[0]) == 1
+          and raw[0][0].mat == 5 and withmagic[0][0].mat == 5)
+
+
+def test_state_roundtrip():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "state.bin")
+        state = {
+            "playSeconds": 12.5, "dayTime": 300.0,
+            "winCX": -8, "winCY": -16, "winCZ": -5,
+            "px": 1.5, "py": 2.5, "pz": 3.5,
+            "vx": 0.0, "vy": 0.0, "vz": 0.0,
+            "yaw": 1.25, "pitch": -0.5,
+            "sphereRadius": 0.5, "zoomLevel": 0.22,
+            "fly": 1, "onGround": 0, "selected": 4,
+            "slotMat": [1, 2, 3, 0, 0, 0, 0, 0, 0],
+            "slotShape": [0, 0, 2, 0, 0, 0, 0, 0, 0],
+            "blockSize": 2,
+        }
+        codec.write_state(path, state)
+        size = os.path.getsize(path)
+        back = codec.read_state(path)
+        ok = back is not None and back["playSeconds"] == 12.5 and back["dayTime"] == 300.0
+        ok = ok and back["winCX"] == -8 and back["winCY"] == -16 and back["winCZ"] == -5
+        ok = ok and abs(back["px"] - 1.5) < 1e-6 and abs(back["pitch"] + 0.5) < 1e-6
+        ok = ok and back["slotMat"] == [1, 2, 3, 0, 0, 0, 0, 0, 0]
+        ok = ok and back["slotShape"] == [0, 0, 2, 0, 0, 0, 0, 0, 0]
+        ok = ok and back["blockSize"] == 2 and back["selected"] == 4
+        check("codec: state.bin round-trip (size %d)" % size, ok)
+
+
+def test_merged_view(root, scene_name, exe):
+    scene = vs.Scene(root, scene_name)
+    info = scene.info()
+    check("scene: reads meta and state", scene.meta is not None and scene.state is not None)
+    check("scene: finds stored chunks", info["saved_chunks"] > 0,
+          "saved_chunks=%s" % info["saved_chunks"])
+
+    if exe is None:
+        print("[SKIP] cross-check (no C++ compiler available)")
+        return
+
+    # --- large blocks, sampled across every stored chunk
+    random.seed(20240607)
+    chunks = scene.saved_chunk_coords()
+    coords = []
+    for _ in range(min(4000, len(chunks) * 4)):
+        cx, cy, cz = random.choice(chunks)
+        coords.append((cx * C.CHUNK + random.randrange(C.CHUNK),
+                       cy * C.CHUNK + random.randrange(C.CHUNK),
+                       cz * C.CHUNK + random.randrange(C.CHUNK)))
+    cpp = query_cpp(exe, scene.dir, "large", coords)
+    mismatch = [(c, cpp.get(c), scene.voxel_large(*c)["material"])
+                for c in coords
+                if cpp.get(c) != scene.voxel_large(*c)["material"]]
+    check("cross-check: %d large voxels vs C++" % len(coords), not mismatch,
+          "first mismatches: %s" % mismatch[:5])
+
+    # --- small voxels, including the cells the journal touched
+    journal_chunks = set()
+    for rec in scene._records:
+        if rec.type == C.REC_LARGE:
+            journal_chunks.add(vs.chunk_of_large(rec.x, rec.y, rec.z))
+        elif rec.type in (C.REC_SMALL, C.REC_MEDIUM):
+            journal_chunks.add(vs.chunk_of_small(rec.sx, rec.sy, rec.sz))
+    pool = [c for c in chunks if c in journal_chunks] or chunks
+    small = []
+    for _ in range(4000):
+        cx, cy, cz = random.choice(pool)
+        small.append((cx * C.CHUNK * C.SUB_SCALE + random.randrange(C.CHUNK * C.SUB_SCALE),
+                      cy * C.CHUNK * C.SUB_SCALE + random.randrange(C.CHUNK * C.SUB_SCALE),
+                      cz * C.CHUNK * C.SUB_SCALE + random.randrange(C.CHUNK * C.SUB_SCALE)))
+    cpp = query_cpp(exe, scene.dir, "small", small)
+    mismatch = [(c, cpp.get(c), scene.voxel_small(*c)["material"])
+                for c in small
+                if cpp.get(c) != scene.voxel_small(*c)["material"]]
+    check("cross-check: %d small voxels vs C++" % len(small), not mismatch,
+          "first mismatches: %s" % mismatch[:5])
+
+
+def test_edit_roundtrip(root, scene_name, exe):
+    # An edit appended to the journal must be visible to the game's own
+    # reader (the C++ verifier replays the journal the same way the game
+    # does), and must be visible to our own merged view.
+    if exe is None:
+        print("[SKIP] edit round-trip (no C++ compiler available)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "scene")
+        shutil.copytree(os.path.join(root, scene_name), copy)
+        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+
+        target = (7, 7, 7)
+        chunk = vs.chunk_of_large(*target)
+        saved = chunk in set(map(tuple, scene.saved_chunk_coords()))
+        records, applied, skipped = scene.plan_set_large(target[0], target[1], target[2],
+                                                         C.MAT_LIGHT)
+        scene.append_records(records, force=True)
+        reloaded = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        mine = reloaded.voxel_large(*target)
+        check("edit: large block written and read back",
+              mine["material"] == C.MAT_LIGHT and mine["source"] == "journal",
+              "got %s from %s" % (mine["material_name"], mine["source"]))
+
+        cpp = query_cpp(exe, copy, "large", [target]).get(target)
+        check("edit: the game's reader sees the edit",
+              cpp == C.MAT_LIGHT, "cpp=%s expected %s" % (cpp, C.MAT_LIGHT))
+
+        # a small voxel edit
+        small_target = (56, 8, 56)
+        records, applied, skipped = scene.plan_set_small(*small_target, C.MAT_GOLD)
+        scene.append_records(records, force=True)
+        reloaded = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        mine = reloaded.voxel_small(*small_target)
+        cpp = query_cpp(exe, copy, "small", [small_target]).get(small_target)
+        check("edit: small voxel written and read back",
+              mine["material"] == C.MAT_GOLD and cpp == C.MAT_GOLD,
+              "python=%s cpp=%s" % (mine["material"], cpp))
+
+        # the journal must stay parseable by the game
+        check("edit: journal is still valid", reloaded._journal_corrupt is None)
+
+
+def test_bake(root, scene_name, exe):
+    # Compacting the journal into the set files must not change what the
+    # game sees: the merged view has to stay identical.
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "scene")
+        shutil.copytree(os.path.join(root, scene_name), copy)
+        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+
+        random.seed(777)
+        chunks = scene.saved_chunk_coords()
+        sample = []
+        for _ in range(2000):
+            cx, cy, cz = random.choice(chunks)
+            sample.append((cx * C.CHUNK + random.randrange(C.CHUNK),
+                           cy * C.CHUNK + random.randrange(C.CHUNK),
+                           cz * C.CHUNK + random.randrange(C.CHUNK)))
+        before = {c: scene.voxel_large(*c)["material"] for c in sample}
+
+        # add an edit that must survive the compaction
+        records, _, _ = scene.plan_set_large(5, 5, 5, C.MAT_LIGHT)
+        scene.append_records(records, force=True)
+        journal_before = len(scene._records)
+
+        scene.bake()
+        after_scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        after = {c: after_scene.voxel_large(*c)["material"] for c in sample}
+        changed = [c for c in sample if before[c] != after[c]]
+        check("bake: the merged view is unchanged by compaction", not changed,
+              "%d voxels changed, first: %s" % (len(changed), changed[:5]))
+
+        edited = after_scene.voxel_large(5, 5, 5)
+        check("bake: an edit survives the compaction",
+              edited["material"] == C.MAT_LIGHT,
+              "got %s" % edited["material_name"])
+
+        check("bake: the journal shrank",
+              len(after_scene._records) < journal_before,
+              "%d -> %d records" % (journal_before, len(after_scene._records)))
+
+        if exe is not None:
+            cpp = query_cpp(exe, copy, "large", sample)
+            mismatch = [c for c in sample if cpp.get(c) != after[c]]
+            check("bake: the game's reader agrees after compaction", not mismatch,
+                  "%d mismatches, first: %s" % (len(mismatch), mismatch[:5]))
+
+
+def test_transform(root, scene_name):
+    # The bulk transform engine: a selection of voxels is moved or turned
+    # and the result must land exactly where the geometry says it should.
+    from v2sl import edit
+    from v2sl import constants as C
+
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "scene")
+        shutil.copytree(os.path.join(root, scene_name), copy)
+        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+
+        def put(x, y, z, m):
+            recs, _, _ = scene.plan_set_large(x, y, z, m)
+            scene.append_records(recs, force=True)
+
+        def mat(x, y, z):
+            return scene.voxel_large(x, y, z)["material"]
+
+        # a 3x3 plate whose material encodes its position
+        for x in range(10, 13):
+            for z in range(10, 13):
+                put(x, 5, z, C.MAT_TEX_BASE + (x - 10) * 3 + (z - 10))
+        sel = edit.make_selection("box", x=10, y=5, z=10, size=(3, 1, 3))
+        check("transform: the selection reads back what was written",
+              all(mat(x, 5, z) == C.MAT_TEX_BASE + (x - 10) * 3 + (z - 10)
+                  for x in range(10, 13) for z in range(10, 13)))
+
+        # quarter turn about +Y: (x, z) -> (c + (z - c), c - (x - c))
+        edit.apply_transform(scene, sel, "rotate", {"axis": "y", "turns": 1})
+        scene.reload()
+        c = 11.0
+        expected = {}
+        for x in range(10, 13):
+            for z in range(10, 13):
+                expected[(int(c + (z - c)), int(c - (x - c)))] = \
+                    C.MAT_TEX_BASE + (x - 10) * 3 + (z - 10)
+        got = {(x, z): mat(x, 5, z) for x in range(10, 13) for z in range(10, 13)}
+        check("transform: quarter turn about Y", got == expected,
+              "got %s expected %s" % (got, expected))
+
+        # an even-sized selection must stay on the integer lattice
+        for x in range(20, 22):
+            for z in range(20, 22):
+                put(x, 6, z, C.MAT_TEX_BASE + (x - 20) * 2 + (z - 20))
+        even_sel = edit.make_selection("box", x=20, y=6, z=20, size=(2, 1, 2))
+        edit.apply_transform(scene, even_sel, "rotate", {"axis": "y", "turns": 1})
+        scene.reload()
+        ce = 20.5
+        expected = {}
+        for x in range(20, 22):
+            for z in range(20, 22):
+                expected[(int(ce + (z - ce)), int(ce - (x - ce)))] = \
+                    C.MAT_TEX_BASE + (x - 20) * 2 + (z - 20)
+        got = {(x, z): mat(x, 6, z) for x in range(20, 22) for z in range(20, 22)}
+        check("transform: quarter turn of an even-sized selection", got == expected,
+              "got %s expected %s" % (got, expected))
+
+        # translate: the content moves and the source is cleared.
+        # Each sub-test uses its own patch, so they cannot influence
+        # each other.
+        for x in range(30, 33):
+            for z in range(30, 33):
+                put(x, 5, z, C.MAT_TEX_BASE + (x - 30) * 3 + (z - 30))
+        sel3 = edit.make_selection("box", x=30, y=5, z=30, size=(3, 1, 3))
+        edit.apply_transform(scene, sel3, "translate", {"dx": 5, "dy": 0, "dz": 0})
+        scene.reload()
+        moved = {mat(x, 5, z) for x in range(35, 38) for z in range(30, 33)}
+        left = {mat(x, 5, z) for x in range(30, 33) for z in range(30, 33)}
+        check("transform: translate moves the content and clears the source",
+              len(moved) == 9 and left == {0},
+              "moved=%s left=%s" % (len(moved), left))
+
+        # mirror about the centre of the selection
+        for x in range(40, 43):
+            for z in range(40, 43):
+                put(x, 5, z, C.MAT_TEX_BASE + (x - 40) * 3 + (z - 40))
+        sel4 = edit.make_selection("box", x=40, y=5, z=40, size=(3, 1, 3))
+        edit.apply_transform(scene, sel4, "mirror", {"axis": "x"})
+        scene.reload()
+        expected = {}
+        for x in range(40, 43):
+            for z in range(40, 43):
+                expected[(x, z)] = C.MAT_TEX_BASE + ((82 - x) - 40) * 3 + (z - 40)
+        got = {(x, z): mat(x, 5, z) for x in range(40, 43) for z in range(40, 43)}
+        check("transform: mirror about the centre of the selection",
+              got == expected, "got %s expected %s" % (got, expected))
+
+        # replace: rewrite every material inside the selection
+        for x in range(50, 53):
+            for z in range(50, 53):
+                put(x, 5, z, C.MAT_TEX_BASE + (x - 50) * 3 + (z - 50))
+        sel5 = edit.make_selection("box", x=50, y=5, z=50, size=(3, 1, 3))
+        report, _ = edit.apply_material_op(scene, sel5, "replace",
+                                           {"material": C.MAT_GOLD})
+        scene.reload()
+        check("transform: replace rewrites every voxel of the selection",
+              {mat(x, 5, z) for x in range(50, 53) for z in range(50, 53)} == {C.MAT_GOLD},
+              "report=%s" % report)
+
+        # the shape of a selection
+        sphere = edit.make_selection("sphere", x=0, y=0, z=0, radius=2)
+        frame = edit.make_selection("frame", x=0, y=0, z=0, size=(5, 5, 5), thickness=1)
+        sphere_count = sum(1 for _ in sphere.coords())
+        check("selection: a radius-2 sphere fits inside its 5x5x5 box",
+              0 < sphere_count < 125, "count=%d" % sphere_count)
+        check("selection: a 1-thick frame of a 5x5x5 box has 98 voxels",
+              frame.count() == 98, "count=%d" % frame.count())
+
+
+def test_measure(root, scene_name):
+    from v2sl import measure as measure_mod
+    scene = vs.Scene(root, scene_name)
+    result = measure_mod.measure(scene, (20, 0, 20), (30, 5, 40))
+    check("measure: the distance between two points",
+          abs(result["distance_blocks"] - (10 ** 2 + 5 ** 2 + 20 ** 2) ** 0.5) < 1e-6,
+          "got %s" % result["distance_blocks"])
+    check("measure: the direction of a purely horizontal segment",
+          measure_mod.measure(scene, (0, 0, 0), (5, 0, 0))["direction"] == "x")
+    aligned = measure_mod.align(((0, 0, 0), (7, 7, 7)))
+    off = measure_mod.align(((3, 0, 0), (10, 7, 7)))
+    check("measure: a box on the chunk grid is recognised",
+          aligned["aligned_to_chunk"] is True)
+    check("measure: a box off the chunk grid is reported",
+          off["aligned_to_chunk"] is False
+          and abs(off["axes"][0]["grids"][2]["offset_blocks"] - 3.0) < 1e-9,
+          "offset=%s" % off["axes"][0]["grids"][2]["offset_blocks"])
+
+
+def test_safety(root, scene_name):
+    # A corrupt journal tail would make the game stop replaying before our
+    # appended records, so appending must be refused.
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "scene")
+        shutil.copytree(os.path.join(root, scene_name), copy)
+        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        ok = True
+        if os.path.exists(scene.journal_path):
+            with open(scene.journal_path, "ab") as f:
+                f.write(bytes([200, 1, 2, 3]))       # unknown record type
+            scene.reload()
+            ok = scene._journal_corrupt is not None
+            problems = scene.preflight()
+            ok = ok and any("corrupt" in p for p in problems)
+            refused = False
+            try:
+                scene.append_records([codec.encode_record(C.REC_LARGE, x=1, y=1, z=1,
+                                                           mat=C.MAT_GOLD)])
+            except vs.EditRefused:
+                refused = True
+            ok = ok and refused
+        check("safety: a corrupt journal tail is detected and blocks edits", ok)
+
+        # and a healthy journal must allow an edit
+        scene2 = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        try:
+            result = scene2.append_records(
+                [codec.encode_record(C.REC_LARGE, x=3, y=3, z=3, mat=C.MAT_GOLD)],
+                force=True)
+            ok = result["appended"] == 1
+        except vs.EditRefused as exc:
+            ok = False
+        check("safety: a healthy journal accepts an edit", ok)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--saves", default=None)
+    ap.add_argument("--scene", default=None)
+    ap.add_argument("--no-cpp", action="store_true")
+    args = ap.parse_args()
+
+    root = vs.__dict__.get("_root", None)
+    from v2sl.cli import find_saves_root
+    root = find_saves_root(args.saves)
+    name = args.scene or vs.last_scene(root)
+    if not name:
+        print("no scene to test: no scene found in %s" % root)
+        print("looked in: %s" % ", ".join(discovery.saves_roots() or [root]))
+        return 1
+
+    print("saves root: %s" % root)
+    print("scene:      %s" % name)
+    print("")
+    test_codec_roundtrip()
+    test_state_roundtrip()
+
+    exe = None
+    workdir = tempfile.mkdtemp(prefix="v2sl-selftest-")
+    try:
+        if not args.no_cpp:
+            exe = build_verifier(workdir)
+        if exe is None:
+            print("[SKIP] C++ cross-check (no compiler)")
+
+        test_merged_view(root, name, exe)
+        test_edit_roundtrip(root, name, exe)
+        test_transform(root, name)
+        test_measure(root, name)
+        test_bake(root, name, exe)
+        test_safety(root, name)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    print()
+    if FAILURES:
+        print("FAILED: %s" % ", ".join(FAILURES))
+        return 1
+    print("all checks passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

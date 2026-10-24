@@ -168,6 +168,22 @@ target_compile_options(voxelrt PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
 )
 
+# offline renderer for a save scene (no X11): agent-facing camera control.
+# Loads saves/<scene>/ and renders one or more views to PPM.
+add_executable(voxelshot src/voxelshot.cpp src/world.cpp src/terrain.cpp src/savegame.cpp
+    src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_include_directories(voxelshot PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(voxelshot PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(voxelshot PRIVATE ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(voxelshot voxelrt_optix_ptx)
+target_compile_options(voxelshot PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+)
+
 # GPU regression suite: uses synthetic worlds, never the player's saves.
 add_executable(voxelregress src/test_optimizations.cpp src/world.cpp src/terrain.cpp
     src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
