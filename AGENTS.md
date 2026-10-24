@@ -106,7 +106,11 @@ package also installs with the setuptools that ships with the distribution.
 * C++17 + CUDA/OptiX. Build with `tools/build.sh`; see `README.md`.
 * `src/savegame.cpp` owns the save format, `src/world.cpp` the chunk cache
   and the voxel accessors, `src/renderer.h` the format constants
-  (`CHUNK`, `SET_CHUNKS`, `SUB_SCALE`, the material ids).
+  (`CHUNK`, `SET_CHUNKS`, `SUB_SCALE`, the material id ranges).
+* Material ids are defined by `src/materials.h` / `materials.cfg`: built-ins
+  1..14 (stable, saves reference them), 16..245 reserved for texture
+  materials, 246..255 the natural series (Gravel..Permafrost). The table is
+  user-editable, so treat unknown-but-plausible ids as opaque.
 * `tools/v2sl/constants.py` mirrors those constants. If you change one
   side, change the other - the self-test will catch it.
 * `src/voxelshot.cpp` renders a saved scene offline; it is the binary

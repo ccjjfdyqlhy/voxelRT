@@ -3,6 +3,7 @@
 #include "savegame.h"
 #include "hwinfo.h"
 #include "textures.h"
+#include "materials.h"
 #include "lanapixel_font.h"   // baked LanaPixel bitmap atlas (tools/bake_font.py)
 #include "third_party_notices.h" // generated from THIRD_PARTY_NOTICES.md (tools/gen_notices.py)
 #include "title_intro.h"      // startup title sequence (timeline + layout)
@@ -122,22 +123,7 @@ void circle(float cx, float cy, float rad, float r, float g, float b, float a) {
 
 void matColor(uint8_t m, float& r, float& g, float& b) {
     if (tex_is_texture(m)) { tex_color(m, r, g, b); return; }
-    switch (m) {
-        case MAT_QUARTZ:  r = 0.92f; g = 0.91f; b = 0.88f; break;
-        case MAT_MIRROR:  r = 0.78f; g = 0.82f; b = 0.88f; break;
-        case MAT_GOLD:    r = 0.95f; g = 0.72f; b = 0.25f; break;
-        case MAT_GLASS:   r = 0.70f; g = 0.85f; b = 0.92f; break;
-        case MAT_ACRYLIC: r = 0.95f; g = 0.55f; b = 0.20f; break;
-        case MAT_LIGHT:   r = 1.00f; g = 0.90f; b = 0.55f; break;
-        case MAT_STONE:   r = 0.50f; g = 0.50f; b = 0.52f; break;
-        case MAT_DIRT:    r = 0.52f; g = 0.35f; b = 0.20f; break;
-        case MAT_PLANT:   r = 0.20f; g = 0.58f; b = 0.16f; break;
-        case MAT_GRASS:   r = 0.30f; g = 0.55f; b = 0.22f; break;
-        case MAT_SAND:    r = 0.76f; g = 0.70f; b = 0.50f; break;
-        case MAT_SNOW:    r = 0.92f; g = 0.94f; b = 0.97f; break;
-        case MAT_WATER:   r = 0.25f; g = 0.50f; b = 0.75f; break;
-        default:          r = g = b = 0.5f; break;
-    }
+    matIconColor(m, r, g, b);   // flat colour from the material table
 }
 
 void drawIcon(uint8_t mat, int shape, float cx, float cy, float size) {
@@ -234,10 +220,18 @@ const CatEntry CATALOG_BUILTIN[] = {
 };
 const int CATALOG_BUILTIN_N = sizeof(CATALOG_BUILTIN) / sizeof(CATALOG_BUILTIN[0]);
 
-// each texture material contributes one block item and one sphere item
+// the natural series of the material table (materials.cfg) contributes one
+// block item per material; built-in naturals are already listed above
 void buildCatalog() {
     g_catEntries.clear();
     for (int i = 0; i < CATALOG_BUILTIN_N; ++i) g_catEntries.push_back(CATALOG_BUILTIN[i]);
+    for (int i = 0; i < materialCount(); ++i) {
+        const MaterialDef* d = materialAt(i);
+        if (!d || !d->natural || d->id < MAT_NAT_BASE) continue;
+        std::string n = d->name;
+        g_catEntries.push_back({ d->id, SHAPE_BLOCK, n, n + " BLOCK" });
+    }
+    // each texture material contributes one block item and one sphere item
     for (int i = 0; i < tex_count(); ++i) {
         const VoxelTexture* t = tex_get(i);
         std::string n = t->name.empty() ? "Tex" : t->name;

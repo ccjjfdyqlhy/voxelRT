@@ -777,6 +777,7 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     mw.large = gpu.large;
     mw.cX = p.cX; mw.cY = p.cY; mw.cZ = p.cZ;
     mw.ringX = p.ringX; mw.ringY = p.ringY; mw.ringZ = p.ringZ;
+    mw.mats = (Rt3DevicePtr)gpu.mats;
 
     std::vector<int> list;
     std::vector<float3> origins;

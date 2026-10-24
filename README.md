@@ -26,6 +26,16 @@ procedurally generated world and arbitrary-precision coordinates.
   Analytic spheres outside the fine window are not yet represented by LOD;
   collision and picking still use exact near-world data. Configure LOD start/radius
   under OPTIONS → GRAPHICS; set the far radius to 0 to disable it.
+- **Extensible material table**: every voxel's optical properties (colour,
+  diffuse / metal / dielectric / emissive kind, IOR, frost, transmission
+  tint, emission) and physical properties (solid, liquid, plant, natural
+  category) live in `materials.cfg` next to `config.cfg` — a new voxel is a
+  config section, not a code change. The built-in defaults ship with the
+  file (ids 1..14; 16..245 stays reserved for textures); the **natural
+  series** adds ten solid-colour terrain voxels (ids 246..255): Gravel,
+  Clay, Mud, Sandstone, Limestone, Granite, Basalt, Moss, Ice (a solid
+  dielectric — it refracts like glass and collides like stone) and
+  Permafrost. Sections with an existing id override the built-in definition.
 - **Two-level voxel model**: 1.0-unit large blocks with optional nested 8×8×8
   small-block sub-grids (0.125 units), plus analytic spheres. Every block
   material is a single item whose placement size is a mode (`Shift`+wheel):
@@ -271,14 +281,24 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 
 ## World & persistence
 
-- **Terrain**: a flat spawn zone, then a **realistic procedural terrain
-  system** — multi-octave fBm value noise for continents, oceans, hills and
-  peaks; temperature/humidity/elevation biomes (plains, forest, desert,
-  savanna, snow, mountains); biome-specific surfaces (grass, sand, snow, dirt,
-  stone); translucent ocean/lake water; 3D-noise caves, caverns and
-  near-surface overhangs; deterministic plants and boulders. Generated per
+- **Terrain** (TerraForged-inspired): a flat spawn zone, then a layered
+  generator — the input domain is **warped** by its own noise so coastlines
+  and ridges never align with the lattice; the height is built from three
+  separated modules (continentness, an **erosion** field that decides how
+  much relief survives, and a ridged multifractal for mountain chains); a
+  river network is carved along the zero line of an independent field and
+  floods to the sea level. Underground, 3D-noise **strata** band the rock
+  column (granite / limestone / basalt over stone), cliffs expose gravel
+  scree by slope, deserts sit on sandstone, the snow biome grows permafrost
+  with frozen ground and freezes lakes (shallow ones solid to the bottom,
+  deep ones under a floating ice sheet), wet forests grow moss, shorelines
+  mix clay and mud, and riverbeds are gravel and sand. Biomes follow
+  temperature/humidity/elevation (plains, forest, desert, savanna, snow,
+  mountains); 3D-noise caves, caverns and near-surface overhangs carve the
+  interior; plants and boulders decorate deterministically. Generated per
   chunk from int64-lattice hash noise, seamless at any distance and
-  persistable.
+  persistable. Terrain materials are referenced **by name** through the
+  material table, so `materials.cfg` decides what the world is made of.
 - **Scenes** live under `saves/<scene>/`:
   - `meta.bin` — scene metadata (name, created / last opened, play time)
   - `state.bin` — world clock, window origin + local player position,
@@ -305,6 +325,8 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 ```
 src/                 game: main loop, world, physics, UI, renderer, config, savegame
   main.cpp           app flow, X11 window, input, HUD, temporal filtering policy
+  materials.h/.cpp   the extensible voxel material table (materials.cfg):
+                     optical + physical properties per voxel, defaults and parser
   render_device.cuh  shared CUDA/OptiX integrator, materials, sky and far traversal
   renderer.cu        CUDA kernels, denoising, history and GL interop
   rt_optix.cpp       RT Core acceleration structures and pipeline

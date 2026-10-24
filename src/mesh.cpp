@@ -1,5 +1,6 @@
 #include "mesh.h"
 #include "world.h"
+#include "materials.h"
 
 #include <cmath>
 #include <algorithm>
@@ -160,7 +161,7 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
 }
 
 namespace {
-bool dielectric(uint8_t m){return m==MAT_GLASS||m==MAT_ACRYLIC||m==MAT_WATER;}
+bool dielectric(uint8_t m){return matIsDielectric(m);}
 bool visibleFace(uint8_t m,uint8_t neighbor) {
     if(!m||m==MAT_SUBDIV)return false;
     if(!neighbor)return true;

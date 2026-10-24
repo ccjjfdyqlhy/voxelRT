@@ -42,6 +42,10 @@ constexpr int kH = 96;
 const uint8_t kBuiltin[] = {
     MAT_QUARTZ, MAT_MIRROR, MAT_GOLD, MAT_GLASS, MAT_ACRYLIC, MAT_LIGHT,
     MAT_STONE, MAT_DIRT, MAT_GRASS, MAT_SAND, MAT_SNOW, MAT_WATER,
+    // the natural series of the material table (materials.cfg)
+    MAT_NAT_BASE + 0, MAT_NAT_BASE + 1, MAT_NAT_BASE + 2, MAT_NAT_BASE + 3,
+    MAT_NAT_BASE + 4, MAT_NAT_BASE + 5, MAT_NAT_BASE + 6, MAT_NAT_BASE + 7,
+    MAT_NAT_BASE + 8, MAT_NAT_BASE + 9,
 };
 // MAT_PLANT only exists as a small block, so it is tested separately.
 

@@ -12,6 +12,7 @@
 //
 // Writes a JSON summary on stdout so a caller can parse the result.
 
+#include "materials.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -227,6 +228,7 @@ int main(int argc, char** argv) {
         scene = last;
     }
 
+    materials_load();   // keep the offline renderer on the game's table
     rt_set_backend(backend);
     if (!rt_init(width, height)) { fprintf(stderr, "rt_init failed\n"); return 1; }
 

@@ -1,4 +1,5 @@
 #include "config.h"
+#include "materials.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -202,6 +203,7 @@ void config_load() {
     double v;
     while (fscanf(f, "%63s %lf", k, &v) == 2) applyPair(k, v);
     fclose(f);
+    materials_load();   // the extensible voxel table (materials.cfg)
     g_cfg.renderScale=std::max(.35f,std::min(1.5f,g_cfg.renderScale));
     // the manual multiplier is applied on top of nothing else: 50%..100% of
     // the window (RENDER SCALE is the separate ceiling of the adaptive mode)

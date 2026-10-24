@@ -1,5 +1,6 @@
 // Reproducible offline workloads. Run from a scratch directory: no save writes.
 #include "renderer.h"
+#include "materials.h"
 #include "water.h"
 #include "rt3/rt3_backend.h"
 #include "mesh.h"
@@ -20,9 +21,9 @@ static void ppm(const char* path,const unsigned char* p,int w,int h) {
 }
 int main(int argc,char** argv) {
     int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0;
-    const char* workload="demo";const char* image=nullptr;
+    const char* workload="demo";const char* image=nullptr;float dayTime=210.f;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
@@ -31,15 +32,16 @@ int main(int argc,char** argv) {
         else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
         else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--rt3"))rt3=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
         else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
-        else if(!strcmp(key,"--image"))image=v;else {fprintf(stderr,"unknown option %s\n",key);return 2;}
+        else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
     }
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
+    materials_load();   // keep the benchmark on the game's table
     rt_set_backend(rt3?RT_BACKEND_RT3:(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA));rt_apply_gpu_config(gpu,.7f);
     if(!rt_init(width,height))return 1;rt_set_trace_dist(192);
     World w;w.init();w.setWindowChunks(!strcmp(workload,"far")?16:48);
     CamParams c{};c.pos=f3(64,9,88);float3 target=f3(52,1,40);
     c.width=width;c.height=height;c.aspect=float(width)/height;c.tanHalfFov=tanf(.61086524f);
-    c.exposure=1.15f;c.contrast=1.2f;c.dayTime=210;c.blend=1;c.frame=1;c.rngSeed=123;
+    c.exposure=1.15f;c.contrast=1.2f;c.dayTime=dayTime;c.blend=1;c.frame=1;c.rngSeed=123;
     c.spp=spp;c.bounces=6;c.gi=gi;c.cloudQuality=2;c.cloudCache=cache;c.reproject=history;c.reference=reference;
     if(!strcmp(workload,"demo")||!strcmp(workload,"sky")) {
         w.buildDemo();if(!strcmp(workload,"sky"))target=f3(64,70,87);
@@ -64,9 +66,32 @@ int main(int argc,char** argv) {
         c.dayTime=250;
     } else {
         w.winCX=48;w.winCZ=48;int top;uint8_t material;bool water;
-        int center=w.winChunksX*CHUNK/2;terrainLODColumn(w.originBlockX()+center,w.originBlockZ()+center,top,material,water);
+        int center=w.winChunksX*CHUNK/2;
+        // The coastline of the procedural terrain can sit anywhere around the
+        // origin, and the camera must not start at the bottom of the ocean.
+        // Search absolute columns for dry land, then move the window there
+        // (winCX/winCZ are the absolute window-origin chunks).
+        int64_t bx=64,bz=90;bool found=false;
+        // pass 0 prefers a summit (the heaviest, most scenic terrain),
+        // pass 1 temperate grassland, pass 2 any dry land
+        for(int pass=0;pass<3&&!found;++pass){
+            for(int r=0;r<=2048&&!found;r+=32){
+                for(int a=0;a<8&&!found;++a){
+                    int64_t px=64+(r==0?0:(int64_t)(cosf(a*0.7853982f)*r));
+                    int64_t pz=90+(r==0?0:(int64_t)(sinf(a*0.7853982f)*r));
+                    terrainLODColumn(px,pz,top,material,water);
+                    bool dry=!water&&top+1>=WATER_SEA_LEVEL;
+                    bool want=pass==0?dry&&top>=55
+                             :pass==1?dry&&material==MAT_GRASS
+                                     :dry;
+                    if(want){bx=px;bz=pz;found=true;}
+                }
+            }
+        }
+        w.winCX=bx/8-w.winChunksX/2;w.winCZ=bz/8-w.winChunksZ/2;
+        terrainLODColumn(bx,bz,top,material,water);
         w.winCY=(int64_t)floorf((top+12)/8.f)-w.winChunksY/2;
-        c.pos=f3(center,(float)(top+(!strcmp(workload,"far")?35:12)-w.originBlockY()),center);
+        c.pos=f3((float)center,(float)(top+(!strcmp(workload,"far")?35:12)-w.originBlockY()),(float)center);
         target=c.pos+f3(160,!strcmp(workload,"far")?-12:-20,30);c.cloudQuality=0;
         if(!strcmp(workload,"far")) {
             lod=1;int64_t tx=w.originBlockX()+center+400,tz=w.originBlockZ()+center+40;

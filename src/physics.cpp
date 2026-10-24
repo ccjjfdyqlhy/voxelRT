@@ -1,4 +1,5 @@
 #include "physics.h"
+#include "materials.h"
 #include <cmath>
 
 namespace {
@@ -36,7 +37,7 @@ constexpr float WET_EPS = 0.02f;
 
 inline bool solidAt(World& w, int sx, int sy, int sz) {
     uint8_t m = w.voxelAtSmall(sx, sy, sz);
-    return m != MAT_EMPTY && m != MAT_WATER; // water is passable
+    return m != MAT_EMPTY && !matIsLiquid(m); // liquids are passable
 }
 
 // Is this window-local point inside water? Water is a voxel material, so the
