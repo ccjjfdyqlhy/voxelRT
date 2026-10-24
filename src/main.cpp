@@ -1,4 +1,4 @@
-// VoxelRT2 - voxel engine with CUDA path tracing.
+// V2RT (Vivid Voxels Ray Traced) - voxel engine with CUDA path tracing.
 // Window/display: X11 + GLX (legacy GL blit of the ray-traced frame).
 //
 // Infinite world: the world extends without bounds along all three axes
@@ -54,6 +54,7 @@
 #include "world.h"
 #include "physics.h"
 #include "ui.h"
+#include "title_intro.h"   // startup title sequence clock
 #include "config.h"
 #include "savegame.h"
 #include "particles.h"
@@ -445,7 +446,7 @@ bool createWindowGL() {
     g_win = XCreateWindow(g_dpy, RootWindow(g_dpy, vi->screen), 100, 100,
                           WIN_W, WIN_H, 0, vi->depth, InputOutput, vi->visual,
                           CWColormap | CWEventMask, &swa);
-    XStoreName(g_dpy, g_win, "VoxelRT2"); // static title: info lives in the HUD
+    XStoreName(g_dpy, g_win, "V2RT"); // static title: info lives in the HUD
 
     XSizeHints hints{};
     hints.flags = PMinSize | PMaxSize;
@@ -2044,9 +2045,12 @@ int VOXELRT_MAIN() {
     uiInit(WIN_W, WIN_H);
     tex_upload_gpu();             // upload the texture table to every device
 
-    // start in the main menu over the demo background
+    // start in the main menu over the demo background. The startup title
+    // sequence plays once here: words -> V2RT -> menu title, and only then
+    // do the buttons and the hints appear.
     ensureMenuWorld();
     uiEnterMenu();
+    titleIntroStart();
     // VOXELRT_SMOKE_UI=options|graphics|renderer|... opens that screen right
     // after start, so smoke runs can capture the UI without input.
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
@@ -2257,6 +2261,7 @@ int VOXELRT_MAIN() {
 
         // ============================== main menu frame
         if (g_app == APP_MENU) {
+            titleIntroUpdate(dt);
             renderMenuFrame();
             blitFrame(rt_gl_active()?nullptr:rt_pixels());
             uiDraw();
