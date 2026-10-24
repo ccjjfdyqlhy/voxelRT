@@ -235,6 +235,7 @@ float  g_loadZoom = 0.f;       // 0 = window view, 1 = far-region view (eased)
 int    g_loadLightFrames = 0;  // game-view frames rendered during the load
 bool   g_loadUploaded = false; // stage 4 one-shot guard
 uint64_t g_farVersionAtStart = 0; // renderVersion when the LOD stage began
+double g_loadSpinStart = -1.0;   // when the window->LOD 3-turn spin began
 constexpr int LOAD_LIGHT_FRAMES = 42; // probe-warm length (~0.5 s of frames)
 
 double nowSeconds(); // defined in the input section below
@@ -252,6 +253,7 @@ void startLoadingScene(const char* scene) {
     g_loadZoom = 0.f;
     g_loadLightFrames = 0;
     g_loadUploaded = false;
+    g_loadSpinStart = -1.0;
     g_loadStart = nowSeconds();
     g_loadNeedDemo = false;
     g_loadJournal = JournalReader{};
@@ -350,7 +352,8 @@ bool stepLoading() {
             g_loadProgress=0.70f+0.08f*fminf(held/0.45f,1.f);
             if(held>=0.45f){g_loadUploaded=false;g_loadProgress=0.78f;g_loadStage=5;
                             g_loadStageStarted=std::chrono::steady_clock::now();
-                            g_farVersionAtStart=g_world.renderVersion();}
+                            g_farVersionAtStart=g_world.renderVersion();
+                            if(g_loadSpinStart<0)g_loadSpinStart=nowSeconds();}
             return false;
         }
         case 5: { // far-LOD build: the ring fills from the save's cached
@@ -447,27 +450,37 @@ static void renderLoadingGameFrame() {
 }
 
 // ---------------------------------------------------------------- isometric
-// The loading screen's schematic: an isometric cube of the render window
-// whose cells light up with the load state (grey pending, teal CPU-ready,
-// green on the GPU, gold lit). From the far-LOD stage on, the view zooms out
-// to the far grid's extent and a flat board shows the LOD columns sweeping
-// in the same order the builder runs them. No progress bar: the percentage
-// is eased towards the true value with a minimum climb rate, so it grows
-// at a near-constant speed whatever the phases cost.
-static void isoPt(float x, float y, float z, float s, float ox, float oy,
-                  float* px, float* py) {
-    *px = ox + (x - z) * s;
-    *py = oy - (x + z) * s * 0.5f + y * s * 0.9f;
+// The loading screen's schematic: a rotating glass cube of the render window
+// (a mathematically regular hexagon -- all three edge families project to
+// the same length), whose translucent cells light up with the load state
+// (grey pending, teal generated, green on the GPU, gold lit), painter-sorted
+// so the rotation reads through the glass. The first half second shows only
+// the white wireframe, slowly turning. When loading hands over from the
+// window to the far LOD the cube spins three fast full turns, then the view
+// eases out: the window cube shrinks while a diamond board fades in under
+// it -- the board spans exactly the area the cube used to fill, so the
+// schematic's overall footprint never changes size. Every animation runs
+// through cubic/quintic eases.
+static float lerpf2(float a, float b, float t) { return a + (b - a) * t; }
+static float easeInOutCubic(float t) {
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    return t < 0.5f ? 4.f * t * t * t : 1.f - powf(-2.f * t + 2.f, 3.f) * 0.5f;
 }
-static void isoQuad(float ax, float ay, float az, float bx, float by, float bz,
-                    float cx, float cy, float cz, float dx, float dy, float dz,
-                    float s, float ox, float oy, float r, float g, float b,
-                    float a) {
+static float smoothStep01(float a, float b, float x) {
+    float t = (x - a) / (b - a);
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    return t * t * (3.f - 2.f * t);
+}
+static void isoPt(float rx, float rz, float y, float s, float ox, float oy,
+                  float* px, float* py) {
+    *px = ox + (rx - rz) * s * 0.8660254f;
+    *py = oy + y * s - (rx + rz) * s * 0.5f;
+}
+static void isoQuad(const float* c /*4x3 rotated cube coords*/, float s,
+                    float ox, float oy, float r, float g, float b, float a) {
     float X[4], Y[4];
-    isoPt(ax, ay, az, s, ox, oy, &X[0], &Y[0]);
-    isoPt(bx, by, bz, s, ox, oy, &X[1], &Y[1]);
-    isoPt(cx, cy, cz, s, ox, oy, &X[2], &Y[2]);
-    isoPt(dx, dy, dz, s, ox, oy, &X[3], &Y[3]);
+    for (int i = 0; i < 4; ++i)
+        isoPt(c[i * 3], c[i * 3 + 2], c[i * 3 + 1], s, ox, oy, &X[i], &Y[i]);
     glBegin(GL_QUADS);
     glColor4f(r, g, b, a);
     for (int i = 0; i < 4; ++i) glVertex2f(X[i], Y[i]);
@@ -480,8 +493,8 @@ void drawLoadingScreen() {
     glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    // the world being loaded renders behind (from stage 5 on): a lighter
-    // veil lets it show through
+    // the world being loaded renders behind (from the far-LOD stage on): a
+    // lighter veil lets it show through
     uiHudRect(0.f, 0.f, (float)WIN_W, (float)WIN_H, 0.f, 0.f, 0.f,
               g_loadStage >= 5 ? 0.35f : 0.60f);
     char title[96];
@@ -489,7 +502,8 @@ void drawLoadingScreen() {
     float tw = (float)uiHudTextW(title, 2.f);
     uiHudText((WIN_W - tw) * 0.5f, WIN_H - 96.f, 2.f, title);
 
-    // ---- the displayed percent: eased with a minimum climb rate
+    // ---- the displayed percent: eased with a minimum climb rate, so it
+    // grows at a near-constant speed whatever the phases cost
     double now = nowSeconds();
     float dt = (float)fmax(0.0, now - g_loadShownAt);
     g_loadShownAt = now;
@@ -507,23 +521,53 @@ void drawLoadingScreen() {
                             ? g_world.farLOD().size : N;
     const int farAgg = 4;                         // chunks per far-board cell
     const int FC = (farSize + farAgg - 1) / farAgg;
-    // the view eases between the window and the far-region framing
-    float zoomTarget = g_loadStage >= 5 ? (float)FC / (float)NC : 1.f;
-    g_loadZoom += (zoomTarget - g_loadZoom) * 0.10f;
-    float s = fminf((float)WIN_H * 0.30f / ((float)NC * 1.9f),
-                    (float)WIN_W * 0.40f / ((float)NC * 2.f)) / g_loadZoom;
-    float ox = (float)WIN_W * 0.5f;
-    float oy = (float)WIN_H * 0.54f;
 
-    // ---- the far board (from the LOD stage on): a flat diamond whose cells
-    // sweep in the builder's column order; the window footprint stays bare
-    if (g_loadStage >= 5) {
+    // ---- animations (all non-linear)
+    double tStart = now - g_loadStart;
+    // the window->LOD handover: three fast full turns (0.9 s, cubic ease)
+    // followed by the zoom out (0.8 s)
+    float spin = 0.f, zoomT = 0.f;
+    if (g_loadSpinStart > 0) {
+        double st = now - g_loadSpinStart;
+        spin = 6.2831853f * 3.f * easeInOutCubic((float)(st / 0.9));
+        zoomT = easeInOutCubic((float)((st - 0.9) / 0.8));
+    }
+    float yaw = 0.22f * (float)tStart + spin;     // the slow base rotation
+    // the cells only fade in after the half-second wireframe introduction
+    float cellAlpha = 0.42f * smoothStep01(0.5, 0.9, tStart);
+
+    // scales: the window cube fills the schematic at the start; zoomed out,
+    // the BOARD spans exactly that original area while the cube shrinks
+    float sBase = fminf((float)WIN_H * 0.36f / ((float)N * 2.42f),
+                        (float)WIN_W * 0.40f / ((float)N * 2.45f));
+    float sWin = sBase * lerpf2(1.f, (float)N / (float)farSize, zoomT);
+    float sBoard = sBase * (float)N / (float)farSize; // constant footprint
+    float ox = (float)WIN_W * 0.5f, oy = (float)WIN_H * 0.46f;
+    float baseY = zoomT * (float)N * 0.25f;       // the cube lifts as it shrinks
+    float cy = (float)N * 0.5f;                   // rotation pivot (cube centre)
+    float cosY = cosf(yaw), sinY = sinf(yaw);
+    // rotate a cube-space point about the vertical axis through the centre
+    auto rot = [&](float x, float z, float* rx, float* rz) {
+        float dx = x - cy, dz = z - cy;
+        *rx = dx * cosY + dz * sinY + cy;
+        *rz = -dx * sinY + dz * cosY + cy;
+    };
+
+    // ---- the far board: a flat diamond under the cube, its cells sweeping
+    // in the builder's column order; it fades in with the zoom and spans
+    // exactly the area the window cube started with
+    if (zoomT > 0.01f) {
         float fp = g_world.farBuildProgress();
         long cols = (long)(fp * (float)farSize * (float)farSize);
         int wx0 = (farSize - N) / 2;
-        // the board spans the far region in window-cell units: one far cell
-        // (farAgg chunks) is farAgg window cells wide
-        float step = (float)farAgg;
+        float bA = zoomT * 0.75f;
+        float fcy = (float)farSize * 0.5f;
+        float fcosY = cosf(yaw), fsinY = sinf(yaw);
+        auto brot = [&](float x, float z, float* rx, float* rz) {
+            float dx = x - fcy, dz = z - fcy;
+            *rx = dx * fcosY + dz * fsinY + fcy;
+            *rz = -dx * fsinY + dz * fcosY + fcy;
+        };
         for (int fz = 0; fz < FC; ++fz)
             for (int fx = 0; fx < FC; ++fx) {
                 int64_t c0x = wx0 + fx * farAgg, c0z = wx0 + fz * farAgg;
@@ -531,19 +575,24 @@ void drawLoadingScreen() {
                     continue; // the window cube occupies this footprint
                 long first = (long)(fz * farAgg) * farSize + (fx * farAgg);
                 bool done = first < cols;
-                float gx = (float)fx * step, gz = (float)fz * step;
-                isoQuad(gx, 0.f, gz, gx + step, 0.f, gz,
-                        gx + step, 0.f, gz + step, gx, 0.f, gz + step,
-                        s, ox, oy,
+                float u0 = (float)(fx * farAgg), v0 = (float)(fz * farAgg);
+                float u1 = u0 + (float)farAgg, v1 = v0 + (float)farAgg;
+                float c[12];
+                float rx[4], rz[4];
+                brot(u0, v0, &rx[0], &rz[0]); brot(u1, v0, &rx[1], &rz[1]);
+                brot(u1, v1, &rx[2], &rz[2]); brot(u0, v1, &rx[3], &rz[3]);
+                for (int i = 0; i < 4; ++i) {
+                    c[i * 3] = rx[i]; c[i * 3 + 1] = 0.f; c[i * 3 + 2] = rz[i];
+                }
+                isoQuad(c, sBoard, ox, oy,
                         done ? 0.14f : 0.07f,
                         done ? 0.34f : 0.09f,
-                        done ? 0.42f : 0.14f, 0.75f);
+                        done ? 0.42f : 0.14f, bA);
             }
     }
 
-    // ---- the window cube: three faces, cell state by load stage. The slot
-    // index order matches the engine's z-y-x scan, so the sweep mirrors the
-    // actual preparation order.
+    // ---- the window cube: five faces (the bottom is never seen from above),
+    // painter-sorted back to front so the rotation reads through the glass
     float total = (float)(N * N * N);
     float prepFront = g_loadStage >= 4 ? 1e9f
                           : g_world.preparationProgress() * total;
@@ -569,41 +618,67 @@ void drawLoadingScreen() {
         else if (slot < prepFront)   { *r = 0.16f; *g = 0.45f; *b = 0.62f; }
         else                         { *r = 0.10f; *g = 0.12f; *b = 0.19f; }
     };
-    float baseY = g_loadZoom > 1.001f ? (float)N * 0.6f * (g_loadZoom - 1.f) : 0.f;
-    for (int cz = 0; cz < NC; ++cz)
-        for (int cx = 0; cx < NC; ++cx) {   // top face
-            float r, g, b; stateColor(slotOf(cx, NC - 1, cz), &r, &g, &b);
-            float x0 = (float)cx * agg, z0 = (float)cz * agg;
-            float x1 = (float)fmin(N, (cx + 1) * agg);
-            float z1 = (float)fmin(N, (cz + 1) * agg);
-            float yy = (float)N + baseY;
-            isoQuad(x0, yy, z0, x1, yy, z0, x1, yy, z1, x0, yy, z1,
-                    s, ox, oy, r, g, b, 0.92f);
-        }
-    for (int cz = 0; cz < NC; ++cz)
-        for (int cy = 0; cy < NC; ++cy) {   // right face (x = N)
-            float r, g, b; stateColor(slotOf(NC - 1, cy, cz), &r, &g, &b);
-            float y0 = (float)cy * agg + baseY;
-            float y1 = (float)fmin(N, (cy + 1) * agg) + baseY;
-            float z0 = (float)cz * agg, z1 = (float)fmin(N, (cz + 1) * agg);
-            isoQuad((float)N, y0, z0, (float)N, y1, z0,
-                    (float)N, y1, z1, (float)N, y0, z1,
-                    s, ox, oy, r * 0.78f, g * 0.78f, b * 0.80f, 0.92f);
-        }
-    for (int cy = 0; cy < NC; ++cy)
-        for (int cx = 0; cx < NC; ++cx) {   // left face (z = N)
-            float r, g, b; stateColor(slotOf(cx, cy, NC - 1), &r, &g, &b);
-            float y0 = (float)cy * agg + baseY;
-            float y1 = (float)fmin(N, (cy + 1) * agg) + baseY;
-            float x0 = (float)cx * agg, x1 = (float)fmin(N, (cx + 1) * agg);
-            isoQuad(x0, y0, (float)N, x0, y1, (float)N,
-                    x1, y1, (float)N, x1, y0, (float)N,
-                    s, ox, oy, r * 0.62f, g * 0.62f, b * 0.66f, 0.92f);
-        }
-    // cube edges
+    // face order for the painter sort: fixed axis + coordinate
+    const int faceAxis[5] = {1, 0, 0, 2, 2};       // 0=x 1=y 2=z
+    const int facePos[5]  = {1, 1, 0, 1, 0};       // 1 = high side
+    int order[5];
+    float depth[5];
+    for (int f = 0; f < 5; ++f) {
+        order[f] = f;
+        float mx[3] = {cy, cy, cy};
+        mx[faceAxis[f]] = facePos[f] ? (float)N : 0.f;
+        float rx, rz; rot(mx[0], mx[2], &rx, &rz);
+        depth[f] = rx + rz;                        // larger = closer
+    }
+    // insertion sort ascending (back first)
+    for (int i = 1; i < 5; ++i) {
+        int o = order[i]; float d = depth[i];
+        int j = i - 1;
+        while (j >= 0 && depth[j] > d) { order[j + 1] = order[j]; depth[j + 1] = depth[j]; --j; }
+        order[j + 1] = o; depth[j + 1] = d;
+    }
+    for (int fi = 0; fi < 5; ++fi) {
+        int f = order[fi];
+        int axis = faceAxis[f], hi = facePos[f];
+        for (int a = 0; a < NC; ++a)
+            for (int b = 0; b < NC; ++b) {
+                // cell coordinates per face, z-y-x slot order preserved
+                int cx, cy2, cz;
+                if (axis == 1) { cx = a; cy2 = NC - 1; cz = b; }
+                else if (axis == 0) { cx = hi ? NC - 1 : 0; cy2 = a; cz = b; }
+                else { cx = a; cy2 = b; cz = hi ? NC - 1 : 0; }
+                float r, g, b2;
+                stateColor(slotOf(cx, cy2, cz), &r, &g, &b2);
+                float shade = axis == 1 ? 1.f : (axis == 0 ? 0.80f : 0.66f);
+                float u0 = (float)(axis == 2 ? cx : (axis == 1 ? cx : cz)) * agg;
+                float v0 = (float)(axis == 2 ? cy2 : cz) * agg;
+                float u1 = u0 + (float)fmin(N, (u0 > 0.f ? 0 : 0) + agg);
+                u1 = fminf((float)N, u0 + (float)agg);
+                float v1 = fminf((float)N, v0 + (float)agg);
+                float y0 = (float)cy2 * agg + baseY;
+                float y1 = (float)fmin(N, (cy2 + 1) * agg) + baseY;
+                float p[4][3];
+                if (axis == 1) { // top: corners (u,v) at y=N
+                    float xx[4] = {u0, u1, u1, u0}, zz[4] = {v0, v0, v1, v1};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = (float)N + baseY; p[i][2] = zz[i]; }
+                } else if (axis == 0) { // x plane: (z,y)
+                    float zz[4] = {v0, v0, v1, v1}, yy[4] = {y0, y1, y1, y0};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = hi ? (float)N : 0.f; p[i][1] = yy[i]; p[i][2] = zz[i]; }
+                } else { // z plane: (x,y)
+                    float xx[4] = {u0, u0, u1, u1}, yy[4] = {y0, y1, y1, y0};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = yy[i]; p[i][2] = hi ? (float)N : 0.f; }
+                }
+                float rc[12];
+                for (int i = 0; i < 4; ++i) {
+                    rot(p[i][0], p[i][2], &rc[i * 3], &rc[i * 3 + 2]);
+                    rc[i * 3 + 1] = p[i][1];
+                }
+                isoQuad(rc, sWin, ox, oy, r * shade, g * shade, b2 * shade,
+                        cellAlpha);
+            }
+    }
+    // cube edges: the white wireframe, always visible (it IS the intro)
     float e = (float)N, eb = baseY;
-    glBegin(GL_LINES);
-    glColor4f(0.75f, 0.80f, 0.88f, 0.55f);
     float E[12][6] = {
         {0,e+eb,0, e,e+eb,0}, {e,e+eb,0, e,e+eb,e},
         {e,e+eb,e, 0,e+eb,e}, {0,e+eb,e, 0,e+eb,0},
@@ -612,32 +687,36 @@ void drawLoadingScreen() {
         {0,eb,0, 0,e+eb,0}, {e,eb,0, e,e+eb,0},
         {e,eb,e, e,e+eb,e}, {0,eb,e, 0,e+eb,e},
     };
+    glBegin(GL_LINES);
+    glColor4f(0.92f, 0.94f, 0.98f, 0.75f);
     for (auto& ed : E) {
-        float X0, Y0, X1, Y1;
-        isoPt(ed[0], ed[1], ed[2], s, ox, oy, &X0, &Y0);
-        isoPt(ed[3], ed[4], ed[5], s, ox, oy, &X1, &Y1);
-        glVertex2f(X0, Y0); glVertex2f(X1, Y1);
+        for (int k = 0; k < 2; ++k) {
+            float rx, rz, X, Y;
+            rot(ed[k * 3], ed[k * 3 + 2], &rx, &rz);
+            isoPt(rx, rz, ed[k * 3 + 1], sWin, ox, oy, &X, &Y);
+            if (k == 0) glVertex2f(X, Y); else glVertex2f(X, Y);
+        }
     }
     glEnd();
 
-    // ---- percent + phase label, under the cube (the cube's lowest corner
-    // sits at oy - N*s)
-    float bottom = oy - (float)N * s - baseY * 0.f;
+    // ---- percent + phase label, under the schematic
+    // the lowest vertex of the rotated cube (worst case over the yaw)
+    float bottom = oy - (float)N * sWin * 1.21f;
     char pct[16];
     snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadShown * 100.f + 0.5f));
     float pw = (float)uiHudTextW(pct, 2.f);
-    uiHudText((WIN_W - pw) * 0.5f, bottom - 78.f, 2.f, pct);
+    uiHudText((WIN_W - pw) * 0.5f, bottom - 66.f, 2.f, pct);
     const char* phase =
         g_loadStage == 0 ? "opening scene" :
         g_loadStage == 1 ? "replaying edit journal" :
         g_loadStage == 2 ? "building demo world" :
         g_loadStage == 3 ? "generating window" :
         g_loadStage == 4 ? "uploading to GPU" :
-        g_loadStage == 5 ? "building far LOD (cached in the save)" :
+        g_loadStage == 5 ? "building far LOD" :
         g_loadStage == 6 ? "computing lighting" : "ready";
     float lw = (float)uiHudTextW(phase, 1.f);
     glColor4f(0.65f, 0.70f, 0.78f, 1.f);
-    uiHudText((WIN_W - lw) * 0.5f, bottom - 110.f, 1.f, phase);
+    uiHudText((WIN_W - lw) * 0.5f, bottom - 98.f, 1.f, phase);
 }
 
 void backToMenu() {
