@@ -18,6 +18,7 @@ const char* SAVE_ROOT = "saves";
 
 const uint32_t STATE_MAGIC = 0x34535756; // 'VWS4' (adds blockSize)
 const uint32_t SET_MAGIC   = 0x32535856; // 'VXS2'
+const uint32_t SET_FARLOD_TAG = 0x464C4431; // "FLD1": far-LOD proxy section
 const uint32_t JRN_MAGIC   = 0x324A5756; // 'VWJ2'
 const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 
@@ -136,7 +137,33 @@ bool deserializeChunk(Chunk& c, const uint8_t*& p, const uint8_t* end) {
 struct SetData {
     std::unordered_map<int, std::vector<uint8_t>> blobs; // localIdx -> chunk
     std::vector<SphereD> spheres;
+    // far-LOD proxy table (SET_FARLOD_TAG section): the dominant material of
+    // each stored chunk, so the distant view can overlay player edits from
+    // the save without decompressing the chunks. 512 entries, one per chunk
+    // slot; only meaningful for slots whose blob is present.
+    std::vector<uint8_t> proxies;
 };
+
+// dominant material of a serialized chunk (LIGHT wins, a sparse plant
+// sub-grid counts as empty) -- the far-LOD proxy of that chunk
+static uint8_t blobProxy(const std::vector<uint8_t>& blob) {
+    int counts[256]{}; int best = 0; size_t sub = CHUNK_CELLS;
+    for (int j = 0; j < CHUNK_CELLS; ++j) {
+        uint8_t m = blob[j];
+        if (m == MAT_SUBDIV) {
+            int local[256]{}; int representative = 0;
+            for (int k = 0; k < SUB_CELLS && sub < blob.size(); ++k) {
+                uint8_t sm = blob[sub++];
+                if (sm && ++local[sm] > local[representative]) representative = sm;
+            }
+            m = (uint8_t)representative;
+            if (m == MAT_PLANT && local[MAT_PLANT] < SUB_CELLS / 4) m = MAT_EMPTY;
+        }
+        if (m == MAT_LIGHT) return MAT_LIGHT;
+        if (m && ++counts[m] > counts[best]) best = m;
+    }
+    return (uint8_t)best;
+}
 
 bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out,const char* directory=nullptr) {
     char path[256];
@@ -180,6 +207,12 @@ bool readSetFile(int64_t sx, int64_t sy, int64_t sz, SetData& out,const char* di
                 fread(&s.mat, 4, 1, f) != 1) break;
             out.spheres.push_back(s);
         }
+    }
+    // optional trailing section (saves written before it lack it entirely)
+    uint32_t tag = 0;
+    if (fread(&tag, 4, 1, f) == 1 && tag == SET_FARLOD_TAG) {
+        out.proxies.resize(512);
+        if (fread(out.proxies.data(), 1, 512, f) != 512) out.proxies.clear();
     }
     fclose(f);
     return true;
@@ -233,6 +266,13 @@ bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
         fwrite(&s.x, 8, 1, f); fwrite(&s.y, 8, 1, f); fwrite(&s.z, 8, 1, f);
         fwrite(&s.r, 4, 1, f); fwrite(&s.mat, 4, 1, f);
     }
+    // the far-LOD proxy table: computed here so the distant view overlays
+    // this set's edits without decompressing the chunks ever again
+    uint32_t farlodTag = SET_FARLOD_TAG;
+    fwrite(&farlodTag, 4, 1, f);
+    uint8_t proxies[512] = {};
+    for (auto& kv : data.blobs) proxies[kv.first] = blobProxy(kv.second);
+    fwrite(proxies, 1, 512, f);
     bool complete=ferror(f)==0 && fflush(f)==0;
     if(fclose(f)!=0)complete=false;
     if(complete)complete=rename(temporary,path)==0;
@@ -611,22 +651,15 @@ void save_read_far_lod(FarLODData& grid,const std::string& directory) {
            sy*SET_CHUNKS>=grid.cy+grid.size||(sy+1)*SET_CHUNKS<=grid.cy ||
            sz*SET_CHUNKS>=grid.cz+grid.size||(sz+1)*SET_CHUNKS<=grid.cz)continue;
         SetData data;if(!readSetFile(sx,sy,sz,data,directory.c_str()))continue;
+        bool cached=data.proxies.size()==512;
         for(const auto& record:data.blobs) {
             int i=record.first;int64_t x=sx*SET_CHUNKS+i%8-grid.cx,y=sy*SET_CHUNKS+(i/8)%8-grid.cy,z=sz*SET_CHUNKS+i/64-grid.cz;
             if(x<0||y<0||z<0||x>=grid.size||y>=grid.size||z>=grid.size)continue;
-            const auto& blob=record.second;int counts[256]{};int best=0;size_t sub=CHUNK_CELLS;
-            for(int j=0;j<CHUNK_CELLS;++j) {
-                uint8_t m=blob[j];
-                if(m==MAT_SUBDIV) {
-                    int local[256]{};int representative=0;
-                    for(int k=0;k<SUB_CELLS&&sub<blob.size();++k){uint8_t sm=blob[sub++];if(sm && ++local[sm]>local[representative])representative=sm;}
-                    m=(uint8_t)representative;
-                    if(m==MAT_PLANT && local[MAT_PLANT]<SUB_CELLS/4)m=MAT_EMPTY;
-                }
-                if(m==MAT_LIGHT){best=MAT_LIGHT;break;}
-                if(m&&++counts[m]>counts[best])best=m;
-            }
-            grid.cells[((size_t)z*grid.size+y)*grid.size+x]=(uint8_t)best;
+            // the save carries each chunk's far-LOD proxy: the dominant
+            // material is read straight from the table instead of being
+            // recomputed from the (decompressed) chunk data
+            uint8_t best = cached ? data.proxies[i] : blobProxy(record.second);
+            grid.cells[((size_t)z*grid.size+y)*grid.size+x]=best;
             if(best)grid.includeY((int)y);
         }
     }

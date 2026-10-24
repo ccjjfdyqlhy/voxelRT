@@ -199,6 +199,12 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
                 if(w.lodStart>0 && dist>w.lodStart*2) {step=4;m=meta.lod4[(((cz&7)>>2)*2+((cy&7)>>2))*2+((cx&7)>>2)];}
                 else if(w.lodStart>0 && dist>w.lodStart) {step=2;m=meta.lod2[i2];}
                 else m=w.large[idx];
+                // the 4th level: the outer third of the window renders at
+                // whole-chunk steps (the same proxy the far grid uses past
+                // the window edge), so the gradient runs 1-2-4-8-far
+                if(step==4 && dist>(float)(fmaxf(w.cX,fmaxf(w.cY,w.cZ))*CHUNK)/3.f) {
+                    step=CHUNK;m=meta.lod8;
+                }
             }
         } else m=w.large[idx];
         // ---- medium handling (compiled out for rays travelling in air)
@@ -718,7 +724,14 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
     wp = f2(wp.x * warp, wp.y * warp);
     float3 wind = cloudWind(s.time, windSpeed);
     float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
-    float localCov = vnoise2(f2(pos.x * 0.2f + 0.15f, pos.y * 0.2f + 0.15f));
+    // the reference warps the sample position by a coarse noise field before
+    // the fbm -- without it the cirrus reads as smooth blobs instead of
+    // crisp filaments -- and its coverage mask lives at continent scale
+    // (position * 2e-3 with a 4e-5 base = 0.05 here), not at block scale
+    float2 warpN = f2(vnoise2(f2(pos.x * 0.04f + 9.1f, pos.y * 0.04f + 3.7f)) - 0.5f,
+                      vnoise2(f2(pos.x * 0.04f + 71.9f, pos.y * 0.04f + 47.3f)) - 0.5f);
+    pos = f2(pos.x + warpN.x * 5.f, pos.y + warpN.y * 5.f);
+    float localCov = vnoise2(f2(pos.x * 0.05f + 0.15f, pos.y * 0.05f + 0.15f));
 
     // golden-angle rotated FBM, 6 octaves
     const float GA = 6.2831853f / (1.61803398874f + 1.f);
@@ -844,26 +857,21 @@ __device__ float3 matAlbedoFlat(const WorldGPU& w, uint8_t m) {
     return f3(d.albedo.x, d.albedo.y, d.albedo.z);
 }
 
-// bilinear sample of a per-voxel texture (wrapping UVs); texId must be valid
+// nearest-neighbour sample of a per-voxel texture (wrapping UVs); texId must
+// be valid. The textures are pixel art: interpolation smeared every texel
+// into its neighbours and the surfaces lost their grain, so each face shows
+// the hard pixels of the source image.
 __device__ float3 sampleTexture(const WorldGPU& w, int texId, float2 uv) {
     int wpx = w.texSize[texId] & 0xffff;
     int hpx = (w.texSize[texId] >> 16) & 0xffff;
     int off = w.texOffset[texId];
     float u = uv.x - floorf(uv.x);
     float v = uv.y - floorf(uv.y);
-    float fx = u * (float)wpx - 0.5f;
-    float fy = v * (float)hpx - 0.5f;
-    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
-    float tx = fx - (float)x0, ty = fy - (float)y0;
     auto wrap = [](int c, int n) { int r = c % n; return r < 0 ? r + n : r; };
-    auto px = [&](int x, int y) {
-        int xx = wrap(x, wpx), yy = wrap(y, hpx);
-        uchar4 c = w.texData[off + yy * wpx + xx];
-        return f3((float)c.x, (float)c.y, (float)c.z) * (1.f / 255.f);
-    };
-    float3 a = px(x0, y0),       b = px(x0 + 1, y0);
-    float3 c = px(x0, y0 + 1),   d = px(x0 + 1, y0 + 1);
-    return lerp3(lerp3(a, b, tx), lerp3(c, d, tx), ty);
+    int x = wrap((int)floorf(u * (float)wpx), wpx);
+    int y = wrap((int)floorf(v * (float)hpx), hpx);
+    uchar4 c = w.texData[off + y * wpx + x];
+    return f3((float)c.x, (float)c.y, (float)c.z) * (1.f / 255.f);
 }
 
 // surface albedo: texture materials sample their colour map (per-face UV for

@@ -18,8 +18,13 @@ procedurally generated world and arbitrary-precision coordinates.
   (8–128 chunks = 64–1024 blocks) applies to all three axes, Y included.
   The near-world buffers are sized at runtime. A ring of chunk slots reuses
   the overlapping region when the window moves; only entering chunks upload.
-- **Distant chunk LOD**: fine voxels near the camera, 2/4-block proxies
-  farther into the near window, then one 8-block proxy per chunk outside it.
+- **Distant chunk LOD**: four levels inside the near window -- fine voxels,
+  then 2-, 4- and 8-block proxies by distance band -- and one 8-block proxy
+  per chunk in the far grid beyond it, so fidelity steps down smoothly with
+  distance. The far grid overlays player edits read straight from the save:
+  every set file carries a per-chunk proxy table (the dominant material,
+  written with the set), so edited chunks show their edits in the distance
+  without decompressing them.
   Coarse terrain is built asynchronously without allocating a full distant
   voxel window. Resident/saved set edits are overlaid at coarse resolution;
   caves, tiny standalone blocks and plants may be simplified or omitted.

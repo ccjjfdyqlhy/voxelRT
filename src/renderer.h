@@ -224,7 +224,10 @@ struct ChunkMeta {
     uint8_t lod4[8]{};
     uint8_t nonempty = 0;
     uint8_t uniform = 0;
-    uint8_t reserved[6]{};
+    uint8_t lod8 = 0;   // whole-chunk dominant material: the 4th LOD level
+                        // (the DDA renders the outer window shell at 8-unit
+                        // steps, matching the far grid beyond the window)
+    uint8_t reserved[5]{};
 };
 struct SphereBVHNode { float3 lo, hi; int first, count, next; };
 struct FarGridGPU {
