@@ -309,19 +309,37 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
     // skipped inside the fine window, so the 8-block proxies were drawn in
     // front of the fine geometry.
     const float3 fineMin=w.windowOrigin;
-    bool inNear=rayBox(ray,fineMin,fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK),nearA,nearB);
+    const float3 winBlocks=f3((float)(w.cX*CHUNK),(float)(w.cY*CHUNK),(float)(w.cZ*CHUNK));
+    bool inNear=rayBox(ray,fineMin,fineMin+winBlocks,nearA,nearB);
     int axis=-1;float t=a;
     for(int i=0;i<f.size*3+6 && t<=b;++i) {
-        if(inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
+        // With no streaming cells (cellReady == null, the settled case) the
+        // whole fine window is skipped with one jump. While RT3 cells are
+        // still building, the per-cell readiness check below decides.
+        if(!w.cellReady && inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
         float3 p=ray.o+ray.d*(t+1e-4f);
         float3 local=(p-f.origin)/(float)CHUNK;
         int x=(int)floorf(local.x),y=(int)floorf(local.y),z=(int)floorf(local.z);
         if((unsigned)x>=(unsigned)f.size||(unsigned)y>=(unsigned)f.size||(unsigned)z>=(unsigned)f.size)return false;
         uint8_t m=f.cells[((size_t)z*f.size+y)*f.size+x];
         float3 base=f.origin+f3(x*CHUNK,y*CHUNK,z*CHUNK);
+        // Streaming fill: a coarse cell inside the fine window whose fine
+        // cell has not been built yet is RENDERED instead of skipped, so the
+        // world streams in through the far proxies without holes.
+        bool skipReady=false;
+        if(w.cellReady) {
+            float3 wl=p-fineMin;
+            if(wl.x>=0.f&&wl.y>=0.f&&wl.z>=0.f&&wl.x<winBlocks.x&&wl.y<winBlocks.y&&wl.z<winBlocks.z) {
+                int rx=(w.cellReadyMod[0]+(int)(wl.x/CHUNK))/w.cellReadySpan;
+                int ry=(w.cellReadyMod[1]+(int)(wl.y/CHUNK))/w.cellReadySpan;
+                int rz=(w.cellReadyMod[2]+(int)(wl.z/CHUNK))/w.cellReadySpan;
+                size_t bit=((size_t)rz*w.cellReadyDim[1]+(size_t)ry)*w.cellReadyDim[0]+(size_t)rx;
+                skipReady=(w.cellReady[bit>>6]>>(bit&63))&1ull;
+            }
+        }
         // medium handling, same rule as the fine DDA (guarded so a ray in
-        // air only pays one comparison)
-        if(medium!=MAT_EMPTY) {
+        // air only pays one comparison); skipped cells keep the medium
+        if(!skipReady && medium!=MAT_EMPTY) {
             if(m==MAT_EMPTY) {
                 hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
                 hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
@@ -329,7 +347,7 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
             }
             if(m==medium) m=MAT_EMPTY;
         }
-        if(m) {
+        if(m&&!skipReady) {
             hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=m;
             hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
             hit.uv=faceUV(hit.pos,base,(float)CHUNK,hit.n);return true;
@@ -859,6 +877,78 @@ __device__ float3 albedoFor(const WorldGPU& w, uint8_t m, float2 uv) {
     return matAlbedoFlat(w, m);
 }
 
+// ------------------------------------------------- irradiance probe cache
+// One 2x2x2 probe grid per window chunk (probe i = (iz*2+iy)*2+ix, corners
+// at 4-block offsets). A probe stores the accumulated outgoing radiance of
+// the diffuse hits near it (sum RGB + sample weight): the STABLE part of the
+// lighting. The direct sun and the analytic sky ambient stay live -- the
+// CHANGING part. Converged probes replace most GI bounce paths, which is
+// what makes a settled view cost a fraction of a fresh one.
+constexpr float kProbeReadyWeight = 12.f;   // samples before a probe is trusted
+constexpr float kProbeMaxWeight   = 4096.f; // keep the float sums precise
+
+// window chunk slot + block-local coords of a window-local position
+__device__ inline bool probeLocate(const WorldGPU& w, float3 pos, int& slot,
+                                   int& lx, int& ly, int& lz) {
+    int bx = (int)floorf(pos.x), by = (int)floorf(pos.y), bz = (int)floorf(pos.z);
+    if ((unsigned)bx >= (unsigned)(w.cX * CHUNK) ||
+        (unsigned)by >= (unsigned)(w.cY * CHUNK) ||
+        (unsigned)bz >= (unsigned)(w.cZ * CHUNK)) return false;
+    int wx = (bx >> 3) + w.ringX, wy = (by >> 3) + w.ringY, wz = (bz >> 3) + w.ringZ;
+    if (wx >= w.cX) wx -= w.cX; if (wy >= w.cY) wy -= w.cY; if (wz >= w.cZ) wz -= w.cZ;
+    slot = (wz * w.cY + wy) * w.cX + wx;
+    lx = bx & 7; ly = by & 7; lz = bz & 7;
+    return true;
+}
+
+// device pointer of the nearest probe around a diffuse hit (null outside)
+__device__ inline float4* probePtr(const WorldGPU& w, float3 pos,
+                                   int& lx, int& ly, int& lz) {
+    int slot;
+    if (!probeLocate(w, pos, slot, lx, ly, lz)) return nullptr;
+    return const_cast<float4*>(w.probes) + (size_t)slot * 8 +
+           ((lz >= 4 ? 4 : 0) + (ly >= 4 ? 2 : 0) + (lx >= 4 ? 1 : 0));
+}
+
+// trilinear-ish read of the 8 probes around a diffuse hit. Corners without
+// samples (open sky above a surface, say) are skipped and the tent weights
+// renormalised over the informed ones; the probe is trusted once 75% of the
+// interpolation weight is informed. The stored value is the mean downstream
+// radiance of fresh paths attributed to the probe -- sky tails and
+// multi-bounce light included -- so terminating on it is unbiased.
+__device__ inline bool probeGI(const WorldGPU& w, float3 pos, float3& out) {
+    int slot, lx, ly, lz;
+    if (!w.probes || !probeLocate(w, pos, slot, lx, ly, lz)) return false;
+    const float4* base = w.probes + (size_t)slot * 8;
+    float w0x = 1.f - (float)lx / 8.f, w1x = (float)lx / 8.f;
+    float w0y = 1.f - (float)ly / 8.f, w1y = (float)ly / 8.f;
+    float w0z = 1.f - (float)lz / 8.f, w1z = (float)lz / 8.f;
+    float informed = 0.f;
+    float3 acc = f3(0, 0, 0);
+    for (int i = 0; i < 8; ++i) {
+        int ix = i & 1, iy = (i >> 1) & 1, iz = (i >> 2) & 1;
+        float wt = (ix ? w1x : w0x) * (iy ? w1y : w0y) * (iz ? w1z : w0z);
+        float4 pr = base[i];
+        if (pr.w > 0.f) {
+            informed += wt;
+            acc = acc + f3(pr.x, pr.y, pr.z) * (wt / pr.w);
+        }
+    }
+    if (informed < 0.75f) return false;
+    out = acc * (1.f / informed);
+    return true;
+}
+
+// accumulate one fresh path's downstream radiance into a probe (atomic: many
+// threads converge on the same probe)
+__device__ inline void probeAdd(float4* pr, float3 radiance) {
+    if (!pr || pr->w >= kProbeMaxWeight) return;
+    atomicAdd(&pr->x, radiance.x);
+    atomicAdd(&pr->y, radiance.y);
+    atomicAdd(&pr->z, radiance.z);
+    atomicAdd(&pr->w, 1.f);
+}
+
 // ------------------------------------------------------------- path trace
 struct RenderOpts {
     int   bounces;      // max path depth (>= 1)
@@ -881,6 +971,17 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
     oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
     bool first = true, bouncedDiffuse=false;
+    // stable-light attribution: a fresh diffuse hit tags its probe; when the
+    // path finally ends, the radiance gathered since the tag (the bounce
+    // light the cache would have to reproduce) is added to that probe
+    float4* pendingProbe = nullptr;
+    float3 Lbase = f3(0, 0, 0);
+    auto flushProbe = [&]() {
+        if (pendingProbe) {
+            probeAdd(pendingProbe, L - Lbase);
+            pendingProbe = nullptr;
+        }
+    };
     // Water body tracking for Beer-Lambert absorption: a ray accumulates the
     // distance it travels inside water, and the extinction is applied once, on
     // the way out, over that whole distance. That is what makes shallow water
@@ -901,6 +1002,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 tail = waterTransmittance(d) * tail + waterInScatter(d) * sky.sunI;
             }
             L += T * tail;
+            flushProbe();
             break;
         }
         ray.d = sanitizeDir(ray.d);
@@ -921,6 +1023,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             }
             L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
+            flushProbe();
             break;
         }
         uint8_t m = hit.mat;
@@ -950,6 +1053,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         if (kind == MK_EMISSIVE) {
             L += T * f3(md.emission.x, md.emission.y, md.emission.z) *
                  md.emission.w;
+            flushProbe();
             break;
         }
 
@@ -1052,10 +1156,12 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // diffuse materials (quartz / stone / dirt / plant / textures)
         float3 albedo = albedoFor(w, m, hit.uv);
         float ndl = dot3(nl, sky.sunDir);
+        float3 direct = f3(0, 0, 0); // live direct sun, collected for the probe
         if (ndl > 0.f && sky.sunI > 0.01f) {
             if (!opts.shadows) {
                 // no shadow rays: unoccluded sun light everywhere
-                L += T * albedo * sky.sunCol * (ndl * sky.sunI);
+                direct = albedo * sky.sunCol * (ndl * sky.sunI);
+                L += T * direct;
             } else {
                 // Translucent shadow march. Glass and acrylic let the sun
                 // through with a flat tint; WATER attenuates the beam with
@@ -1083,7 +1189,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             sun = ts * Tr + waterInScatterFrom(Tr) * sky.sunCol *
                                   (sky.sunI * 0.2f);
                         }
-                        L += T * albedo * sky.sunCol * (ndl * sky.sunI) * sun;
+                        direct = albedo * sky.sunCol * (ndl * sky.sunI) * sun;
+                        L += T * direct;
                         break;
                     }
                     if (matKindOf(w, sh.mat) != MK_DIELECTRIC)
@@ -1128,17 +1235,37 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             amb = amb * (1.f - occ * 0.8f);
         }
         L += T * albedo * amb;
-        // GI off only dims the ambient term above; the path must keep going.
-        // Terminating here also removed every indirect contribution (bounce
-        // light, emissive spill and the specular/refraction chains that reach
-        // a diffuse surface first), which the UI/README promise to keep.
+        // ---- stable light vs changing light. The probe cache holds the
+        // indirect (bounce) light of this neighbourhood: converged probes
+        // terminate most paths right here. The direct sun and the analytic
+        // sky ambient above were computed live, so the changing part of the
+        // lighting never goes through the cache.
+        if (opts.gi && w.probes) {
+            float3 cached;
+            if (probeGI(w, hit.pos, cached) && rnd(seed) >= 0.0625f) {
+                L += T * cached; // the stable light, loaded from the cache
+                flushProbe();    // an earlier fresh hit still gets its due
+                break;
+            }
+            // fresh path: keep the real continuation and attribute its
+            // downstream radiance to this hit's probe (1/16 of the hits in
+            // converged areas, all of them while the probe is forming)
+            int plx, ply, plz;
+            pendingProbe = probePtr(w, hit.pos, plx, ply, plz);
+            Lbase = L;
+        }
+        // GI off only dims the ambient term above; the fresh path must keep
+        // going. Terminating here also removed every indirect contribution
+        // (bounce light, emissive spill and the specular/refraction chains
+        // that reach a diffuse surface first), which the UI/README promise
+        // to keep -- the probe path above preserves them through the cache.
         T = T * albedo;
         bouncedDiffuse=true;
         ray.d = cosineDir(nl, seed);
         ray.o = hit.pos + nl * 1e-4f;
         if (b >= 2) {
             float p = fmaxf(T.x, fmaxf(T.y, T.z));
-            if (p <= 0.f || rnd(seed) > p) break;
+            if (p <= 0.f || rnd(seed) > p) { flushProbe(); break; }
             T = T * (1.f / p);
         }
     }

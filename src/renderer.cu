@@ -225,7 +225,12 @@ struct DevCtx {
     FarGridGPU far;
     int ringX=0,ringY=0,ringZ=0;
     float lodStart=0;
+    float4*   probes = nullptr;        // irradiance probe cache (WorldGPU)
+    size_t    probeCap = 0;            // window chunks the buffer holds
     MaterialGPU* mats = nullptr;      // 256-entry material table (materials.h)
+    cudaEvent_t mirrorReady = nullptr; // recorded after async mirror scatters:
+                                       // readers on OTHER streams (the RT3
+                                       // default-stream mesher) wait on it
     int       id = -1;             // CUDA device index
     // frame buffers: fb/depth are full-frame sized (absolute row indexing in
     // the kernels); the accum/feature buffers are tile-local
@@ -284,6 +289,7 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
     if(!d.stream)CUDA_CHECK(cudaStreamCreateWithFlags(&d.stream,cudaStreamNonBlocking));
     if(!d.done)CUDA_CHECK(cudaEventCreateWithFlags(&d.done,cudaEventDisableTiming));
     if(!d.uploaded)CUDA_CHECK(cudaEventCreateWithFlags(&d.uploaded,cudaEventDisableTiming));
+    if(!d.mirrorReady)CUDA_CHECK(cudaEventCreateWithFlags(&d.mirrorReady,cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc(&d.fb,    (size_t)w * h * sizeof(uchar4))); // full
     CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
     size_t tile = (size_t)w * d.tileH;                                // local
@@ -322,6 +328,12 @@ bool devAllocWorld(DevCtx& d) {
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
     CUDA_CHECK(cudaMalloc(&d.texOffset, (MAX_TEX + 1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d.texSize, MAX_TEX * sizeof(int)));
+    // irradiance probe cache: 2x2x2 float4 per window chunk (grows with the
+    // window in devGrowWorld, like the cell mirrors)
+    size_t probeChunks = INITIAL_WORLD_CELLS / CHUNK_CELLS;
+    CUDA_CHECK(cudaMalloc(&d.probes, probeChunks * 8 * sizeof(float4)));
+    d.probeCap = probeChunks;
+    CUDA_CHECK(cudaMemset(d.probes, 0, probeChunks * 8 * sizeof(float4)));
     // material table: 256 packed entries, indexed by material id
     if (!d.mats)
         CUDA_CHECK(cudaMalloc(&d.mats, 256 * sizeof(MaterialGPU)));
@@ -364,6 +376,20 @@ bool devGrowWorld(DevCtx& d, size_t cells) {
     cudaFree(d.large); cudaFree(d.subdiv);
     d.large = nl; d.subdiv = ns;
     d.worldCap = cells;
+    // the probe grid grows with the window (the mirror is zeroed: fresh
+    // probes start empty and accumulate online)
+    size_t probeChunks = cells / CHUNK_CELLS;
+    if (probeChunks > d.probeCap) {
+        float4* np = nullptr;
+        if (cudaMalloc(&np, probeChunks * 8 * sizeof(float4)) != cudaSuccess) {
+            cudaGetLastError();
+        } else {
+            cudaMemset(np, 0, probeChunks * 8 * sizeof(float4));
+            cudaFree(d.probes);
+            d.probes = np;
+            d.probeCap = probeChunks;
+        }
+    }
     return true;
 }
 
@@ -380,6 +406,7 @@ void devFreeWorld(DevCtx& d) {
     d.texData = nullptr; d.texOffset = nullptr; d.texSize = nullptr;
     d.texCount = 0; d.texDataCap = 0;
     cudaFree(d.mats); d.mats = nullptr;
+    cudaFree(d.probes); d.probes = nullptr; d.probeCap = 0;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -418,7 +445,8 @@ bool configureDevices() {
         if(g_devs[i].stream)cudaStreamDestroy(g_devs[i].stream);
         if(g_devs[i].done)cudaEventDestroy(g_devs[i].done);
         if(g_devs[i].uploaded)cudaEventDestroy(g_devs[i].uploaded);
-        g_devs[i].stream=nullptr;g_devs[i].done=g_devs[i].uploaded=nullptr;
+        if(g_devs[i].mirrorReady)cudaEventDestroy(g_devs[i].mirrorReady);
+        g_devs[i].stream=nullptr;g_devs[i].done=g_devs[i].uploaded=g_devs[i].mirrorReady=nullptr;
     }
     int eff = effectiveGpuMode(g_gpuMode);
     g_devs[0].id = (eff == 1) ? 1 : 0;
@@ -616,7 +644,8 @@ void rt_shutdown() {
         auto& d=g_devs[i];devFreeFrame(d);devFreeWorld(d);
         if(d.stream){cudaSetDevice(d.id);cudaStreamDestroy(d.stream);}
         if(d.done)cudaEventDestroy(d.done);if(d.uploaded)cudaEventDestroy(d.uploaded);
-        d.stream=nullptr;d.done=d.uploaded=nullptr;d.id=-1;
+        if(d.mirrorReady)cudaEventDestroy(d.mirrorReady);
+        d.stream=nullptr;d.done=d.uploaded=d.mirrorReady=nullptr;d.id=-1;
     }
     cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
     cudaFreeHost(g_chunkUpdates);cudaFreeHost(g_poolUpdates);g_chunkUpdates=nullptr;g_poolUpdates=nullptr;g_chunkUpdateCap=g_poolUpdateCap=0;
@@ -655,6 +684,7 @@ void rt_upload_meta(const ChunkMeta* meta,int count) {
 void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_t* sub,const ChunkMeta* meta,const int* slots,int ns,const uint8_t* pool) {
     if(!n&&!ns)return;
     auto checked=[](cudaError_t e){if(e!=cudaSuccess){fprintf(stderr,"update staging: %s\n",cudaGetErrorString(e));std::abort();}};
+    bool mirrorTouched=false;
     if(n>16) {
         if((size_t)n>g_chunkUpdateCap){cudaFreeHost(g_chunkUpdates);checked(cudaHostAlloc(&g_chunkUpdates,(size_t)n*sizeof(ChunkUpload),cudaHostAllocPortable));g_chunkUpdateCap=n;}
         for(int i=0;i<n;++i){auto& u=g_chunkUpdates[i];u.slot=chunks[i];u.meta=meta[u.slot];std::memcpy(u.cells,large+(size_t)u.slot*CHUNK_CELLS,CHUNK_CELLS);std::memcpy(u.subdiv,sub+(size_t)u.slot*CHUNK_CELLS,CHUNK_CELLS*sizeof(int32_t));}
@@ -668,6 +698,7 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
             if((size_t)n>d.chunkUpdateCap){cudaFree(d.chunkUpdates);checked(cudaMalloc(&d.chunkUpdates,(size_t)n*sizeof(ChunkUpload)));d.chunkUpdateCap=n;}
             checked(cudaMemcpyAsync(d.chunkUpdates,g_chunkUpdates,(size_t)n*sizeof(ChunkUpload),cudaMemcpyHostToDevice,d.stream));
             scatterChunks<<<n,128,0,d.stream>>>(d.chunkUpdates,n,d.large,d.subdiv,d.meta);
+            mirrorTouched=true;
         } else for(int i=0;i<n;){int first=chunks[i],last=first;while(++i<n&&chunks[i]==last+1)last=chunks[i];size_t offset=(size_t)first*CHUNK_CELLS,count=(size_t)(last-first+1)*CHUNK_CELLS;
             checked(cudaMemcpy(d.large+offset,large+offset,count,cudaMemcpyHostToDevice));
             checked(cudaMemcpy(d.subdiv+offset,sub+offset,count*sizeof(int32_t),cudaMemcpyHostToDevice));
@@ -677,9 +708,50 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
             if((size_t)ns>d.poolUpdateCap){cudaFree(d.poolUpdates);checked(cudaMalloc(&d.poolUpdates,(size_t)ns*sizeof(PoolUpload)));d.poolUpdateCap=ns;}
             checked(cudaMemcpyAsync(d.poolUpdates,g_poolUpdates,(size_t)ns*sizeof(PoolUpload),cudaMemcpyHostToDevice,d.stream));
             scatterPool<<<ns,128,0,d.stream>>>(d.poolUpdates,ns,d.subpool);
+            mirrorTouched=true;
         } else for(int i=0;i<ns;){int first=slots[i],last=first;while(++i<ns&&slots[i]==last+1)last=slots[i];size_t offset=(size_t)first*SUB_CELLS,count=(size_t)(last-first+1)*SUB_CELLS;
             checked(cudaMemcpy(d.subpool+offset,pool+offset,count,cudaMemcpyHostToDevice));}
+        if(mirrorTouched)
+            checked(cudaEventRecord(d.mirrorReady,d.stream));
     }
+}
+
+void rt_upload_probes(const float4* data, int chunkCount,
+                      const int* slots, int n) {
+    for(int dev=0;dev<g_ndev;++dev){auto& d=g_devs[dev];cudaSetDevice(d.id);
+        if((size_t)chunkCount>d.probeCap)continue;
+        if(!slots||n<=0){
+            cudaMemcpyAsync(d.probes,data,(size_t)chunkCount*8*sizeof(float4),
+                            cudaMemcpyHostToDevice,d.stream);
+        } else {
+            for(int i=0;i<n;++i){
+                int slot=slots[i];
+                if(slot<0||(size_t)slot>=d.probeCap)continue;
+                cudaMemcpyAsync(d.probes+(size_t)slot*8,data+(size_t)slot*8,
+                                8*sizeof(float4),cudaMemcpyHostToDevice,d.stream);
+            }
+        }
+        cudaEventRecord(d.mirrorReady,d.stream);
+    }
+}
+
+void rt_read_probes(float4* dst, int chunkCount) {
+    // the sums live on the device (the kernels atomicAdd into them); a
+    // window slide reads them back so probe progress survives the move
+    rt_wait();
+    auto& d=g_devs[0];cudaSetDevice(d.id);
+    if((size_t)chunkCount>d.probeCap){memset(dst,0,(size_t)chunkCount*8*sizeof(float4));return;}
+    cudaMemcpy(dst,d.probes,(size_t)chunkCount*8*sizeof(float4),cudaMemcpyDeviceToHost);
+}
+
+void rt_mirror_wait() {
+    // Readers of the device voxel mirror that do NOT run on the per-device
+    // upload stream (the RT3 mesher works on the legacy default stream,
+    // which does not synchronise with non-blocking streams) must call this
+    // first, or they mesh entering chunks before their data has landed --
+    // they would bake empty cells that stay invisible until re-dirtied.
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
+        if(d.mirrorReady)cudaStreamWaitEvent(0,d.mirrorReady,0);}
 }
 void rt_upload_far(const uint8_t* cells,int size,float3 origin,float distance,int minY,int maxY) {
     rt_wait();
@@ -779,6 +851,8 @@ WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;
     w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
     w.mats=d.mats;
+    static const bool noProbes=std::getenv("VOXELRT_NO_PROBES")!=nullptr;
+    w.probes=noProbes?nullptr:d.probes;
     w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
     w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
     w.cloudCenter=cam.pos;

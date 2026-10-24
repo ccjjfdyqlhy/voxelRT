@@ -185,6 +185,25 @@ target_compile_options(voxelshot PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
 )
 
+# window-slide equivalence probe: sliding the fine window must show the same
+# scene as building the destination window from scratch
+add_executable(slideprobe src/test_slide.cpp src/materials.cpp src/world.cpp src/terrain.cpp
+    src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_include_directories(slideprobe PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(slideprobe PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(slideprobe voxelrt_optix_ptx)
+target_compile_options(slideprobe PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME slide_equivalence COMMAND slideprobe 4 0
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(slide_equivalence PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
+add_test(NAME slide_equivalence_rt3 COMMAND slideprobe 4 2
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(slide_equivalence_rt3 PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
+    SKIP_RETURN_CODE 77)
+
 # GPU regression suite: uses synthetic worlds, never the player's saves.
 add_executable(voxelregress src/test_optimizations.cpp src/materials.cpp src/world.cpp src/terrain.cpp
     src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu

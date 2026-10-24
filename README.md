@@ -26,6 +26,29 @@ procedurally generated world and arbitrary-precision coordinates.
   Analytic spheres outside the fine window are not yet represented by LOD;
   collision and picking still use exact near-world data. Configure LOD start/radius
   under OPTIONS → GRAPHICS; set the far radius to 0 to disable it.
+- **Earth-like biome system**: temperature and humidity fields drive a
+  Whittaker-style classification - polar ice, tundra, taiga, temperate
+  grassland / forest / rainforest, desert, savanna, tropical seasonal forest
+  and rainforest, plus shorelines and altitude-driven mountains and peaks.
+  Every biome has its own surface materials (permafrost, moss, sandstone,
+  clay...) and its own trees.
+- **Trees**: oak, birch, spruce, jungle, acacia and palm grow per biome, and
+  the desert grows cacti. Species shapes differ (round oak crowns, conical
+  spruces, flat acacia discs, leaning palms with drooping fronds) and each
+  species has its own foliage material. A tree is anchored per column by
+  hash and stamped by every chunk it touches, so canopies cross chunk
+  borders seamlessly; the distant LOD grows tree proxies so forests stay
+  visible from far away.
+- **Stable-light cache** (Source-style, online): the indirect light of the
+  scene is cached per chunk in a 2x2x2 irradiance-probe grid keyed by
+  absolute chunk coordinates - the *stable* light. Converged probes let the
+  path tracer terminate most bounce paths (about 20% faster frames, and the
+  win grows the longer you stay); probes survive window slides, so returning
+  to an area restores its converged lighting instead of re-accumulating. The
+  *changing* light - direct sun with its shadow rays and the analytic sky
+  ambient - is always computed live; a significant daylight change or a
+  block edit invalidates the affected probes, and a low-rate fresh sampling
+  keeps the cache honest.
 - **Extensible material table**: every voxel's optical properties (colour,
   diffuse / metal / dielectric / emissive kind, IOR, frost, transmission
   tint, emission) and physical properties (solid, liquid, plant, natural

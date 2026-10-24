@@ -72,7 +72,19 @@ enum MatId : uint8_t {
     MAT_SAND    = 12, // light diffuse terrain surface
     MAT_SNOW    = 13, // white diffuse terrain surface
     MAT_WATER   = 14, // translucent blue dielectric (natural water)
-    MAT_COUNT
+    MAT_COUNT   = 15,
+    // ---- tree series (ids 230..238, see materials.cpp / materials.cfg):
+    // one trunk material plus per-species foliage, so every biome's trees
+    // read distinctly. MAT_SUBDIV (10) is the only other reserved id below.
+    MAT_WOOD          = 230,
+    MAT_LEAVES        = 231,
+    MAT_SPRUCE_LEAVES = 232,
+    MAT_BIRCH_WOOD    = 233,
+    MAT_BIRCH_LEAVES  = 234,
+    MAT_JUNGLE_LEAVES = 235,
+    MAT_ACACIA_LEAVES = 236,
+    MAT_PALM_LEAVES   = 237,
+    MAT_CACTUS        = 238,
 };
 
 // Texture materials: material ids reserved for per-voxel textures. Each id
@@ -80,12 +92,14 @@ enum MatId : uint8_t {
 // texture is a first-class material that flows through the existing uint8
 // storage (cells / sub-grids / spheres / journal) unchanged. Textures are
 // diffuse surfaces sampled via per-face UV (blocks) or spherical UV (spheres).
-// The range ends at 245: 246..255 is the natural series of the extensible
-// material table (materials.h / materials.cfg).
+// The range ends at 229: 230..239 is the tree series (wood + per-species
+// foliage) and 246..255 the natural series of the extensible material table
+// (materials.h / materials.cfg).
 static constexpr uint8_t MAT_TEX_BASE = 16;
-static constexpr uint8_t MAT_TEX_MAX  = 245; // last usable texture material id
-static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 230
-static constexpr uint8_t MAT_NAT_BASE = 246; // first natural-series material
+static constexpr uint8_t MAT_TEX_MAX  = 229; // last usable texture material id
+static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 214
+static constexpr uint8_t MAT_TREE_BASE = 230; // first tree-series material
+static constexpr uint8_t MAT_NAT_BASE = 246;  // first natural-series material
 
 HD inline bool matIsTexture(uint8_t m) { return m >= MAT_TEX_BASE && m <= MAT_TEX_MAX; }
 HD inline int  matTexId(uint8_t m)     { return (int)m - MAT_TEX_BASE; }
@@ -251,6 +265,23 @@ struct WorldGPU {
     int              texCount;
     // ---- material table (256 entries, device memory, indexed by material id)
     const MaterialGPU* mats = nullptr;
+    // ---- RT3 streaming readiness: one bit per acceleration cell, 1 = the
+    // fine geometry of that cell is built. While cells stream in after a
+    // window slide, traceFar keeps rendering the far-LOD proxies for the
+    // not-yet-built part of the fine window instead of leaving a hole.
+    // Null = every cell is built (the common, settled case: the shader then
+    // skips the whole fine window in the far grid with one box test).
+    const uint64_t* cellReady = nullptr;
+    int cellReadyMod[3] = {};   // windowOriginChunk mod span, per axis
+    int cellReadyDim[3] = {};   // cells per axis of the masked grid
+    int cellReadySpan = 0;      // window chunks per cell edge (kCellChunks)
+    // ---- irradiance probe cache (the stable-light cache): one 2x2x2 probe
+    // grid per window chunk, each probe float4 = accumulated indirect-light
+    // RGB sum + sample weight. The path tracer reads converged probes
+    // instead of tracing a fresh bounce and keeps refreshing them at a low
+    // rate; the DIRECT sun light and the analytic sky ambient stay live
+    // (the "changing light"). Null until the first upload.
+    const float4* probes = nullptr;
 };
 
 bool               rt_init(int w, int h);
@@ -275,6 +306,7 @@ bool rt_gl_active();
 uint64_t rt_frame_serial();
 bool               rt_resize(int w, int h); // reallocate frame buffers (render scale)
 void               rt_shutdown();
+void               rt_mirror_wait(); // order other streams against mirror uploads
 void               rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
                                    const uint8_t* subpool,
                                    int chunksX, int chunksY, int chunksZ,
@@ -285,6 +317,12 @@ void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                                    const int32_t* subdivIdx);
 void               rt_upload_pool_slot(int slot, const uint8_t* data);
 void               rt_upload_spheres(const SphereObj* s, int n);
+// irradiance probe cache: upload the whole window grid or just the given
+// window chunk slots; rt_read_probes pulls the GPU-accumulated sums back
+// (used to persist probe progress across a window slide)
+void               rt_upload_probes(const float4* data, int chunkCount,
+                                    const int* slots = nullptr, int n = 0);
+void               rt_read_probes(float4* dst, int chunkCount);
 void               rt_upload_textures(const unsigned char* data,
                                       const int* offset, const int* size,
                                       int count);

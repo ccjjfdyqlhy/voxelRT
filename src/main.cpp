@@ -506,6 +506,24 @@ void ensureGrabState() {
 }
 
 // ------------------------------------------------------------------ streaming
+// The stable-light probe cache is only valid for the daylight it was
+// accumulated under; a significant change re-accumulates it.
+static float daylightOf(float t) {
+    float a = t * 6.2831853f / 600.f;
+    float3 sd = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
+    float dl = clampf((sd.y + 0.08f) / 0.30f, 0.f, 1.f);
+    return dl * dl * (3.f - 2.f * dl);
+}
+static float g_probeDaylight = -1.f;
+static void probeDaylightTick(World& w, float dayTime) {
+    float dl = daylightOf(dayTime);
+    if (g_probeDaylight < 0.f) { g_probeDaylight = dl; return; }
+    if (fabsf(dl - g_probeDaylight) > 0.02f) {
+        g_probeDaylight = dl;
+        w.resetProbes();
+    }
+}
+
 // Re-center the render window when the player strays too far from its
 // center (all three axes). All coordinates shift by whole chunks, which is
 // exact in float.
@@ -526,9 +544,21 @@ void maybeRecenter(bool syncGPU) {
         pcz >= g_world.winCZ + mz &&
         pcz <  g_world.winCZ + g_world.winChunksZ - mz)
         return; // still comfortably inside
-    int64_t ncx = pcx - g_world.winChunksX / 2;
-    int64_t ncy = pcy - g_world.winChunksY / 2;
-    int64_t ncz = pcz - g_world.winChunksZ / 2;
+    // Re-center in steps of at most 2 chunks per axis: a slide's cost is
+    // proportional to the entering volume, so one big jump (up to a quarter
+    // of the window per axis after a long flight) stalls the frame while
+    // the same total work spread over a few frames is invisible. The next
+    // frames re-center again until the player is comfortably inside.
+    constexpr int64_t kMaxSlideChunks = 2;
+    auto step = [&](int64_t target, int64_t current) {
+        int64_t d = target - current;
+        if (d > kMaxSlideChunks) d = kMaxSlideChunks;
+        if (d < -kMaxSlideChunks) d = -kMaxSlideChunks;
+        return current + d;
+    };
+    int64_t ncx = step(pcx - g_world.winChunksX / 2, g_world.winCX);
+    int64_t ncy = step(pcy - g_world.winChunksY / 2, g_world.winCY);
+    int64_t ncz = step(pcz - g_world.winChunksZ / 2, g_world.winCZ);
     float sx = (float)((ncx - g_world.winCX) * CHUNK);
     float sy = (float)((ncy - g_world.winCY) * CHUNK);
     float sz = (float)((ncz - g_world.winCZ) * CHUNK);
@@ -2145,6 +2175,7 @@ int VOXELRT_MAIN() {
             g_dayTime += dt * g_cfg.timeSpeed;
             if (g_dayTime >= 600.0) g_dayTime -= 600.0;
             g_playSeconds += dt;
+            probeDaylightTick(g_world, g_dayTime);   // stable-light invalidation
 
             // incremental autosave every 3 s
             saveAccum += dt;
@@ -2152,6 +2183,7 @@ int VOXELRT_MAIN() {
         } else {
             // menu background clock (always alive, at least 4X)
             g_menuDayTime += dt * (g_cfg.timeSpeed > 0.01f ? g_cfg.timeSpeed : 4.0f);
+            probeDaylightTick(g_menuWorld, (float)g_menuDayTime);
             if (g_menuDayTime >= 600.0) g_menuDayTime -= 600.0;
         }
 

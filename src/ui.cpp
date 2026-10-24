@@ -227,7 +227,8 @@ void buildCatalog() {
     for (int i = 0; i < CATALOG_BUILTIN_N; ++i) g_catEntries.push_back(CATALOG_BUILTIN[i]);
     for (int i = 0; i < materialCount(); ++i) {
         const MaterialDef* d = materialAt(i);
-        if (!d || !d->natural || d->id < MAT_NAT_BASE) continue;
+        if (!d || !d->natural || d->id < MAT_TREE_BASE) continue;
+        if (d->id < 246 && d->id >= MAT_TREE_BASE + 9) continue; // gaps in the series
         std::string n = d->name;
         g_catEntries.push_back({ d->id, SHAPE_BLOCK, n, n + " BLOCK" });
     }

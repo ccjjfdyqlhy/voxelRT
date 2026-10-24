@@ -86,6 +86,9 @@ static void savedFarRegression() {
 }
 
 int main(int argc,char** argv) {
+    // the image comparisons require a stateless integrator: the online
+    // stable-light probe cache makes renders depend on their history
+    setenv("VOXELRT_NO_PROBES", "1", 1);
     int gpu=0;bool optix=false;
     for(int i=1;i<argc;++i){if(!strcmp(argv[i],"--dual"))gpu=2;if(!strcmp(argv[i],"--optix"))optix=true;}
     if(rt_gpu_count()<1 || (gpu==2&&rt_gpu_count()<2)){puts("SKIP: required CUDA devices unavailable");return 77;}

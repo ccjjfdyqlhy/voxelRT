@@ -40,6 +40,7 @@ inline float smoothstepf(float e0, float e1, float x) {
     float t = x < e0 ? 0.f : (x > e1 ? 1.f : (x - e0) / (e1 - e0));
     return t * t * (3.f - 2.f * t);
 }
+inline float clamp01f(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
 // double input: the lattice coordinate stays exact at any distance from the
 // origin (no precision seams a million blocks out)
@@ -94,8 +95,6 @@ float fbm3(double x, double y, double z, int oct,
     }
     return norm > 0.f ? sum / norm : 0.f;
 }
-
-inline float clamp01f(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
 // ridged multifractal: sharp crests from folded noise, the TerraForged
 // "ridge" module that builds mountain chains instead of round bumps
@@ -209,12 +208,20 @@ Shape blendedShape(int64_t bx, int64_t bz) {
 }
 
 // ------------------------------------------------------------------ biomes
+// Earth-like classification (a Whittaker diagram): temperature against
+// humidity picks the biome, altitude overrides. The same two fields also
+// drive the surface materials and the tree species of each biome.
 enum Biome {
-    BIOME_PLAINS = 0,
-    BIOME_FOREST,
-    BIOME_DESERT,
-    BIOME_SAVANNA,
-    BIOME_SNOW,
+    BIOME_ICE_SHEET = 0,  // polar ice: frozen ground, frozen sea
+    BIOME_TUNDRA,         // cold, dry: permafrost, no trees
+    BIOME_TAIGA,          // cold, humid: boreal coniferous forest (spruce)
+    BIOME_TEMPERATE_GRASSLAND,
+    BIOME_TEMPERATE_FOREST,      // oak + birch
+    BIOME_TEMPERATE_RAINFOREST,  // dense, mossy
+    BIOME_DESERT,                // hot, dry: sand + cactus
+    BIOME_SAVANNA,               // hot, seasonal: acacia
+    BIOME_TROPICAL_SEASONAL_FOREST,
+    BIOME_TROPICAL_RAINFOREST,   // tall jungle trees
     BIOME_BEACH,
     BIOME_MOUNTAIN,
     BIOME_PEAK,
@@ -234,17 +241,26 @@ Climate climateAt(int64_t bx, int64_t bz, float h) {
     if (h >= 80.f)      c.biome = BIOME_PEAK;
     else if (h >= 55.f) c.biome = BIOME_MOUNTAIN;
     else if (h <= 2.f)  c.biome = BIOME_BEACH;
-    else if (c.temp < 0.35f) c.biome = BIOME_SNOW;
-    else if (c.temp > 0.62f && c.hum < 0.40f) c.biome = BIOME_DESERT;
-    else if (c.temp > 0.55f && c.hum < 0.55f) c.biome = BIOME_SAVANNA;
-    else if (c.hum > 0.55f) c.biome = BIOME_FOREST;
-    else                    c.biome = BIOME_PLAINS;
+    else if (c.temp < 0.20f)
+        c.biome = c.hum > 0.50f ? BIOME_ICE_SHEET : BIOME_TUNDRA;
+    else if (c.temp < 0.36f)
+        c.biome = c.hum > 0.45f ? BIOME_TAIGA : BIOME_TUNDRA;
+    else if (c.temp < 0.62f)
+        c.biome = c.hum > 0.72f ? BIOME_TEMPERATE_RAINFOREST :
+                  c.hum > 0.42f ? BIOME_TEMPERATE_FOREST :
+                                  BIOME_TEMPERATE_GRASSLAND;
+    else
+        c.biome = c.hum < 0.20f ? BIOME_DESERT :
+                  c.hum < 0.46f ? BIOME_SAVANNA :
+                  c.hum < 0.70f ? BIOME_TROPICAL_SEASONAL_FOREST :
+                                  BIOME_TROPICAL_RAINFOREST;
     return c;
 }
 
 // -------------------------------------------------- materials of the table
-// The natural series is referenced by NAME, so materials.cfg decides which
-// voxel the terrain actually places (a removed material falls back).
+// The natural and tree series are referenced by NAME, so materials.cfg
+// decides which voxel the terrain actually places (a removed material falls
+// back to its built-in stand-in).
 uint8_t matOr(const char* name, uint8_t fallback) {
     uint8_t id = matIdByName(name);
     return id ? id : fallback;
@@ -253,6 +269,8 @@ uint8_t matOr(const char* name, uint8_t fallback) {
 struct NatMats {
     uint8_t gravel, clay, mud, sandstone, limestone, granite, basalt, moss,
             ice, permafrost;
+    uint8_t wood, leaves, spruceLeaves, birchWood, birchLeaves, jungleLeaves,
+            acaciaLeaves, palmLeaves, cactus;
 };
 
 NatMats natMats() {
@@ -267,6 +285,15 @@ NatMats natMats() {
         matOr("Moss",      MAT_GRASS),
         matOr("Ice",       MAT_SNOW),
         matOr("Permafrost", MAT_DIRT),
+        matOr("Wood",         MAT_DIRT),
+        matOr("Leaves",       MAT_PLANT),
+        matOr("SpruceLeaves", MAT_PLANT),
+        matOr("BirchWood",    MAT_WOOD),
+        matOr("BirchLeaves",  MAT_LEAVES),
+        matOr("JungleLeaves", MAT_LEAVES),
+        matOr("AcaciaLeaves", MAT_LEAVES),
+        matOr("PalmLeaves",   MAT_LEAVES),
+        matOr("Cactus",       MAT_LEAVES),
     };
     return m;
 }
@@ -302,10 +329,17 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
             }
             if (depth <= 3) return MAT_SAND;
             break;
-        case BIOME_SNOW:
+        case BIOME_ICE_SHEET:
             if (depth <= 1) return MAT_SNOW;
+            if (depth <= 5) return strat > 0.70f ? M.ice : M.permafrost;
+            break;
+        case BIOME_TUNDRA:
+            if (depth == 0) return c.temp < 0.28f ? MAT_SNOW : M.permafrost;
             if (depth <= 4) return M.permafrost;
-            if (depth <= 6 && strat > 0.72f) return M.ice; // frozen ground
+            break;
+        case BIOME_TAIGA:
+            if (depth == 0) return strat > 0.80f ? M.permafrost : MAT_GRASS;
+            if (depth <= 3) return MAT_DIRT;
             break;
         case BIOME_MOUNTAIN:
             if (depth == 0) {
@@ -326,10 +360,22 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
             }
             if (depth <= 5) return h > 100.f ? M.basalt : M.granite;
             break;
-        default:
+        case BIOME_TEMPERATE_RAINFOREST:
+            if (depth == 0) return strat > 0.42f ? M.moss : MAT_GRASS;
+            if (depth <= 3) return MAT_DIRT;
+            break;
+        case BIOME_TROPICAL_RAINFOREST:
             if (depth == 0) {
-                // forest floors grow moss in the wettest parts
-                if (c.biome == BIOME_FOREST && c.hum > 0.62f && strat > 0.58f)
+                if (strat > 0.70f) return M.mud;
+                return strat > 0.40f ? M.moss : MAT_GRASS;
+            }
+            if (depth <= 3) return strat > 0.75f ? M.clay : MAT_DIRT;
+            break;
+        default: // grassland / forest / savanna / tropical seasonal
+            if (depth == 0) {
+                // the temperate forest floor grows moss in the wettest parts
+                if (c.biome == BIOME_TEMPERATE_FOREST && c.hum > 0.62f &&
+                    strat > 0.58f)
                     return M.moss;
                 return MAT_GRASS;
             }
@@ -346,6 +392,235 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
         return MAT_STONE;
     }
     return MAT_STONE;
+}
+
+// ------------------------------------------------------------------ trees
+// One species per biome family; the trunk and the foliage are separate
+// materials of the tree series, so each biome's trees read distinctly.
+enum TreeSpecies {
+    TREE_OAK, TREE_BIRCH, TREE_SPRUCE, TREE_JUNGLE, TREE_ACACIA, TREE_PALM,
+    TREE_CACTUS, TREE_NONE,
+};
+
+struct TreePlan {
+    int   species;
+    int   height;    // trunk blocks
+    uint64_t seed;
+};
+
+// Does this column anchor a tree? `roll` (one hash in [0,1)) decides against
+// the biome's density; the variant roll shapes height. Density is per
+// column, so forests form from pure chance and never tile.
+TreePlan treeForBiome(const Climate& c, float roll, float variant) {
+    TreePlan t{TREE_NONE, 0, 0};
+    float r = roll;
+    auto pick = [&](float chance, int species, int hMin, int hVar) {
+        if (r < chance) {
+            t.species = species;
+            t.height = hMin + (int)(variant * (float)(hVar + 1));
+            if (t.height < hMin) t.height = hMin;
+        }
+        r -= chance; // the remaining roll feeds the next candidate
+    };
+    switch (c.biome) {
+        case BIOME_TAIGA:
+            pick(0.050f, TREE_SPRUCE, 6, 3);
+            break;
+        case BIOME_TEMPERATE_FOREST:
+            pick(0.020f, TREE_BIRCH, 5, 2);
+            pick(0.045f, TREE_OAK, 4, 2);
+            break;
+        case BIOME_TEMPERATE_RAINFOREST:
+            pick(0.030f, TREE_BIRCH, 5, 2);
+            pick(0.080f, TREE_OAK, 5, 3);
+            break;
+        case BIOME_TEMPERATE_GRASSLAND:
+            pick(0.003f, TREE_OAK, 4, 2);
+            break;
+        case BIOME_SAVANNA:
+            pick(0.014f, TREE_ACACIA, 4, 2);
+            break;
+        case BIOME_TROPICAL_SEASONAL_FOREST:
+            pick(0.012f, TREE_ACACIA, 4, 2);
+            pick(0.050f, TREE_OAK, 5, 3);
+            break;
+        case BIOME_TROPICAL_RAINFOREST:
+            pick(0.020f, TREE_OAK, 5, 3);
+            pick(0.090f, TREE_JUNGLE, 7, 4);
+            break;
+        case BIOME_BEACH:
+            pick(0.006f, TREE_PALM, 5, 2);
+            break;
+        case BIOME_DESERT:
+            pick(0.008f, TREE_CACTUS, 2, 1);
+            break;
+        case BIOME_MOUNTAIN:
+            if (c.temp > 0.30f) pick(0.008f, TREE_SPRUCE, 5, 3);
+            break;
+        default:
+            break; // tundra, ice, peak: too hostile for trees
+    }
+    return t;
+}
+
+// Write one tree block if it lands inside this chunk. Canopy cells only
+// fill air; the trunk may claim the surface cell it roots in.
+struct TreeStamp {
+    Chunk* ch;
+    int64_t c0x, c0y, c0z;
+    int trunkWrites = 0;
+    void put(int64_t wx, int64_t wy, int64_t wz, uint8_t m, bool trunk) {
+        int64_t lx = wx - c0x, ly = wy - c0y, lz = wz - c0z;
+        if (lx < 0 || ly < 0 || lz < 0 ||
+            lx >= CHUNK || ly >= CHUNK || lz >= CHUNK)
+            return;
+        int idx = (int)((lz * CHUNK + ly) * CHUNK + lx);
+        if (ch->cells[idx] == MAT_SUBDIV) {
+            if (!trunk) return;               // canopy grows around sub-grids
+            ch->freeSlot(ch->subdiv[idx]);    // the trunk claims the cell
+            ch->subdiv[idx] = -1;
+        } else if (ch->cells[idx] != MAT_EMPTY)
+            return;                            // terrain wins, tree yields
+        ch->cells[idx] = m;
+        if (trunk) ++trunkWrites;
+    }
+};
+
+// canopy radius helpers keep the species shapes readable
+inline int oakRadius(int dy) { // dy relative to the tree top
+    if (dy >= 1) return 1;
+    if (dy == 0 || dy == -1) return 2;
+    return 1; // dy == -2
+}
+
+void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
+               int64_t ax, int64_t ay, int64_t az, const TreePlan& t) {
+    const NatMats M = natMats();
+    TreeStamp st{&ch, c0x, c0y, c0z};
+    const uint64_t s = t.seed;
+
+    switch (t.species) {
+        case TREE_OAK: {
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.wood, true);
+            int top = ay + t.height;
+            for (int dy = -2; dy <= 1; ++dy) {
+                int r = oakRadius(dy);
+                for (int dx = -r; dx <= r; ++dx)
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (dx == 0 && dz == 0 && dy < 1) continue; // trunk
+                        int d2 = dx * dx + dz * dz;
+                        if (d2 > r * r + 1) continue;
+                        // break the corners of the wide layers by hash
+                        if (r == 2 && abs(dx) == 2 && abs(dz) == 2 &&
+                            hashf3(ax + dx, top + dy, az + dz) < 0.5f)
+                            continue;
+                        st.put(ax + dx, top + dy, az + dz, M.leaves, false);
+                    }
+            }
+            break;
+        }
+        case TREE_BIRCH: {
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.birchWood, true);
+            int top = ay + t.height;
+            for (int dy = -2; dy <= 1; ++dy) {
+                int r = dy == 0 ? 2 : 1;
+                for (int dx = -r; dx <= r; ++dx)
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (dx == 0 && dz == 0 && dy < 1) continue;
+                        if (dx * dx + dz * dz > r * r + 1) continue;
+                        st.put(ax + dx, top + dy, az + dz, M.birchLeaves, false);
+                    }
+            }
+            break;
+        }
+        case TREE_SPRUCE: {
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.wood, true);
+            int top = ay + t.height;
+            st.put(ax, top + 1, az, M.spruceLeaves, false); // the tip
+            for (int dy = 0; dy >= -t.height + 2; --dy) {
+                int ring = t.height + dy;   // widen downwards
+                int r = (ring % 2 == 0) ? 1 : 2;
+                if (ring < 2) r = 1;
+                for (int dx = -r; dx <= r; ++dx)
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (dx == 0 && dz == 0) continue;
+                        if (abs(dx) == r && abs(dz) == r && r == 2) continue;
+                        st.put(ax + dx, top + dy, az + dz, M.spruceLeaves, false);
+                    }
+            }
+            break;
+        }
+        case TREE_JUNGLE: {
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.wood, true);
+            int top = ay + t.height;
+            for (int dy = -2; dy <= 0; ++dy) {
+                int r = dy == 0 ? 3 : 2;
+                for (int dx = -r; dx <= r; ++dx)
+                    for (int dz = -r; dz <= r; ++dz) {
+                        if (dx == 0 && dz == 0 && dy < 1) continue;
+                        int d2 = dx * dx + dz * dz;
+                        if (d2 > r * r + 2) continue;
+                        if (r == 3 && abs(dx) == 3 && abs(dz) == 3) continue;
+                        st.put(ax + dx, top + dy, az + dz, M.jungleLeaves, false);
+                    }
+            }
+            st.put(ax, top + 1, az, M.jungleLeaves, false);
+            break;
+        }
+        case TREE_ACACIA: {
+            // a short trunk and a flat, wide crown
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.wood, true);
+            int top = ay + t.height;
+            for (int dx = -3; dx <= 3; ++dx)
+                for (int dz = -3; dz <= 3; ++dz) {
+                    int d2 = dx * dx + dz * dz;
+                    if (d2 > 10) continue;
+                    if (d2 > 5 && hashf3(ax + dx, top, az + dz) < 0.4f) continue;
+                    st.put(ax + dx, top, az + dz, M.acaciaLeaves, false);
+                }
+            for (int dx = -1; dx <= 1; ++dx)
+                for (int dz = -1; dz <= 1; ++dz)
+                    if (dx * dx + dz * dz <= 2)
+                        st.put(ax + dx, top + 1, az + dz, M.acaciaLeaves, false);
+            break;
+        }
+        case TREE_PALM: {
+            // a trunk that leans, and four drooping fronds
+            int drift = (int)(s % 3) - 1;
+            int driftZ = (int)((s >> 8) % 3) - 1;
+            int px = ax, pz = az;
+            for (int i = 1; i <= t.height; ++i) {
+                if (i % 2 == 0) { px = ax + drift * (i / 2); pz = az + driftZ * (i / 2); }
+                st.put(px, ay + i, pz, M.wood, true);
+            }
+            int topY = ay + t.height;
+            st.put(px, topY + 1, pz, M.palmLeaves, false);
+            const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+            for (auto& d : dirs)
+                for (int k = 1; k <= 3; ++k)
+                    st.put(px + d[0] * k, topY + (k == 3 ? 0 : 1), pz + d[1] * k,
+                           M.palmLeaves, false);
+            break;
+        }
+        case TREE_CACTUS: {
+            for (int i = 1; i <= t.height; ++i)
+                st.put(ax, ay + i, az, M.cactus, true);
+            // an occasional arm
+            if (s % 3 == 0 && t.height >= 2) {
+                int armDir = (int)((s >> 4) % 2) ? 1 : -1;
+                st.put(ax + armDir, ay + t.height - 1, az, M.cactus, true);
+                st.put(ax + armDir, ay + t.height, az, M.cactus, true);
+            }
+            break;
+        }
+        default:
+            break;
+    }
 }
 
 // ------------------------------------------------------------------ chunk
@@ -374,7 +649,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
             float flat = flatMask(ax, az);
             int   topSolid = (int)floorf(h) - 1;   // highest solid block Y
             int   topAir   = (int)floorf(h);       // first empty Y
-            Climate c = flat >= 0.5f ? Climate{BIOME_PLAINS, 0.5f, 0.5f}
+            Climate c = flat >= 0.5f ? Climate{BIOME_TEMPERATE_GRASSLAND, 0.5f, 0.5f}
                                      : climateAt(ax, az, h);
 
             for (int ly = 0; ly < CHUNK; ++ly) {
@@ -416,12 +691,13 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 
             // Ocean / lake / river water: fill the air column above the sea
             // floor up to the water surface. The flat spawn zone stays dry.
-            // In the cold biome the surface freezes: shallow water turns to
-            // ice entirely, deep water keeps a floating ice sheet.
+            // Cold biomes freeze: shallow water turns to ice entirely, deep
+            // water keeps a floating ice sheet.
             if (flat < 0.5f && SEA_LEVEL > topSolid + 1) {
                 int64_t waterTop = SEA_LEVEL - 1;
                 int colDepth = (int)(waterTop - topSolid);
-                bool freeze = c.biome == BIOME_SNOW;
+                bool freeze = c.biome == BIOME_ICE_SHEET ||
+                              c.biome == BIOME_TUNDRA;
                 for (int ly = 0; ly < CHUNK; ++ly) {
                     int64_t ay = c0y + ly;
                     if (ay <= topSolid || ay > waterTop) continue;
@@ -447,12 +723,19 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                                              : natMats().gravel;
             }
 
-            // Deterministic small plants on suitable surfaces (grass/savanna/
-            // forest; denser in forests, absent in desert/snow/mountains).
+            // Deterministic small plants on suitable surfaces (denser in the
+            // rainforests and the taiga, absent on ice and in the desert).
             float plantChance = 0.f;
-            if (c.biome == BIOME_FOREST) plantChance = 0.22f;
-            else if (c.biome == BIOME_PLAINS) plantChance = 0.12f;
-            else if (c.biome == BIOME_SAVANNA) plantChance = 0.08f;
+            switch (c.biome) {
+                case BIOME_TROPICAL_RAINFOREST:     plantChance = 0.30f; break;
+                case BIOME_TEMPERATE_RAINFOREST:    plantChance = 0.24f; break;
+                case BIOME_TAIGA:                   plantChance = 0.16f; break;
+                case BIOME_TROPICAL_SEASONAL_FOREST: plantChance = 0.14f; break;
+                case BIOME_TEMPERATE_FOREST:        plantChance = 0.16f; break;
+                case BIOME_TEMPERATE_GRASSLAND:     plantChance = 0.12f; break;
+                case BIOME_SAVANNA:                 plantChance = 0.10f; break;
+                default: break;
+            }
             if (flat < 0.5f && plantChance > 0.f &&
                 topAir >= SEA_LEVEL &&
                 topAir >= c0y && topAir < c0y + CHUNK &&
@@ -468,6 +751,46 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                 }
             }
         }
+
+    // ---- trees. The anchor of a tree is decided per COLUMN by hash, and a
+    // tree reaches across chunk borders, so every chunk re-derives the
+    // anchors in a margin around itself and stamps only the blocks that
+    // land inside it. Trees root up to MAX_TREE_H below the chunk's top and
+    // can reach into it from the neighbouring chunks.
+    constexpr int TREE_MARGIN = 3;
+    constexpr int MAX_TREE_H = 11;
+    for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
+        for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz) {
+            int64_t ax = c0x + lx, az = c0z + lz;
+            if (flatMask(ax, az) > 0.5f) continue;   // the spawn zone stays bare
+            float roll = hashf2(ax * 17 + 3, az * 29 + 1);
+            // cheap pre-filter: no biome's cumulative tree density exceeds it
+            if (roll >= 0.12f) continue;
+
+            Shape s = blendedShape(ax, az);
+            int topSolid = (int)floorf(s.h) - 1;
+            if ((int)floorf(s.h) <= SEA_LEVEL) continue;   // dry land only
+            Climate c = climateAt(ax, az, s.h);
+            TreePlan t = treeForBiome(c, roll,
+                                      hashf2(ax * 7 + 13, az * 11 + 5));
+            if (t.species == TREE_NONE) continue;
+
+            // no trees on cliffs: the roots would dangle
+            float hN = blendedShape(ax + 2, az).h;
+            float hS = blendedShape(ax - 2, az).h;
+            float hE = blendedShape(ax, az + 2).h;
+            float hW = blendedShape(ax, az - 2).h;
+            float slope = fmaxf(fmaxf(fabsf(s.h - hN), fabsf(s.h - hS)),
+                                fmaxf(fabsf(s.h - hE), fabsf(s.h - hW)));
+            if (slope > 1.2f) continue;
+
+            // does the tree's Y span reach into this chunk?
+            int64_t y0 = topSolid + 1, y1 = topSolid + 1 + t.height + 2;
+            if (y1 < c0y || y0 >= c0y + CHUNK) continue;
+
+            t.seed = (uint32_t)(ihash2(ax * 31 + 7, az * 13 + 3) >> 32);
+            stampTree(ch, c0x, c0y, c0z, ax, topSolid, az, t);
+        }
 }
 
 } // namespace
@@ -480,13 +803,40 @@ void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& 
     float flat = flatMask(bx, bz);
     Shape s = flat >= 0.5f ? Shape{1.f, 0.f, 0.f} : terrainShape(bx, bz);
     top = (int)floorf(s.h) - 1;
-    Climate c = flat >= 0.5f ? Climate{BIOME_PLAINS, 0.5f, 0.5f}
+    Climate c = flat >= 0.5f ? Climate{BIOME_TEMPERATE_GRASSLAND, 0.5f, 0.5f}
                              : climateAt(bx, bz, s.h);
-    if (s.river > 0.5f) surface = natMats().gravel;
-    else if (c.biome == BIOME_DESERT || c.biome == BIOME_BEACH) surface = MAT_SAND;
-    else if (c.biome == BIOME_SNOW) surface = MAT_SNOW;
-    else if (c.biome == BIOME_MOUNTAIN || c.biome == BIOME_PEAK)
-        surface = c.biome == BIOME_PEAK ? MAT_SNOW : MAT_STONE;
-    else surface = MAT_GRASS;
+    const NatMats M = natMats();
+    if (s.river > 0.5f) surface = M.gravel;
+    else switch (c.biome) {
+        case BIOME_DESERT: surface = MAT_SAND; break;
+        case BIOME_BEACH:  surface = MAT_SAND; break;
+        case BIOME_ICE_SHEET:
+        case BIOME_TUNDRA:
+        case BIOME_PEAK:   surface = MAT_SNOW; break;
+        case BIOME_MOUNTAIN: surface = MAT_STONE; break;
+        case BIOME_TAIGA:  surface = MAT_GRASS; break;
+        case BIOME_TEMPERATE_RAINFOREST:
+        case BIOME_TROPICAL_RAINFOREST: surface = M.moss; break;
+        default:           surface = MAT_GRASS; break;
+    }
+    // distant trees: the coarse proxy column grows to the canopy top so the
+    // forests stay visible from far away
+    if (flat <= 0.5f && (int)floorf(s.h) > SEA_LEVEL) {
+        float roll = hashf2(bx * 17 + 3, bz * 29 + 1);
+        if (roll < 0.10f) {
+            Climate cc = c;
+            TreePlan t = treeForBiome(cc, roll, hashf2(bx * 7 + 13, bz * 11 + 5));
+            if (t.species != TREE_NONE) {
+                int topSolid = (int)floorf(s.h) - 1;
+                top = topSolid + 1 + t.height;
+                surface = t.species == TREE_SPRUCE ? M.spruceLeaves :
+                          t.species == TREE_BIRCH ? M.birchLeaves :
+                          t.species == TREE_JUNGLE ? M.jungleLeaves :
+                          t.species == TREE_ACACIA ? M.acaciaLeaves :
+                          t.species == TREE_PALM ? M.palmLeaves :
+                          t.species == TREE_CACTUS ? M.cactus : M.leaves;
+            }
+        }
+    }
     water = flat < 0.5f && top < SEA_LEVEL - 1;
 }
