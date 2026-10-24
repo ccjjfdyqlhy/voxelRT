@@ -220,6 +220,8 @@ const CatEntry CATALOG_BUILTIN[] = {
 };
 const int CATALOG_BUILTIN_N = sizeof(CATALOG_BUILTIN) / sizeof(CATALOG_BUILTIN[0]);
 
+void catRefilter(); // defined with the catalog layout below
+
 // the natural series of the material table (materials.cfg) contributes one
 // block item per material; built-in naturals are already listed above
 void buildCatalog() {
@@ -239,6 +241,7 @@ void buildCatalog() {
         g_catEntries.push_back({ tex_mat(i), SHAPE_BLOCK,  n,           n + " TEXTURE" });
         g_catEntries.push_back({ tex_mat(i), SHAPE_SPHERE, n + " Ball", n + " TEXTURE SPHERE" });
     }
+    catRefilter();
 }
 
 int catalogN() { return (int)g_catEntries.size(); }
@@ -294,27 +297,67 @@ int hotbarX() { return (g_winW - hotbarW()) / 2; }
 int hotbarY() { return 24; }
 void slotRect(int i, int& x, int& y) { x = hotbarX() + i * (SLOT + SGAP); y = hotbarY(); }
 
-constexpr int CELL_W = 104, CELL_H = 76, COLS = 6, PAD = 16, HEADER = 40, FOOTER = 30;
-int g_catScroll = 0;   // catalog scroll offset (in rows)
-int catRows() { return (catalogN() + COLS - 1) / COLS; }
+// The catalog is a compact, scrollable grid with category tabs. Entries are
+// filtered by tab; the grid indexes the FILTERED list.
+constexpr int CELL_W = 72, CELL_H = 58, COLS = 9, PAD = 14, HEADER = 36, FOOTER = 26;
+constexpr int TAB_H = 24;
+enum CatTab { CT_ALL = 0, CT_BLOCKS, CT_NATURAL, CT_TREES, CT_TEXTURES, CT_SPHERES, CT_COUNT };
+const char* catTabName(int t) {
+    switch (t) {
+        case CT_ALL:      return "ALL";
+        case CT_BLOCKS:   return "BLOCKS";
+        case CT_NATURAL:  return "NATURAL";
+        case CT_TREES:    return "TREES";
+        case CT_TEXTURES: return "TEXTURES";
+        case CT_SPHERES:  return "SPHERES";
+    }
+    return "?";
+}
+int g_catTab = CT_ALL;
+std::vector<int> g_catFiltered;   // indexes into g_catEntries, built by catRefilter
+int g_catScroll = 0;              // scroll offset (in rows, of the filtered grid)
+
+int catTabOf(const CatEntry& e) {
+    if (e.shape == SHAPE_SPHERE) return CT_SPHERES;
+    if (e.mat >= MAT_TEX_BASE && e.mat <= MAT_TEX_MAX) return CT_TEXTURES;
+    if (e.mat >= MAT_TREE_BASE && e.mat < MAT_NAT_BASE) return CT_TREES;
+    if (e.mat >= MAT_NAT_BASE) return CT_NATURAL;
+    return CT_BLOCKS;
+}
+void catRefilter() {
+    g_catFiltered.clear();
+    for (int i = 0; i < (int)g_catEntries.size(); ++i)
+        if (g_catTab == CT_ALL || catTabOf(g_catEntries[i]) == g_catTab)
+            g_catFiltered.push_back(i);
+    g_catScroll = 0;
+}
+int catN() { return (int)g_catFiltered.size(); }
+int catRows() { return (catN() + COLS - 1) / COLS; }
 int catVisibleRows() {
     int total = catRows();
-    int maxVisible = (g_winH - PAD * 2 - HEADER - FOOTER) / CELL_H;
+    int maxVisible = (g_winH - PAD * 2 - HEADER - FOOTER - TAB_H) / CELL_H;
     if (maxVisible < 1) maxVisible = 1;
     return total < maxVisible ? total : maxVisible;
 }
 int catMaxScroll() { int m = catRows() - catVisibleRows(); return m < 0 ? 0 : m; }
 int panelW()  { return PAD * 2 + COLS * CELL_W; }
-int panelH()  { return PAD + HEADER + catVisibleRows() * CELL_H + FOOTER + PAD; }
+int panelH()  { return PAD + HEADER + catVisibleRows() * CELL_H + FOOTER + TAB_H + PAD; }
 int panelX()  { return (g_winW - panelW()) / 2; }
 int panelY()  { return (g_winH - panelH()) / 2; }
-// returns false when the cell is scrolled out of view
+int catTabRect(int t, int& x, int& y, int& w) {
+    w = (panelW() - PAD * 2 - (CT_COUNT - 1) * 6) / CT_COUNT;
+    x = panelX() + PAD + t * (w + 6);
+    y = panelY() + PAD + FOOTER;
+    return w;
+}
+// returns false when the cell is scrolled out of view (i indexes the
+// FILTERED list)
 bool cellRect(int i, int& x, int& y) {
     int col = i % COLS, row = i / COLS;
     int vrow = row - g_catScroll;
     if (vrow < 0 || vrow >= catVisibleRows()) return false;
     x = panelX() + PAD + col * CELL_W;
-    y = panelY() + PAD + FOOTER + (catVisibleRows() - 1 - vrow) * CELL_H;
+    y = panelY() + PAD + FOOTER + TAB_H + (catVisibleRows() - 1 - vrow) * CELL_H;
     return true;
 }
 bool inRect(int px, int py, int x, int y, int w, int h) {
@@ -1839,11 +1882,21 @@ void uiClick(int x, int yTop) {
         if (inRect(x, y, sx, sy, SLOT, SLOT)) { g_sel = i; return; }
     }
     if (!g_catalog) return;
-    for (int i = 0; i < catalogN(); ++i) {
+    // category tabs
+    for (int t = 0; t < CT_COUNT; ++t) {
+        int tx, ty, tw;
+        catTabRect(t, tx, ty, tw);
+        if (inRect(x, y, tx, ty, tw, TAB_H)) {
+            if (g_catTab != t) { g_catTab = t; catRefilter(); }
+            return;
+        }
+    }
+    for (int i = 0; i < catN(); ++i) {
         int cx, cy;
         if (!cellRect(i, cx, cy)) continue;
         if (inRect(x, y, cx, cy, CELL_W, CELL_H)) {
-            g_slots[g_sel] = Item{ g_catEntries[i].mat, g_catEntries[i].shape };
+            const CatEntry& e = g_catEntries[g_catFiltered[i]];
+            g_slots[g_sel] = Item{ e.mat, e.shape };
             return;
         }
     }
@@ -2349,25 +2402,57 @@ void uiDraw() {
     glColor4f(1.f, 1.f, 1.f, 1.f);
     drawText(panelX() + PAD + 0.f, panelY() + panelH() - PAD - LP_EM, 1.0f, hdr);
 
-    for (int i = 0; i < catalogN(); ++i) {
+    // category tabs
+    for (int t = 0; t < CT_COUNT; ++t) {
+        int tx, ty, tw;
+        catTabRect(t, tx, ty, tw);
+        bool active = g_catTab == t;
+        bool hover = inRect(g_mx, g_my, tx, ty, tw, TAB_H);
+        float a = active ? 0.30f : (hover ? 0.14f : 0.06f);
+        rect((float)tx, (float)ty, (float)tw, (float)TAB_H, 1.f, 1.f, 1.f, a);
+        int lw = textW(catTabName(t), 0.8f);
+        glColor4f(active ? 1.f : 0.72f, active ? 1.f : 0.72f,
+                  active ? 1.f : 0.78f, 1.f);
+        drawText((float)tx + ((float)tw - lw) * 0.5f, (float)ty + (TAB_H - LP_EM * 0.8f) * 0.5f,
+                 0.8f, catTabName(t));
+    }
+
+    for (int i = 0; i < catN(); ++i) {
         int x, y;
         if (!cellRect(i, x, y)) continue;
+        const CatEntry& e = g_catEntries[g_catFiltered[i]];
         if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H))
             rect((float)x, (float)y, CELL_W, CELL_H, 1.f, 1.f, 1.f, 0.12f);
-        drawIcon(g_catEntries[i].mat, g_catEntries[i].shape,
-                 x + CELL_W * 0.5f, y + CELL_H - 30.f, 34.f);
-        int tw = textW(g_catEntries[i].label.c_str(), 1.0f);
+        drawIcon(e.mat, e.shape, x + CELL_W * 0.5f, y + CELL_H - 22.f, 24.f);
+        int tw = textW(e.label.c_str(), 0.7f);
         glColor4f(0.90f, 0.90f, 0.92f, 1.f);
-        drawText(x + (CELL_W - tw) * 0.5f, y + 6.f, 1.0f, g_catEntries[i].label.c_str());
+        drawText(x + ((float)CELL_W - tw) * 0.5f, y + 4.f, 0.7f, e.label.c_str());
+    }
+
+    // scrollbar (right edge of the grid area)
+    if (catMaxScroll() > 0) {
+        float gx = (float)(panelX() + panelW() - PAD + 4);
+        float gy0 = (float)(panelY() + PAD + FOOTER + TAB_H);
+        float gh = (float)(catVisibleRows() * CELL_H);
+        rect(gx, gy0, 4.f, gh, 1.f, 1.f, 1.f, 0.08f);
+        float frac = (float)catVisibleRows() / (float)catRows();
+        float h = gh * frac;
+        float maxScroll = (float)catMaxScroll();
+        float ty = (maxScroll > 0.f)
+                     ? (gh - h) * ((float)g_catScroll / maxScroll) : 0.f;
+        rect(gx, gy0 + ty, 4.f, h, 0.62f, 0.68f, 0.78f, 0.95f);
     }
 
     const char* foot = "E/Esc close   X clear slot   wheel select slot   Shift+wheel block size";
     if (catMaxScroll() > 0)
         foot = "wheel scroll   E/Esc close   X clear slot   Shift+wheel block size";
-    for (int i = 0; i < catalogN(); ++i) {
+    for (int i = 0; i < catN(); ++i) {
         int x, y;
         if (!cellRect(i, x, y)) continue;
-        if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H)) { foot = g_catEntries[i].name.c_str(); break; }
+        if (inRect(g_mx, g_my, x, y, CELL_W, CELL_H)) {
+            foot = g_catEntries[g_catFiltered[i]].name.c_str();
+            break;
+        }
     }
     glColor4f(0.85f, 0.85f, 0.60f, 1.f);
     drawText(panelX() + PAD + 0.f, panelY() + PAD + 4.f, 1.0f, foot);

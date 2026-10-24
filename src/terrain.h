@@ -24,3 +24,13 @@ void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch);
 
 // Coarse distant terrain column; no full chunks are generated or cached.
 void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& water);
+
+// The sky layer: above SKY_BASE_Y the overworld generator gives way to the
+// sky biome (floating islands and floating mountain ranges in bands).
+// Chunk-aligned, so a chunk is either overworld or sky, never both.
+static constexpr int64_t SKY_BASE_Y = 1024;
+static constexpr int64_t SKY_TOP_Y  = 1712; // nothing is generated above
+
+// Coarse solid spans of one sky column, as {bot, top} pairs (top exclusive,
+// block coords). Returns the span count (up to 3).
+int skyLODSpans(int64_t bx, int64_t bz, int64_t out[6]);
