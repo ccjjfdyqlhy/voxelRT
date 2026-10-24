@@ -573,15 +573,23 @@ int World::chunkLODLevel(int slot) const {
     float distance=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),fabsf((y*CHUNK+4)-m_viewPosition.y),fabsf((z*CHUNK+4)-m_viewPosition.z)});
     return distance>m_lodStart*CHUNK*2?2:distance>m_lodStart*CHUNK?1:0;
 }
+// progress of the running far-grid build (one column at a time, z-major --
+// the loading screen sweeps its LOD view with the same order)
+static std::atomic<int> g_farColumnDone{0};
+static std::atomic<int> g_farColumnTotal{0};
+
 static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,std::string directory) {
     FarLODData f;f.cx=cx;f.cy=cy;f.cz=cz;f.size=size;
     f.cells.assign((size_t)size*size*size,0);
-    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);return f;}
+    g_farColumnDone.store(0,std::memory_order_relaxed);
+    g_farColumnTotal.store(size*size,std::memory_order_relaxed);
+    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);g_farColumnDone.store(size*size,std::memory_order_relaxed);return f;}
     // the sky layer overlaps this grid? (band field of floating islands)
     const int64_t skyCell0 = std::max<int64_t>(0, (int64_t)(SKY_BASE_Y/CHUNK) - cy);
     const int64_t skyCell1 = std::min<int64_t>(size-1, (int64_t)(SKY_TOP_Y/CHUNK) - cy);
     const bool skyVisible = skyCell0 <= skyCell1;
     for(int z=0;z<size;++z) for(int x=0;x<size;++x) {
+        g_farColumnDone.store(z*size+x+1,std::memory_order_relaxed);
         int top;uint8_t surface;bool water;
         terrainLODColumn((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,top,surface,water);
         int minY=std::max<int64_t>(0,GEN_MIN_Y/CHUNK-cy),maxY=std::min<int64_t>(size-1,floorDiv(top,CHUNK)-cy);
@@ -653,6 +661,13 @@ void World::updateFarLOD(bool wait) {
     if(m_far.size)rt_set_far_origin(f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)));
 }
 void World::waitFarLOD(){updateFarLOD(true);}
+void World::tickFarLOD(){updateFarLOD(false);}
+float World::farBuildProgress() const {
+    int total=g_farColumnTotal.load(std::memory_order_relaxed);
+    if(total<=0)return 1.f;
+    int done=g_farColumnDone.load(std::memory_order_relaxed);
+    return done>=total?1.f:(float)done/(float)total;
+}
 
 // The cached stable light is only valid for the daylight it accumulated
 // under. A significant change (the sun rising, setting or passing a cloud
@@ -698,12 +713,12 @@ void World::syncGPU() {
     if(m_spheresDirty||m_fullUpload) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
     }
-    // stable light: full upload after (re)allocation, else just the slots
-    // whose chunks entered or were edited
+    // stable light: the probe buffer is one device allocation shared by every
+    // World -- after a switch the incoming world's lighting must be restored
     {
         int chunkCount=(int)(winProbes.size()/8);
         if(chunkCount>0) {
-            if(!m_probesUploaded) {
+            if(!m_probesUploaded || switched) {
                 rt_upload_probes(winProbes.data(),chunkCount);
                 m_probesUploaded=true;
             } else if(!m_pendingProbeSlots.empty()) {

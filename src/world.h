@@ -198,6 +198,8 @@ public:
     bool viewChanged() const { return m_viewChanged; }
     void beginFarLOD(); // CPU-only prefetch; safe during background window preparation
     void waitFarLOD();
+    float farBuildProgress() const; // 0..1 while the async far grid builds
+    void tickFarLOD();              // non-blocking pump (loading screen)
     const FarLODData& farLOD() const { return m_far; }
     uint64_t renderVersion() const { return m_renderVersion; }
     size_t lastUploadedChunks() const { return m_lastUploadedChunks; }

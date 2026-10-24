@@ -215,17 +215,31 @@ void ensureMenuWorld() {
 //   2 demo build (fresh) + GPU sync 3 hold bar (min display time) + finish
 bool   g_loading = false;
 int    g_loadStage = 0;
-float  g_loadProgress = 0.f;   // 0..1
+//   0 init + journal start   1 journal replay   2 demo build (fresh)
+//   3 CPU window prepare     4 GPU upload      5 far-LOD build (+ first
+//   game-view frames)          6 light pre-render (probe warm)   7 enter
+float  g_loadProgress = 0.f;   // true 0..1 (phase-weighted)
+float  g_loadShown = 0.f;      // displayed percent: eased towards the true
+                               // value with a minimum rate, so it grows at a
+                               // near-constant speed whatever the phases cost
 double g_loadStart = 0.0;
+double g_loadShownAt = 0.0;
 bool   g_loadNeedDemo = false;
 char   g_loadScene[64] = "";
 JournalReader g_loadJournal;
 std::future<void> g_loadWindowTask;
 bool g_loadPreparing=false;
 std::chrono::steady_clock::time_point g_loadWindowStarted;
+std::chrono::steady_clock::time_point g_loadStageStarted;
+float  g_loadZoom = 0.f;       // 0 = window view, 1 = far-region view (eased)
+int    g_loadLightFrames = 0;  // game-view frames rendered during the load
+bool   g_loadUploaded = false; // stage 4 one-shot guard
+uint64_t g_farVersionAtStart = 0; // renderVersion when the LOD stage began
+constexpr int LOAD_LIGHT_FRAMES = 42; // probe-warm length (~0.5 s of frames)
 
 double nowSeconds(); // defined in the input section below
 void maybeRecenter(bool syncGPU = true);
+static void renderLoadingGameFrame(); // the pre-render behind the loading UI
 
 void startLoadingScene(const char* scene) {
     if (g_loading) return; // ignore re-entry (stray clicks during a load)
@@ -233,6 +247,11 @@ void startLoadingScene(const char* scene) {
     g_loading = true;
     g_loadStage = 0;
     g_loadProgress = 0.f;
+    g_loadShown = 0.f;
+    g_loadShownAt = nowSeconds();
+    g_loadZoom = 0.f;
+    g_loadLightFrames = 0;
+    g_loadUploaded = false;
     g_loadStart = nowSeconds();
     g_loadNeedDemo = false;
     g_loadJournal = JournalReader{};
@@ -254,10 +273,10 @@ bool stepLoading() {
             g_loadNeedDemo = !save_world_exists();
             if (g_loadNeedDemo || !save_journal_begin(g_loadJournal)) {
                 g_loadStage = 2;
-                g_loadProgress = g_loadNeedDemo ? 0.05f : 0.85f;
+                g_loadProgress = g_loadNeedDemo ? 0.42f : 0.72f;
             } else {
                 g_loadStage = 1;
-                g_loadProgress = 0.05f;
+                g_loadProgress = 0.02f;
             }
             return false;
         }
@@ -266,19 +285,20 @@ bool stepLoading() {
             double t0 = nowSeconds();
             while (!done && nowSeconds() - t0 < 0.004)
                 save_journal_step(g_world, g_loadJournal, 512, done);
-            g_loadProgress = 0.05f + 0.80f * save_journal_progress(g_loadJournal);
-            if (done) g_loadStage = 2;
+            g_loadProgress = 0.02f + 0.38f * save_journal_progress(g_loadJournal);
+            if (done) { g_loadProgress = 0.40f; g_loadStage = 2; }
             return false;
         }
         case 2: { // demo build (fresh world)
             if (g_loadNeedDemo) {
                 g_world.buildDemo();
                 g_loadNeedDemo = false;
-                g_loadProgress = 0.92f;
-                return false; // one extra frame so the bar visibly fills
+                g_loadProgress = 0.43f;
+                return false;
             }
-            g_loadProgress = 0.94f;
+            g_loadProgress = 0.44f;
             g_loadStage = 3;
+            g_loadStageStarted = std::chrono::steady_clock::now();
             return false;
         }
         case 3: { // prepare the restored window while the menu keeps rendering
@@ -300,28 +320,78 @@ bool stepLoading() {
                 return false;
             }
             if(g_loadWindowTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
-                g_loadProgress=.94f+.05f*g_world.preparationProgress();
+                g_loadProgress=.44f+.26f*g_world.preparationProgress();
                 return false;
             }
             g_loadWindowTask.get();g_loadPreparing=false;
             double cpuMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-g_loadWindowStarted).count();
-            auto uploadStarted=std::chrono::steady_clock::now();
-            g_world.syncGPU(); // GPU resource ownership stays on the main thread
-            double uploadMs=std::chrono::duration<double,std::milli>(
-                std::chrono::steady_clock::now()-uploadStarted).count();
-            fprintf(stderr,"load: CPU window prepared in background %.1f ms; GPU submission %.1f ms; far grid %d³\n",
-                    cpuMs,uploadMs,g_world.farLOD().size);
-            g_loadProgress=1.f;g_loadStage=4;
+            fprintf(stderr,"load: CPU window prepared in background %.1f ms\n",cpuMs);
+            g_loadProgress=0.70f;
+            g_loadStage=4;
+            g_loadStageStarted=std::chrono::steady_clock::now();
             return false;
         }
-        default: { // hold the full bar a beat, then enter the game
+        case 4: { // GPU upload (main thread owns the CUDA resources), then a
+                  // short hold so the cube sweep is visible
+            if(!g_loadUploaded) {
+                auto uploadStarted=std::chrono::steady_clock::now();
+                g_world.syncGPU(); // GPU resource ownership stays on the main thread
+                double uploadMs=std::chrono::duration<double,std::milli>(
+                    std::chrono::steady_clock::now()-uploadStarted).count();
+                fprintf(stderr,"load: GPU submission %.1f ms; far grid %d³\n",
+                        uploadMs,g_world.farLOD().size);
+                g_loadUploaded=true;
+                g_loadStageStarted=std::chrono::steady_clock::now();
+                return false;
+            }
+            float held=std::chrono::duration<float>(
+                std::chrono::steady_clock::now()-g_loadStageStarted).count();
+            g_loadProgress=0.70f+0.08f*fminf(held/0.45f,1.f);
+            if(held>=0.45f){g_loadUploaded=false;g_loadProgress=0.78f;g_loadStage=5;
+                            g_loadStageStarted=std::chrono::steady_clock::now();
+                            g_farVersionAtStart=g_world.renderVersion();}
+            return false;
+        }
+        case 5: { // far-LOD build: the ring fills from the save's cached
+                  // proxies + the procedural columns; game frames render so
+                  // the stable-light probes start warming behind the UI
+            g_world.tickFarLOD();
+            float fp=g_world.farBuildProgress();
+            // the far grid counts as ready once its data is applied to the
+            // GPU (the builder finishing alone leaves one upload frame)
+            bool ready = g_world.farLOD().size>0 && fp>=1.f;
+            g_loadProgress=0.78f+0.14f*(ready?1.f:fp);
+            renderLoadingGameFrame();
+            if(ready && g_world.renderVersion()!=g_farVersionAtStart){
+                // hold a beat after the sweep completes so the board settles
+                float held=std::chrono::duration<float>(
+                    std::chrono::steady_clock::now()-g_loadStageStarted).count();
+                if(held>=0.25f){
+                    g_loadProgress=0.92f;g_loadStage=6;
+                    g_loadStageStarted=std::chrono::steady_clock::now();
+                }
+            }
+            return false;
+        }
+        case 6: { // light pre-render: keep tracing the saved camera's view so
+                  // the stable-light probes converge before the player takes
+                  // over; the converged frame is the one the game starts on
+            renderLoadingGameFrame();
+            g_loadProgress=0.92f+0.08f*fminf((float)g_loadLightFrames/(float)LOAD_LIGHT_FRAMES,1.f);
+            if(g_loadLightFrames>=LOAD_LIGHT_FRAMES){
+                g_loadProgress=1.f;g_loadStage=7;
+                g_loadStageStarted=std::chrono::steady_clock::now();
+            }
+            return false;
+        }
+        default: { // hold the finished view a beat, then enter the game
             g_loadProgress = 1.f;
+            renderLoadingGameFrame();
             if (nowSeconds() - g_loadStart < 0.30) return false;
-            g_accumFrame = 1;
-            g_accumSamples = 0;
+            // the loading pre-render left a converged frame from the exact
+            // game camera: keep it instead of restarting the accumulation
             g_frozen = false;
-            g_needReset = true;
             g_zoom = 1.f;
             g_prevExposure = -1.f; // force invalidation-state refresh
             g_lastSpaceTap = -1.0;
@@ -335,26 +405,239 @@ bool stepLoading() {
     return true;
 }
 
-// full-screen loading overlay: dark veil + title + progress bar + percent
+// one game-view frame rendered behind the loading UI: the saved camera, the
+// configured quality. Warms the stable-light probe cache and converges the
+// temporal accumulation, so entering the game hands over a finished image.
+static void renderLoadingGameFrame() {
+    g_world.syncGPU(); // active world: probes + any pending slots stream in
+    CamParams cam{};
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    float3 cfwd = playerForward(g_player);
+    float3 cr = norm3(cross3(cfwd, f3(0, 1, 0)));
+    cam.pos = eye; cam.fwd = cfwd; cam.right = cr; cam.up = norm3(cross3(cr, cfwd));
+    cam.tanHalfFov = tanf(g_cfg.fov * 0.5f * 3.14159265f / 180.f);
+    cam.aspect = (float)rt_width() / (float)rt_height();
+    cam.exposure = 1.15f * g_cfg.brightness;
+    cam.contrast = g_cfg.contrast;
+    cam.dayTime = (float)g_dayTime;
+    cam.blend = 0.12f; // EMA: converges towards the clean frame
+    cam.originX = (float)g_world.originX();
+    cam.originY = (float)g_world.originY();
+    cam.originZ = (float)g_world.originZ();
+    cam.width = rt_width(); cam.height = rt_height();
+    cam.spp = 1;
+    cam.denoise = g_cfg.renderDenoise;
+    cam.bounces = g_cfg.renderBounces;
+    cam.shadows = g_cfg.shadowsEnabled;
+    cam.gi = g_cfg.giEnabled;
+    cam.ao = g_cfg.aoEnabled;
+    cam.cloudQuality = g_cfg.cloudQuality;
+    cam.cloudDensity = g_cfg.cloudDensity;
+    cam.windSpeed = g_cfg.windSpeed;
+    cam.tonemapCurve = g_cfg.tonemapCurve;
+    cam.denoiseStrength = g_cfg.denoiseStrength;
+    cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.rngSeed = g_cfg.rngSeed;
+    cam.cloudCache = g_cfg.cloudCache;
+    static int frame = 0;
+    cam.frame = ++frame;
+    setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
+    rt_render(cam);
+    ++g_loadLightFrames;
+}
+
+// ---------------------------------------------------------------- isometric
+// The loading screen's schematic: an isometric cube of the render window
+// whose cells light up with the load state (grey pending, teal CPU-ready,
+// green on the GPU, gold lit). From the far-LOD stage on, the view zooms out
+// to the far grid's extent and a flat board shows the LOD columns sweeping
+// in the same order the builder runs them. No progress bar: the percentage
+// is eased towards the true value with a minimum climb rate, so it grows
+// at a near-constant speed whatever the phases cost.
+static void isoPt(float x, float y, float z, float s, float ox, float oy,
+                  float* px, float* py) {
+    *px = ox + (x - z) * s;
+    *py = oy - (x + z) * s * 0.5f + y * s * 0.9f;
+}
+static void isoQuad(float ax, float ay, float az, float bx, float by, float bz,
+                    float cx, float cy, float cz, float dx, float dy, float dz,
+                    float s, float ox, float oy, float r, float g, float b,
+                    float a) {
+    float X[4], Y[4];
+    isoPt(ax, ay, az, s, ox, oy, &X[0], &Y[0]);
+    isoPt(bx, by, bz, s, ox, oy, &X[1], &Y[1]);
+    isoPt(cx, cy, cz, s, ox, oy, &X[2], &Y[2]);
+    isoPt(dx, dy, dz, s, ox, oy, &X[3], &Y[3]);
+    glBegin(GL_QUADS);
+    glColor4f(r, g, b, a);
+    for (int i = 0; i < 4; ++i) glVertex2f(X[i], Y[i]);
+    glEnd();
+}
+
 void drawLoadingScreen() {
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
-    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    uiHudRect(0.f, 0.f, (float)WIN_W, (float)WIN_H, 0.f, 0.f, 0.f, 0.60f);
+    // the world being loaded renders behind (from stage 5 on): a lighter
+    // veil lets it show through
+    uiHudRect(0.f, 0.f, (float)WIN_W, (float)WIN_H, 0.f, 0.f, 0.f,
+              g_loadStage >= 5 ? 0.35f : 0.60f);
     char title[96];
     snprintf(title, sizeof(title), "Loading %s", g_loadScene);
     float tw = (float)uiHudTextW(title, 2.f);
-    uiHudText((WIN_W - tw) * 0.5f, WIN_H * 0.5f + 34.f, 2.f, title);
-    const float barW = 480.f, barH = 16.f;
-    float bx = (WIN_W - barW) * 0.5f, by = WIN_H * 0.5f - 60.f;
-    uiHudRect(bx, by, barW, barH, 0.10f, 0.10f, 0.14f, 0.9f);
-    uiHudRect(bx, by, barW * g_loadProgress, barH, 0.13f, 0.72f, 0.62f, 1.f);
+    uiHudText((WIN_W - tw) * 0.5f, WIN_H - 96.f, 2.f, title);
+
+    // ---- the displayed percent: eased with a minimum climb rate
+    double now = nowSeconds();
+    float dt = (float)fmax(0.0, now - g_loadShownAt);
+    g_loadShownAt = now;
+    float gap = g_loadProgress - g_loadShown;
+    if (gap > 0.f)
+        g_loadShown += fminf(gap, fmaxf(gap * 4.f, 0.13f) * fmaxf(dt, 1.f / 120.f));
+    else
+        g_loadShown = g_loadProgress;
+
+    // ---- geometry of the schematic
+    const int N = g_world.winChunksX;
+    const int agg = N > 20 ? (N + 19) / 20 : 1;   // chunks per schematic cell
+    const int NC = (N + agg - 1) / agg;           // cells per cube axis
+    const int farSize = g_world.farLOD().size > 0
+                            ? g_world.farLOD().size : N;
+    const int farAgg = 4;                         // chunks per far-board cell
+    const int FC = (farSize + farAgg - 1) / farAgg;
+    // the view eases between the window and the far-region framing
+    float zoomTarget = g_loadStage >= 5 ? (float)FC / (float)NC : 1.f;
+    g_loadZoom += (zoomTarget - g_loadZoom) * 0.10f;
+    float s = fminf((float)WIN_H * 0.30f / ((float)NC * 1.9f),
+                    (float)WIN_W * 0.40f / ((float)NC * 2.f)) / g_loadZoom;
+    float ox = (float)WIN_W * 0.5f;
+    float oy = (float)WIN_H * 0.54f;
+
+    // ---- the far board (from the LOD stage on): a flat diamond whose cells
+    // sweep in the builder's column order; the window footprint stays bare
+    if (g_loadStage >= 5) {
+        float fp = g_world.farBuildProgress();
+        long cols = (long)(fp * (float)farSize * (float)farSize);
+        int wx0 = (farSize - N) / 2;
+        // the board spans the far region in window-cell units: one far cell
+        // (farAgg chunks) is farAgg window cells wide
+        float step = (float)farAgg;
+        for (int fz = 0; fz < FC; ++fz)
+            for (int fx = 0; fx < FC; ++fx) {
+                int64_t c0x = wx0 + fx * farAgg, c0z = wx0 + fz * farAgg;
+                if (c0x < wx0 + N && c0z < wx0 + N)
+                    continue; // the window cube occupies this footprint
+                long first = (long)(fz * farAgg) * farSize + (fx * farAgg);
+                bool done = first < cols;
+                float gx = (float)fx * step, gz = (float)fz * step;
+                isoQuad(gx, 0.f, gz, gx + step, 0.f, gz,
+                        gx + step, 0.f, gz + step, gx, 0.f, gz + step,
+                        s, ox, oy,
+                        done ? 0.14f : 0.07f,
+                        done ? 0.34f : 0.09f,
+                        done ? 0.42f : 0.14f, 0.75f);
+            }
+    }
+
+    // ---- the window cube: three faces, cell state by load stage. The slot
+    // index order matches the engine's z-y-x scan, so the sweep mirrors the
+    // actual preparation order.
+    float total = (float)(N * N * N);
+    float prepFront = g_loadStage >= 4 ? 1e9f
+                          : g_world.preparationProgress() * total;
+    float uploadFront = g_loadStage >= 5
+                            ? 1e9f
+                            : (g_loadStage == 4
+                                   ? fminf(std::chrono::duration<float>(
+                                         std::chrono::steady_clock::now() -
+                                         g_loadStageStarted).count() / 0.35f,
+                                       1.f)
+                                   : 0.f) * total;
+    float litFront = g_loadStage >= 7
+                         ? 1e9f
+                         : (float)g_loadLightFrames / (float)LOAD_LIGHT_FRAMES *
+                               total;
+    auto slotOf = [&](int cx, int cy, int cz) {
+        return ((int64_t)cz * agg * N + (int64_t)cy * agg) * N +
+               (int64_t)cx * agg; // first slot of the aggregated group
+    };
+    auto stateColor = [&](long slot, float* r, float* g, float* b) {
+        if (slot < litFront)      { *r = 0.85f; *g = 0.66f; *b = 0.20f; }
+        else if (slot < uploadFront) { *r = 0.16f; *g = 0.68f; *b = 0.45f; }
+        else if (slot < prepFront)   { *r = 0.16f; *g = 0.45f; *b = 0.62f; }
+        else                         { *r = 0.10f; *g = 0.12f; *b = 0.19f; }
+    };
+    float baseY = g_loadZoom > 1.001f ? (float)N * 0.6f * (g_loadZoom - 1.f) : 0.f;
+    for (int cz = 0; cz < NC; ++cz)
+        for (int cx = 0; cx < NC; ++cx) {   // top face
+            float r, g, b; stateColor(slotOf(cx, NC - 1, cz), &r, &g, &b);
+            float x0 = (float)cx * agg, z0 = (float)cz * agg;
+            float x1 = (float)fmin(N, (cx + 1) * agg);
+            float z1 = (float)fmin(N, (cz + 1) * agg);
+            float yy = (float)N + baseY;
+            isoQuad(x0, yy, z0, x1, yy, z0, x1, yy, z1, x0, yy, z1,
+                    s, ox, oy, r, g, b, 0.92f);
+        }
+    for (int cz = 0; cz < NC; ++cz)
+        for (int cy = 0; cy < NC; ++cy) {   // right face (x = N)
+            float r, g, b; stateColor(slotOf(NC - 1, cy, cz), &r, &g, &b);
+            float y0 = (float)cy * agg + baseY;
+            float y1 = (float)fmin(N, (cy + 1) * agg) + baseY;
+            float z0 = (float)cz * agg, z1 = (float)fmin(N, (cz + 1) * agg);
+            isoQuad((float)N, y0, z0, (float)N, y1, z0,
+                    (float)N, y1, z1, (float)N, y0, z1,
+                    s, ox, oy, r * 0.78f, g * 0.78f, b * 0.80f, 0.92f);
+        }
+    for (int cy = 0; cy < NC; ++cy)
+        for (int cx = 0; cx < NC; ++cx) {   // left face (z = N)
+            float r, g, b; stateColor(slotOf(cx, cy, NC - 1), &r, &g, &b);
+            float y0 = (float)cy * agg + baseY;
+            float y1 = (float)fmin(N, (cy + 1) * agg) + baseY;
+            float x0 = (float)cx * agg, x1 = (float)fmin(N, (cx + 1) * agg);
+            isoQuad(x0, y0, (float)N, x0, y1, (float)N,
+                    x1, y1, (float)N, x1, y0, (float)N,
+                    s, ox, oy, r * 0.62f, g * 0.62f, b * 0.66f, 0.92f);
+        }
+    // cube edges
+    float e = (float)N, eb = baseY;
+    glBegin(GL_LINES);
+    glColor4f(0.75f, 0.80f, 0.88f, 0.55f);
+    float E[12][6] = {
+        {0,e+eb,0, e,e+eb,0}, {e,e+eb,0, e,e+eb,e},
+        {e,e+eb,e, 0,e+eb,e}, {0,e+eb,e, 0,e+eb,0},
+        {0,eb,0, e,eb,0}, {e,eb,0, e,eb,e},
+        {e,eb,e, 0,eb,e}, {0,eb,e, 0,eb,0},
+        {0,eb,0, 0,e+eb,0}, {e,eb,0, e,e+eb,0},
+        {e,eb,e, e,e+eb,e}, {0,eb,e, 0,e+eb,e},
+    };
+    for (auto& ed : E) {
+        float X0, Y0, X1, Y1;
+        isoPt(ed[0], ed[1], ed[2], s, ox, oy, &X0, &Y0);
+        isoPt(ed[3], ed[4], ed[5], s, ox, oy, &X1, &Y1);
+        glVertex2f(X0, Y0); glVertex2f(X1, Y1);
+    }
+    glEnd();
+
+    // ---- percent + phase label, under the cube (the cube's lowest corner
+    // sits at oy - N*s)
+    float bottom = oy - (float)N * s - baseY * 0.f;
     char pct[16];
-    snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadProgress * 100.f));
-    float pw = (float)uiHudTextW(pct, 1.f);
-    uiHudText((WIN_W - pw) * 0.5f, by - 28.f, 1.f, pct);
+    snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadShown * 100.f + 0.5f));
+    float pw = (float)uiHudTextW(pct, 2.f);
+    uiHudText((WIN_W - pw) * 0.5f, bottom - 78.f, 2.f, pct);
+    const char* phase =
+        g_loadStage == 0 ? "opening scene" :
+        g_loadStage == 1 ? "replaying edit journal" :
+        g_loadStage == 2 ? "building demo world" :
+        g_loadStage == 3 ? "generating window" :
+        g_loadStage == 4 ? "uploading to GPU" :
+        g_loadStage == 5 ? "building far LOD (cached in the save)" :
+        g_loadStage == 6 ? "computing lighting" : "ready";
+    float lw = (float)uiHudTextW(phase, 1.f);
+    glColor4f(0.65f, 0.70f, 0.78f, 1.f);
+    uiHudText((WIN_W - lw) * 0.5f, bottom - 110.f, 1.f, phase);
 }
 
 void backToMenu() {
@@ -2265,15 +2548,27 @@ int VOXELRT_MAIN() {
             refreshInterop();g_needReset=true;g_menuAccum=1;
         }
 
-        // ============================== scene loading (progress bar UI)
+        // ============================== scene loading (schematic UI)
         if (g_loading) {
-            // After the game upload, preserve the previous menu frame.
-            // Drawing the menu again would evict the game mirror, causing
-            // another full upload on the first gameplay frame.
-            if(g_loadStage!=4)renderMenuFrame();
-            blitFrame(rt_gl_active()?nullptr:rt_pixels());
-            stepLoading();
-            drawLoadingScreen();
+            // Stages 0-3 render the menu world. From the far-LOD stage on the
+            // GAME world renders behind the schematic (its mirror is already
+            // uploaded) so the probes warm and the player enters on a
+            // converged frame. Stage 4 holds the last menu frame: drawing
+            // the menu again would evict the game mirror, causing another
+            // full upload on the first gameplay frame.
+            if (g_loadStage >= 5) {
+                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                stepLoading();
+                drawLoadingScreen();
+            } else if (g_loadStage == 4) {
+                stepLoading();
+                drawLoadingScreen();
+            } else {
+                renderMenuFrame();
+                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                stepLoading();
+                drawLoadingScreen();
+            }
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
             glXSwapBuffers(g_dpy,g_win);
             prevFrameStart = frameStart;
