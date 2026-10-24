@@ -770,23 +770,60 @@ __device__ float3 cosineDir(float3 n, uint32_t& seed) {
     return norm3(t * (r * cosf(r1)) + b * (r * sinf(r1)) + n * sqrtf(1.f - r2));
 }
 
-// feature albedo for the first-hit surface (denoiser edge-stopping)
-__device__ float3 featureAlbedo(uint8_t m) {
+// ------------------------------------------------- material table (device)
+// The packed table travels with the world (WorldGPU::mats, one entry per
+// material id). legacyMaterial() only serves a world that was never given a
+// table, and reproduces the pre-table hard-coded behaviour exactly.
+__device__ inline MaterialGPU legacyMaterial(uint8_t m) {
+    MaterialGPU d{};
+    d.tint = make_float4(1.f, 1.f, 1.f, 0.f);
     switch (m) {
-        case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
-        case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
-        case MAT_GLASS:   return f3(0.95f, 0.95f, 0.95f);
-        case MAT_ACRYLIC: return f3(1.00f, 0.80f, 0.55f);
-        case MAT_LIGHT:   return f3(1.00f, 1.00f, 1.00f);
-        case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
-        case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
-        case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
-        case MAT_GRASS:   return f3(0.30f, 0.55f, 0.22f);
-        case MAT_SAND:    return f3(0.76f, 0.70f, 0.50f);
-        case MAT_SNOW:    return f3(0.92f, 0.94f, 0.97f);
-        case MAT_WATER:   return f3(0.80f, 0.90f, 1.00f);
-        default:          return f3(0.92f, 0.91f, 0.89f); // quartz
+        case MAT_MIRROR:
+            d.albedo = make_float4(0.90f, 0.90f, 0.90f, 1.f);
+            d.optical = make_float4(0.f, 0.f, (float)MK_METAL, 1.f); break;
+        case MAT_GOLD:
+            d.albedo = make_float4(1.00f, 0.72f, 0.30f, 1.f);
+            d.tint = make_float4(1.00f, 0.72f, 0.30f, 0.f);
+            d.optical = make_float4(0.f, 0.f, (float)MK_METAL, 1.f); break;
+        case MAT_GLASS:
+            d.albedo = make_float4(0.95f, 0.95f, 0.95f, 1.f);
+            d.optical = make_float4(1.52f, 0.f, (float)MK_DIELECTRIC, 1.f); break;
+        case MAT_ACRYLIC:
+            d.albedo = make_float4(1.00f, 0.80f, 0.55f, 1.f);
+            d.tint = make_float4(1.00f, 0.80f, 0.55f, 0.f);
+            d.optical = make_float4(1.49f, 0.06f, (float)MK_DIELECTRIC, 1.f); break;
+        case MAT_LIGHT:
+            d.albedo = make_float4(1.f, 1.f, 1.f, 1.f);
+            d.emission = make_float4(1.00f, 0.92f, 0.78f, 9.f);
+            d.optical = make_float4(0.f, 0.f, (float)MK_EMISSIVE, 1.f); break;
+        case MAT_STONE: d.albedo = make_float4(0.50f, 0.50f, 0.52f, 1.f); break;
+        case MAT_DIRT:  d.albedo = make_float4(0.52f, 0.35f, 0.20f, 1.f); break;
+        case MAT_PLANT: d.albedo = make_float4(0.20f, 0.58f, 0.16f, 1.f); break;
+        case MAT_GRASS: d.albedo = make_float4(0.30f, 0.55f, 0.22f, 1.f); break;
+        case MAT_SAND:  d.albedo = make_float4(0.76f, 0.70f, 0.50f, 1.f); break;
+        case MAT_SNOW:  d.albedo = make_float4(0.92f, 0.94f, 0.97f, 1.f); break;
+        case MAT_WATER:
+            d.albedo = make_float4(0.80f, 0.90f, 1.00f, 1.f);
+            d.optical = make_float4(WATER_IOR, 0.f, (float)MK_DIELECTRIC, 1.f); break;
+        default: d.albedo = make_float4(0.92f, 0.91f, 0.89f, 1.f); break; // quartz
     }
+    return d;
+}
+
+__device__ inline MaterialGPU matOf(const WorldGPU& w, uint8_t m) {
+    if (w.mats) return w.mats[m];
+    return legacyMaterial(m);
+}
+
+__device__ inline int matKindOf(const WorldGPU& w, uint8_t m) {
+    return (int)matOf(w, m).optical.z;
+}
+
+// flat surface colour of a non-texture material (denoiser feature, and the
+// per-pane sun tint of a dielectric)
+__device__ float3 matAlbedoFlat(const WorldGPU& w, uint8_t m) {
+    MaterialGPU d = matOf(w, m);
+    return f3(d.albedo.x, d.albedo.y, d.albedo.z);
 }
 
 // bilinear sample of a per-voxel texture (wrapping UVs); texId must be valid
@@ -812,14 +849,14 @@ __device__ float3 sampleTexture(const WorldGPU& w, int texId, float2 uv) {
 }
 
 // surface albedo: texture materials sample their colour map (per-face UV for
-// blocks, spherical UV for spheres); built-in materials use their fixed colour
+// blocks, spherical UV for spheres); other materials use the material table
 __device__ float3 albedoFor(const WorldGPU& w, uint8_t m, float2 uv) {
     if (matIsTexture(m)) {
         int t = matTexId(m);
         if (t < w.texCount) return sampleTexture(w, t, uv);
         return f3(0.90f, 0.90f, 0.90f);
     }
-    return featureAlbedo(m);
+    return matAlbedoFlat(w, m);
 }
 
 // ------------------------------------------------------------- path trace
@@ -887,6 +924,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             break;
         }
         uint8_t m = hit.mat;
+        const MaterialGPU md = matOf(w, m);
+        const int kind = (int)md.optical.z;
         // ---- close out the underwater segment that just ended
         // One Beer-Lambert pass over the whole submerged distance, plus the
         // light that was scattered back out of it. This is what gives depth
@@ -901,33 +940,31 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             float3 Tr = waterTransmittance(waterDist);
             T = T * Tr + waterInScatterFrom(Tr) * wamb;
         }
-        if (b == 0 && m != MAT_GLASS && m != MAT_ACRYLIC && m != MAT_WATER)
+        if (b == 0 && kind != MK_DIELECTRIC)
             oPrimaryT = hit.t;
         if (first) {
             first = false;
             oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
             oAlbedo = albedoFor(w, m, hit.uv);
         }
-        if (m == MAT_LIGHT) { L += T * f3(1.0f, 0.92f, 0.78f) * 9.f; break; }
+        if (kind == MK_EMISSIVE) {
+            L += T * f3(md.emission.x, md.emission.y, md.emission.z) *
+                 md.emission.w;
+            break;
+        }
 
         float3 n  = hit.n;
         bool   entering = dot3(ray.d, n) < 0.f;
         float3 nl = entering ? n : -n;
 
-        if (m == MAT_MIRROR) {
+        if (kind == MK_METAL) {
+            T = T * f3(md.tint.x, md.tint.y, md.tint.z);
             ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
             ray.o = hit.pos + nl * 1e-4f;
             continue;
         }
-        if (m == MAT_GOLD) {
-            T = T * f3(1.0f, 0.72f, 0.30f);
-            ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
-            ray.o = hit.pos + nl * 1e-4f;
-            continue;
-        }
-        if (m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER) {
-            float ior = (m == MAT_GLASS) ? 1.52f :
-                        (m == MAT_ACRYLIC) ? 1.49f : WATER_IOR;
+        if (kind == MK_DIELECTRIC) {
+            float ior = md.optical.x;
 
             // ---- wave surface: tilt the normal at the top face
             // Water is the only dielectric whose surface moves, and it uses the
@@ -977,11 +1014,18 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 else {
                     doReflect = false;
                     rd = ray.d * eta + nl * (eta * ci - ct);
-                    if (m == MAT_ACRYLIC) {
+                    if (md.optical.y > 0.f) {
+                        // frost: jitter the refracted direction (acrylic, ice)
                         rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
-                                     rnd(seed) - 0.5f) * 0.06f;
-                        T = T * f3(1.0f, 0.80f, 0.55f);
-                    } else if (m == MAT_WATER) {
+                                     rnd(seed) - 0.5f) * md.optical.y;
+                    }
+                    if (md.tint.x != 1.f || md.tint.y != 1.f ||
+                        md.tint.z != 1.f) {
+                        // a tinted dielectric tints every crossing (acrylic,
+                        // ice); clear glass and water pass untinted
+                        T = T * f3(md.tint.x, md.tint.y, md.tint.z);
+                    }
+                    if (m == MAT_WATER) {
                         // Beer-Lambert is applied later, over the full distance
                         // the path spends submerged; here we only open the
                         // segment (or close it, when leaving the water).
@@ -1042,8 +1086,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                         L += T * albedo * sky.sunCol * (ndl * sky.sunI) * sun;
                         break;
                     }
-                    if (sh.mat != MAT_GLASS && sh.mat != MAT_ACRYLIC &&
-                        sh.mat != MAT_WATER)
+                    if (matKindOf(w, sh.mat) != MK_DIELECTRIC)
                         break; // opaque blocker: full shadow
                     // The DDA reports the whole body once, as an entry and
                     // then as an exit (it walks straight through the cells
@@ -1056,7 +1099,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                     } else {
                         // entering a body: a pane tints the sun, water does
                         // not (it attenuates by depth instead)
-                        if (sh.mat != MAT_WATER) ts = ts * featureAlbedo(sh.mat);
+                        if (sh.mat != MAT_WATER)
+                            ts = ts * matAlbedoFlat(w, sh.mat);
                         sMedium = sh.mat;
                     }
                     if (sh.mat == MAT_WATER && sh.n.y > 0.5f) {

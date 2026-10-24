@@ -9,6 +9,7 @@
 //                [--frames N] [--csv FILE]
 
 #include "../mesh.h"
+#include "../materials.h"
 #include "../world.h"
 #include "../renderer.h"
 #include "rt3_mesh.h"
@@ -161,10 +162,20 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemcpy((void*)dLarge, w.winLarge.data(), w.winLarge.size(),
                           cudaMemcpyHostToDevice));
 
+    // the GPU mesher culls faces by material kind: upload the same table the
+    // game renders with
+    std::vector<MaterialGPU> table;
+    materials_gpu_table(table);
+    MaterialGPU* dMats = nullptr;
+    CUDA_CHECK(cudaMalloc((void**)&dMats, 256 * sizeof(MaterialGPU)));
+    CUDA_CHECK(cudaMemcpy((void*)dMats, table.data(), 256 * sizeof(MaterialGPU),
+                          cudaMemcpyHostToDevice));
+
     Rt3MeshWorld world = {};
     world.large = (const uint8_t*)dLarge;
     world.cX = w.winChunksX; world.cY = w.winChunksY; world.cZ = w.winChunksZ;
     world.ringX = w.ringX; world.ringY = w.ringY; world.ringZ = w.ringZ;
+    world.mats = (Rt3DevicePtr)dMats;
 
     Rt3MeshBuffers buf;
     if (!rt3_mesh_reserve(buf, 1024, 1024u * 1024u, 1536u * 1024u)) {

@@ -49,6 +49,7 @@
 #include <cstring>
 
 #include "renderer.h"
+#include "materials.h"
 #include "water.h"
 #include "rt3/rt3_backend.h"
 #include "world.h"
@@ -1092,30 +1093,18 @@ inline float frand(uint32_t& s) {
     return ((w >> 22u) ^ w) * (1.f / 4294967296.f);
 }
 
-// base colour of a broken voxel. Specular materials (mirror / gold / glass /
-// acrylic) are just tinted plain solids here -- the debris particles carry
-// NO raytracing properties; only MAT_LIGHT marks the particles as emissive.
+// base colour of a broken voxel: the material table's flat icon colour --
+// the debris particles carry NO raytracing properties; only emissive
+// materials (the light block) mark the particles as emissive.
 static float3 breakColor(uint8_t m) {
     if (tex_is_texture(m)) {
         float r, g, b;
         tex_color(m, r, g, b);
         return f3(r, g, b);
     }
-    switch (m) {
-        case MAT_MIRROR:  return f3(0.90f, 0.90f, 0.90f);
-        case MAT_GOLD:    return f3(1.00f, 0.72f, 0.30f);
-        case MAT_GLASS:   return f3(0.85f, 0.94f, 0.98f);
-        case MAT_ACRYLIC: return f3(1.00f, 0.80f, 0.55f);
-        case MAT_LIGHT:   return f3(1.00f, 0.92f, 0.78f);
-        case MAT_STONE:   return f3(0.50f, 0.50f, 0.52f);
-        case MAT_DIRT:    return f3(0.52f, 0.35f, 0.20f);
-        case MAT_PLANT:   return f3(0.20f, 0.58f, 0.16f);
-        case MAT_GRASS:   return f3(0.30f, 0.55f, 0.22f);
-        case MAT_SAND:    return f3(0.76f, 0.70f, 0.50f);
-        case MAT_SNOW:    return f3(0.92f, 0.94f, 0.97f);
-        case MAT_WATER:   return f3(0.25f, 0.50f, 0.75f);
-        default:          return f3(0.92f, 0.91f, 0.89f); // quartz
-    }
+    float r, g, b;
+    matIconColor(m, r, g, b);   // flat colour from the material table
+    return f3(r, g, b);
 }
 
 // scatter break-debris from a destroyed voxel / sphere. Fragments are laid out
@@ -1194,7 +1183,7 @@ void doBreak() {
                           (float)(obj.y - g_world.originY()),
                           (float)(obj.z - g_world.originZ()));
             spawnBreakParticles(c, breakColor((uint8_t)obj.mat),
-                                obj.mat == MAT_LIGHT,
+                                matIsEmissive(obj.mat),
                                 6 + (int)(obj.r * 8.f), obj.r * 2.f, 0.05f,
                                 0.8f, true);
         }
@@ -1223,7 +1212,7 @@ void doBreak() {
             changed = true;
             float3 c = f3((gx + 2) * SMALL_SIZE, (gy + 2) * SMALL_SIZE,
                           (gz + 2) * SMALL_SIZE);
-            spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 12,
+            spawnBreakParticles(c, breakColor(m), matIsEmissive(m), 12,
                                 0.5f, 0.045f, 0.7f, false);
         } else {
             changed = g_world.setSmallLocal(sx, sy, sz, MAT_EMPTY);
@@ -1234,7 +1223,7 @@ void doBreak() {
                 float3 c = f3((float)sx * SMALL_SIZE + SMALL_SIZE * 0.5f,
                               (float)sy * SMALL_SIZE + SMALL_SIZE * 0.5f,
                               (float)sz * SMALL_SIZE + SMALL_SIZE * 0.5f);
-                spawnBreakParticles(c, breakColor(m), m == MAT_LIGHT, 4,
+                spawnBreakParticles(c, breakColor(m), matIsEmissive(m), 4,
                                     SMALL_SIZE, 0.02f, 0.5f, false);
             }
         }
@@ -1254,7 +1243,7 @@ void doBreak() {
                 g_fluid.invalidateSources();
             }
             spawnBreakParticles(f3(pk.cx + 0.5f, pk.cy + 0.5f, pk.cz + 0.5f),
-                                breakColor(m), m == MAT_LIGHT, 16,
+                                breakColor(m), matIsEmissive(m), 16,
                                 1.f, 0.09f, 1.0f, false);
         }
     }

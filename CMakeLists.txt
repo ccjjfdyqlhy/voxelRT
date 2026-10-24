@@ -110,6 +110,7 @@ add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
 
 add_executable(voxelrt
     src/main.cpp
+    src/materials.cpp
     src/rt3/rt3_backend.cu
     src/rt3/rt3_mesh.cu
     src/world.cpp
@@ -150,7 +151,7 @@ endif()
 add_dependencies(voxelrt voxelrt_optix_ptx)
 
 # offline render test (no X11 needed)
-add_executable(voxeltest src/test_render.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
+add_executable(voxeltest src/test_render.cpp src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxeltest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxeltest PRIVATE CUDA::cudart)
@@ -170,7 +171,7 @@ target_compile_options(voxelrt PRIVATE
 
 # offline renderer for a save scene (no X11): agent-facing camera control.
 # Loads saves/<scene>/ and renders one or more views to PPM.
-add_executable(voxelshot src/voxelshot.cpp src/world.cpp src/terrain.cpp src/savegame.cpp
+add_executable(voxelshot src/voxelshot.cpp src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp
     src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxelshot PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -185,7 +186,7 @@ target_compile_options(voxelshot PRIVATE
 )
 
 # GPU regression suite: uses synthetic worlds, never the player's saves.
-add_executable(voxelregress src/test_optimizations.cpp src/world.cpp src/terrain.cpp
+add_executable(voxelregress src/test_optimizations.cpp src/materials.cpp src/world.cpp src/terrain.cpp
     src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxelregress PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -198,7 +199,7 @@ enable_testing()
 add_test(NAME render_regression COMMAND voxelregress)
 
 # Water model and swimming physics (headless, CPU only).
-add_executable(voxelwatertest src/test_water.cpp src/world.cpp src/terrain.cpp
+add_executable(voxelwatertest src/test_water.cpp src/materials.cpp src/world.cpp src/terrain.cpp
     src/savegame.cpp src/textures.cpp src/physics.cpp src/renderer.cu src/fluid.cpp
     src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu src/mesh.cpp)
 target_include_directories(voxelwatertest PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -214,7 +215,7 @@ set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
 # window, no world, no GPU work).
 # main.cpp is compiled with VOXELRT_TEST_MAIN so its main() is renamed out of
 # the way and the test provides its own entry point
-add_executable(adaptivetest src/test_adaptive.cpp src/ui.cpp src/title_intro.cpp
+add_executable(adaptivetest src/test_adaptive.cpp src/materials.cpp src/ui.cpp src/title_intro.cpp
     src/config.cpp src/savegame.cpp src/hwinfo.cpp src/world.cpp src/terrain.cpp
     src/physics.cpp src/particles.cpp src/fluid.cpp src/textures.cpp
     src/mesh.cpp src/rt_optix.cpp src/renderer.cu
@@ -246,7 +247,7 @@ set_tests_properties(render_regression render_dual_regression render_optix_regre
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 77
                WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 
-add_executable(voxelbench src/bench_render.cpp src/world.cpp src/terrain.cpp
+add_executable(voxelbench src/bench_render.cpp src/materials.cpp src/world.cpp src/terrain.cpp
     src/savegame.cpp src/textures.cpp src/mesh.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -287,7 +288,7 @@ target_compile_options(rt3bench PRIVATE
 # compares it against the CPU mesher in src/mesh.cpp.
 add_executable(rt3meshbench src/rt3/rt3_mesh_bench.cpp src/rt3/rt3_mesh.cu
     src/rt3/rt3_backend.cu
-    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/materials.cpp src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
     src/rt_optix.cpp src/renderer.cu)
 target_include_directories(rt3meshbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(rt3meshbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
@@ -303,7 +304,7 @@ target_compile_options(rt3meshbench PRIVATE
 # the GPU and appends the small-block geometry on the CPU. This checks that
 # the appended triangles are actually linked (index bias) and reach the GAS.
 add_executable(rt3_subdiv_test src/rt3/rt3_subdiv_test.cpp
-    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(rt3_subdiv_test PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(rt3_subdiv_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
@@ -322,7 +323,7 @@ set_tests_properties(rt3_subdiv PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
 # RT3 backend regressions: the far-LOD proxies must not float above the
 # ground (coordinate space) and a newly placed block must show its material.
 add_executable(rt3_regress_test src/rt3/rt3_regress_test.cpp
-    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(rt3_regress_test PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(rt3_regress_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
@@ -342,7 +343,7 @@ set_tests_properties(rt3_regress PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
 # the same in the RT3 backend as in the reference backends, with the full
 # lighting path (sun + shadows + GI + sky).
 add_executable(rt3_material_test src/rt3/rt3_material_test.cpp
-    src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
+    src/materials.cpp src/world.cpp src/terrain.cpp src/savegame.cpp src/textures.cpp src/mesh.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_include_directories(rt3_material_test PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(rt3_material_test PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})

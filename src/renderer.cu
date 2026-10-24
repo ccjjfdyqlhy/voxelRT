@@ -3,6 +3,7 @@
 // 8x8x8 small-block grids, plus analytic spheres.
 
 #include "renderer.h"
+#include "materials.h"
 #include "rt3/rt3_backend.h"
 #include <cstdio>
 #include <algorithm>
@@ -224,6 +225,7 @@ struct DevCtx {
     FarGridGPU far;
     int ringX=0,ringY=0,ringZ=0;
     float lodStart=0;
+    MaterialGPU* mats = nullptr;      // 256-entry material table (materials.h)
     int       id = -1;             // CUDA device index
     // frame buffers: fb/depth are full-frame sized (absolute row indexing in
     // the kernels); the accum/feature buffers are tile-local
@@ -320,6 +322,16 @@ bool devAllocWorld(DevCtx& d) {
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
     CUDA_CHECK(cudaMalloc(&d.texOffset, (MAX_TEX + 1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d.texSize, MAX_TEX * sizeof(int)));
+    // material table: 256 packed entries, indexed by material id
+    if (!d.mats)
+        CUDA_CHECK(cudaMalloc(&d.mats, 256 * sizeof(MaterialGPU)));
+    {
+        std::vector<MaterialGPU> table;
+        materials_gpu_table(table);
+        CUDA_CHECK(cudaMemcpy(d.mats, table.data(),
+                              256 * sizeof(MaterialGPU),
+                              cudaMemcpyHostToDevice));
+    }
     CUDA_CHECK(cudaMemset(d.large,  0, INITIAL_WORLD_CELLS));
     CUDA_CHECK(cudaMemset(d.subdiv, 0xFF,
                           INITIAL_WORLD_CELLS * sizeof(int32_t)));
@@ -367,6 +379,7 @@ void devFreeWorld(DevCtx& d) {
     d.spheres = nullptr; d.numSpheres = 0; d.worldCap = 0;
     d.texData = nullptr; d.texOffset = nullptr; d.texSize = nullptr;
     d.texCount = 0; d.texDataCap = 0;
+    cudaFree(d.mats); d.mats = nullptr;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -765,6 +778,7 @@ void gpuCheck(cudaError_t e,const char* operation) {
 WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;
     w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
+    w.mats=d.mats;
     w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
     w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
     w.cloudCenter=cam.pos;

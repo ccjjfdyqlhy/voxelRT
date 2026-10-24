@@ -23,6 +23,10 @@ struct Rt3MeshWorld {
     const uint8_t* large = nullptr;  // device pointer, cX*cY*cZ*512 bytes
     int cX = 0, cY = 0, cZ = 0;       // window size in chunks
     int ringX = 0, ringY = 0, ringZ = 0;
+    // device pointer to the 256-entry MaterialGPU table (renderer.h): the
+    // face-culling rule needs the dielectric kind of a material. Null falls
+    // back to the built-in dielectric ids (glass / acrylic / water).
+    Rt3DevicePtr mats = 0;
 };
 
 // Persistent output buffers. The meshes of all chunks are packed back to

@@ -34,16 +34,22 @@ struct Rect {
     uint8_t mat, axis, sign, slice;
 };
 
-__device__ __forceinline__ bool dielectric(uint8_t m) {
+// Dielectric test through the material table (mats may be null on worlds
+// that never uploaded one; the built-in ids then keep the old behaviour).
+__device__ __forceinline__ bool dielectric(const Rt3MeshWorld& w, uint8_t m) {
+    if (w.mats) {
+        const MaterialGPU* mats = (const MaterialGPU*)w.mats;
+        return (int)mats[m].optical.z == MK_DIELECTRIC;
+    }
     return m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER;
 }
 
 // Same rule as the CPU mesher: a face is visible against empty space, and
 // between two different dielectrics only once.
-__device__ __forceinline__ bool visibleFace(uint8_t m, uint8_t n) {
+__device__ __forceinline__ bool visibleFace(const Rt3MeshWorld& w, uint8_t m, uint8_t n) {
     if (!m || m == MAT_SUBDIV) return false;
     if (!n) return true;
-    if (!dielectric(m) && !dielectric(n)) return false;
+    if (!dielectric(w, m) && !dielectric(w, n)) return false;
     return m != n && m > n;
 }
 
@@ -99,7 +105,7 @@ __global__ void rt3_mesh_rects(const Rt3MeshWorld w, const int* chunkList,
                                          by + y + (axis == 1 ? sign : 0),
                                          bz + z + (axis == 2 ? sign : 0));
             if (m == MAT_SUBDIV || nm == MAT_SUBDIV) continue;
-            if (visibleFace(m, nm)) mask[v * CHUNK + u] = m;
+            if (visibleFace(w, m, nm)) mask[v * CHUNK + u] = m;
         }
     }
 

@@ -36,7 +36,19 @@ MAT_SAND = 12
 MAT_SNOW = 13
 MAT_WATER = 14
 MAT_COUNT = 15
-MAT_TEX_BASE = 16             # texture materials: 16..255
+MAT_TEX_BASE = 16             # texture materials: 16..245
+MAT_TEX_MAX = 245
+MAT_NAT_BASE = 246            # natural series (materials.cfg): 246..255
+MAT_GRAVEL = 246
+MAT_CLAY = 247
+MAT_MUD = 248
+MAT_SANDSTONE = 249
+MAT_LIMESTONE = 250
+MAT_GRANITE = 251
+MAT_BASALT = 252
+MAT_MOSS = 253
+MAT_ICE = 254
+MAT_PERMAFROST = 255
 
 MATERIAL_NAMES = {
     MAT_EMPTY: "Empty",
@@ -54,6 +66,16 @@ MATERIAL_NAMES = {
     MAT_SAND: "Sand",
     MAT_SNOW: "Snow",
     MAT_WATER: "Water",
+    MAT_GRAVEL: "Gravel",
+    MAT_CLAY: "Clay",
+    MAT_MUD: "Mud",
+    MAT_SANDSTONE: "Sandstone",
+    MAT_LIMESTONE: "Limestone",
+    MAT_GRANITE: "Granite",
+    MAT_BASALT: "Basalt",
+    MAT_MOSS: "Moss",
+    MAT_ICE: "Ice",
+    MAT_PERMAFROST: "Permafrost",
 }
 
 # ---------------------------------------------------------------- journal

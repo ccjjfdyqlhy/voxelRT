@@ -80,31 +80,15 @@ enum MatId : uint8_t {
 // texture is a first-class material that flows through the existing uint8
 // storage (cells / sub-grids / spheres / journal) unchanged. Textures are
 // diffuse surfaces sampled via per-face UV (blocks) or spherical UV (spheres).
+// The range ends at 245: 246..255 is the natural series of the extensible
+// material table (materials.h / materials.cfg).
 static constexpr uint8_t MAT_TEX_BASE = 16;
-static constexpr uint8_t MAT_TEX_MAX  = 255; // last usable texture material id
-static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 240
+static constexpr uint8_t MAT_TEX_MAX  = 245; // last usable texture material id
+static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 230
+static constexpr uint8_t MAT_NAT_BASE = 246; // first natural-series material
 
-HD inline bool matIsTexture(uint8_t m) { return m >= MAT_TEX_BASE; }
+HD inline bool matIsTexture(uint8_t m) { return m >= MAT_TEX_BASE && m <= MAT_TEX_MAX; }
 HD inline int  matTexId(uint8_t m)     { return (int)m - MAT_TEX_BASE; }
-
-inline const char* matName(uint8_t m) {
-    switch (m) {
-        case MAT_QUARTZ:  return "Quartz";
-        case MAT_MIRROR:  return "Mirror";
-        case MAT_GOLD:    return "Gold";
-        case MAT_GLASS:   return "Glass";
-        case MAT_ACRYLIC: return "Acrylic";
-        case MAT_LIGHT:   return "Light";
-        case MAT_STONE:   return "Stone";
-        case MAT_DIRT:    return "Dirt";
-        case MAT_PLANT:   return "Plant";
-        case MAT_GRASS:   return "Grass";
-        case MAT_SAND:    return "Sand";
-        case MAT_SNOW:    return "Snow";
-        case MAT_WATER:   return "Water";
-        default:          return "?";
-    }
-}
 
 // ---------------------------------------------------------------- water
 // Number of directional waves in the shared wave field (the table itself lives
@@ -125,6 +109,32 @@ struct WaterParams {
 struct SphereObj {
     float x, y, z, r;
     int   mat;
+};
+
+// material behaviour classes (optical) and flag bits (physical). Shared ABI:
+// used by the shaders through MaterialGPU and by the host MaterialDef table.
+enum MatKind : uint8_t {
+    MK_DIFFUSE    = 0, // lambertian surface (quartz, stone, ...)
+    MK_METAL      = 1, // perfect mirror with a per-bounce tint (mirror, gold)
+    MK_DIELECTRIC = 2, // refractive, sun-transmitting (glass, acrylic, water)
+    MK_EMISSIVE   = 3, // light source (light)
+};
+enum MatFlags : uint8_t {
+    MF_SOLID   = 1 << 0, // blocks movement / has AABB collision
+    MF_LIQUID  = 1 << 1, // passable medium (fluid sim, swimming)
+    MF_PLANT   = 1 << 2, // foliage: LOD may simplify, no unit break
+    MF_NATURAL = 1 << 3, // natural category: terrain surface, block-only item
+};
+
+// Packed per-material optical/physical properties, uploaded to every device
+// and indexed by material id (256 entries, undefined ids = quartz fallback).
+// Built from the MaterialDef table (materials.h) -- the shader never
+// hard-codes a material any more.
+struct MaterialGPU {
+    float4 albedo;   // rgb surface colour, w unused
+    float4 emission; // rgb emission colour, w = emission strength
+    float4 optical;  // x ior, y frost, z MatKind, w MatFlags bits
+    float4 tint;     // rgb metal bounce / dielectric crossing tint
 };
 
 // ---------------------------------------------------------------- math
@@ -239,6 +249,8 @@ struct WorldGPU {
     const int*       texOffset;  // per-texture start offset (count + 1)
     const int*       texSize;    // per-texture packed w | (h << 16)
     int              texCount;
+    // ---- material table (256 entries, device memory, indexed by material id)
+    const MaterialGPU* mats = nullptr;
 };
 
 bool               rt_init(int w, int h);
