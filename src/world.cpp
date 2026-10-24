@@ -576,6 +576,10 @@ static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,std::str
     FarLODData f;f.cx=cx;f.cy=cy;f.cz=cz;f.size=size;
     f.cells.assign((size_t)size*size*size,0);
     if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);return f;}
+    // the sky layer overlaps this grid? (band field of floating islands)
+    const int64_t skyCell0 = std::max<int64_t>(0, (int64_t)(SKY_BASE_Y/CHUNK) - cy);
+    const int64_t skyCell1 = std::min<int64_t>(size-1, (int64_t)(SKY_TOP_Y/CHUNK) - cy);
+    const bool skyVisible = skyCell0 <= skyCell1;
     for(int z=0;z<size;++z) for(int x=0;x<size;++x) {
         int top;uint8_t surface;bool water;
         terrainLODColumn((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,top,surface,water);
@@ -584,6 +588,17 @@ static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,std::str
         if(minY<=maxY){f.includeY(minY);f.includeY(maxY);}
         if(water) for(int64_t ay=floorDiv(top,CHUNK)+1;ay<=0;++ay) {
             int64_t y=ay-cy;if(y>=0&&y<size){f.cells[((size_t)z*size+y)*size+x]=MAT_WATER;f.includeY((int)y);}
+        }
+        if(skyVisible) {
+            int64_t spans[6];
+            int n=skyLODSpans((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,spans);
+            for(int i=0;i<n;++i) {
+                int64_t y0=std::max<int64_t>(skyCell0,floorDiv(spans[i*2],CHUNK)-cy);
+                int64_t y1=std::min<int64_t>(skyCell1,floorDiv(spans[i*2+1]-1,CHUNK)-cy);
+                for(int64_t y=y0;y<=y1;++y)
+                    f.cells[((size_t)z*size+y)*size+x]= y==y1?MAT_GRASS:MAT_STONE;
+                if(y0<=y1){f.includeY((int)y0);f.includeY((int)y1);}
+            }
         }
     }
     save_read_far_lod(f,directory);

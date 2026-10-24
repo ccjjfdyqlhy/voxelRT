@@ -23,7 +23,7 @@ int main(int argc,char** argv) {
     int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0;
     const char* workload="demo";const char* image=nullptr;float dayTime=210.f;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
@@ -99,11 +99,63 @@ int main(int argc,char** argv) {
                 w.setLargeAbs(tx+x,top+y,tz+z,MAT_LIGHT);
         }
     }
+    if(!strcmp(workload,"islands")) {
+        // the sky layer: stand on a floating island and look across the
+        // band field (low islands, then the floating mountain ranges)
+        // pass 0: an island with a floating range rising to its east;
+        // pass 1: any island; pass 2: on a summit
+        auto peakTop = [](int64_t px, int64_t pz) {
+            int64_t sp[6];int n=skyLODSpans(px,pz,sp);
+            int64_t best=0;
+            for(int i=0;i<n;++i)
+                if(sp[i*2+1]>=1280&&sp[i*2+1]<=1568)
+                    best=sp[i*2+1];
+            return best;
+        };
+        auto isIslandCol = [](int64_t px, int64_t pz) {
+            int64_t sp[6];int n=skyLODSpans(px,pz,sp);
+            for(int i=0;i<n;++i)
+                if(sp[i*2+1]<=1152&&sp[i*2+1]-sp[i*2]>10)return sp[i*2+1];
+            return (int64_t)0;
+        };
+        int64_t bx=0,bz=0,top=0;bool found=false;
+        for(int pass=0;pass<3&&!found;++pass)
+        for(int64_t r=0;r<=2048&&!found;r+=16)
+            for(int a=0;a<8&&!found;++a){
+                int64_t px=64+(r?(int64_t)(cosf(a*0.7853982f)*r):0);
+                int64_t pz=90+(r?(int64_t)(sinf(a*0.7853982f)*r):0);
+                int64_t t=pass==2?peakTop(px,pz):isIslandCol(px,pz);
+                if(!t)continue;
+                if(pass==0) { // a floating range rising anywhere to the east
+                    bool seen=false;
+                    for(int64_t dx=96;dx<=384&&!seen;dx+=96)
+                        if(peakTop(px+dx,pz)||peakTop(px+dx,pz+48))seen=true;
+                    if(!seen)continue;
+                }
+                bx=px;bz=pz;top=t;found=true;
+            }
+        if(!found){fprintf(stderr,"no sky island found\n");return 1;}
+
+        w.winCX=bx/8-w.winChunksX/2;w.winCZ=bz/8-w.winChunksZ/2;
+        w.winCY=(int64_t)floorf((float)(top+20)/8.f)-w.winChunksY/2;
+        c.pos=f3((float)((bx/8)*8+4-w.originBlockX()),(float)(top+5-w.originBlockY()),(float)((bz/8)*8+4-w.originBlockZ()));
+        target=c.pos+f3(190,-8,50);c.cloudQuality=2;
+        w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
+    }
     c.fwd=norm3(target-c.pos);c.right=norm3(cross3(c.fwd,f3(0,1,0)));c.up=norm3(cross3(c.right,c.fwd));
     c.originX=(float)w.originX();c.originY=(float)w.originY();c.originZ=(float)w.originZ();
     setWaterParams(c,(double)c.dayTime,w.originX(),w.originZ());
     w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
     auto t=Clock::now();w.syncGPU();rt_wait();printf("initial_sync_ms=%.3f chunks=%zu\n",elapsed(t),w.cache().size());
+    if(!strcmp(workload,"islands")) {
+        // the profile spans ignore trees and carving: lift the camera out of
+        // anything solid before looking around
+        int ly=(int)floorf(c.pos.y);
+        while(ly<1500 && w.largeAtLocal((int)c.pos.x,ly,(int)c.pos.z)!=MAT_EMPTY) ++ly;
+        c.pos.y=(float)ly+4.f;
+        target=c.pos+f3(300,55,50); // up at the floating ranges
+        w.setViewPosition(c.pos);w.syncGPU();rt_wait();
+    }
     if(lod){t=Clock::now();w.waitFarLOD();printf("far_build_wait_ms=%.3f grid=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().cells.size());}
     for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
     for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}

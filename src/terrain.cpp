@@ -623,8 +623,192 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
     }
 }
 
+// ------------------------------------------------------------- sky layer
+// Above SKY_BASE_Y the overworld generator gives way to the SKY BIOME: a
+// band field of floating islands and floating mountain ranges hanging in
+// the void. Three bands (chunk-aligned so a chunk is either overworld or
+// sky, never both):
+//   low islands  [1024, 1152)  small classic floating islands
+//   mountains    [1184, 1568)  a slab with ridged ranges rising ~300 blocks
+//                              out of it -- the huge vertical span
+//   high islands [1600, 1712)  sparse, small
+// Every band is shaped by a 2D column profile (region mask, thickness,
+// taper) plus 3D noise for the ragged top and the dripping underside.
+constexpr int64_t SKY_CHUNK   = SKY_BASE_Y / CHUNK;          // 128
+
+struct SkySpan { int64_t bot, top; };  // solid blocks in [bot, top)
+
+struct SkyCol {
+    SkySpan a, b, c;      // the three bands (top exclusive; bot >= top = empty)
+    float slabTop;        // band B: the mountain base slab's surface
+    bool tree;            // an oak anchors on this column (islands)
+    bool treeB;           // a spruce anchors on this column (mountains)
+    int treeH;
+};
+
+// 2D column profile of the sky layer (about one overworld column's cost)
+SkyCol skyProfile(int64_t bx, int64_t bz) {
+    SkyCol sc{};
+    sc.a.top = sc.a.bot = sc.b.top = sc.b.bot = sc.c.top = sc.c.bot = 0;
+    sc.slabTop = 0.f;
+
+    double x = (double)bx, z = (double)bz;
+    // the island field lives on its own warped domain: sky geography is
+    // independent of the overworld below
+    double wx = x + ((double)fbm2(x * 0.0028 + 511.3, z * 0.0028 + 97.9, 3) - 0.5) * 140.0;
+    double wz = z + ((double)fbm2(x * 0.0028 + 213.1, z * 0.0028 + 403.7, 3) - 0.5) * 140.0;
+
+    float isl   = fbm2(wx * 0.0021 + 31.7,  wz * 0.0021 + 87.1, 4);
+    float isl2  = fbm2(wx * 0.006 + 141.9,  wz * 0.006 + 17.3, 3);
+    float mount = ridged2(wx * 0.0033 + 77.7, wz * 0.0033 + 23.3, 4);
+    float regionB = smoothstepf(0.62f, 0.80f,
+                                fbm2(wx * 0.0016 + 611.1, wz * 0.0016 + 217.7, 4));
+
+    // ---- band A: small islands. The region strength tapers the thickness,
+    // so island edges thin out to points before breaking into rubble.
+    float rA = smoothstepf(0.60f, 0.78f, isl);
+    if (rA > 0.02f) {
+        float hills = fbm2(wx * 0.012 + 71.3, wz * 0.012 + 313.9, 3);
+        float thick = (5.f + isl2 * 16.f) * smoothstepf(0.02f, 0.45f, rA);
+        float aTop = (float)SKY_BASE_Y + 44.f + hills * 10.f + isl * 24.f;
+        float drop = thick * (1.1f + 1.4f * rA) + isl2 * 10.f;
+        sc.a.top = aTop;
+        sc.a.bot = aTop - thick - drop * rA;
+    }
+
+    // ---- band B: floating mountain ranges. A thick slab ripped out of the
+    // world, with ridged ranges rising out of it; the underside tapers with
+    // the region strength, so the range ends hang in the air.
+    if (regionB > 0.02f) {
+        float slabHills = fbm2(wx * 0.008 + 401.7, wz * 0.008 + 97.1, 3);
+        sc.slabTop = (float)(SKY_BASE_Y + 176) + slabHills * 14.f;
+        float slabThick = (20.f + 34.f * regionB) * smoothstepf(0.02f, 0.4f, regionB);
+        float mH = mount * mount * 300.f * regionB;
+        sc.b.top = sc.slabTop + mH;
+        sc.b.bot = sc.slabTop - slabThick - mH * 0.25f * regionB;
+    }
+
+    // ---- band C: sparse high islands
+    float rC = smoothstepf(0.66f, 0.84f, fbm2(wx * 0.0019 + 921.3, wz * 0.0019 + 517.9, 4));
+    if (rC > 0.02f) {
+        float hills = fbm2(wx * 0.011 + 271.9, wz * 0.011 + 711.3, 3);
+        float thick = (4.f + isl2 * 10.f) * smoothstepf(0.02f, 0.45f, rC);
+        float cTop = (float)(SKY_BASE_Y + 584) + hills * 8.f + rC * 18.f;
+        sc.c.top = cTop;
+        sc.c.bot = cTop - thick - thick * 1.3f * rC;
+    }
+
+    // trees: oaks on island tops, spruces on the mountain meadows
+    float roll = hashf2(bx * 23 + 1, bz * 31 + 7);
+    sc.tree = roll < 0.020f;
+    sc.treeB = roll > 0.985f;
+    sc.treeH = 4 + (int)(hashf2(bx * 5 + 3, bz * 9 + 1) * 2.99f);
+    return sc;
+}
+
+// material of one sky cell: depth counts from the band's top surface,
+// under from its bottom; strat is the 3D strata noise
+uint8_t skyBlock(const SkyCol& sc, int band, float slabTop, int depth,
+                 int under, float slope, float strat) {
+    const NatMats M = natMats();
+    // the mountain slab reports depth from its own surface
+    if (band == 1) {
+        float alt = slabTop + depth; // height above the slab
+        if (depth <= 0 && alt > 150.f) return MAT_SNOW;   // the snow caps
+        if (depth == 0) return alt > 110.f ? MAT_STONE : MAT_GRASS;
+        if (depth <= 2 && alt > 110.f) return slope > 1.2f ? M.gravel : MAT_STONE;
+        if (depth <= 3) return MAT_DIRT;
+    } else {
+        if (depth == 0) return strat > 0.78f ? M.moss : MAT_GRASS;
+        if (depth <= 3) return strat > 0.85f ? M.clay : MAT_DIRT;
+    }
+    // the underside drips away: the first layers under the core are bare rock
+    if (under < 3) return strat > 0.55f ? M.gravel : MAT_STONE;
+    if (depth > 16) return strat > 0.60f ? M.basalt : M.granite;
+    if (depth > 5) {
+        if (strat > 0.64f) return M.granite;
+        if (strat < 0.36f) return M.limestone;
+    }
+    return MAT_STONE;
+}
+
+void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
+    const int64_t c0x = cx * CHUNK, c0y = cy * CHUNK, c0z = cz * CHUNK;
+    for (int lx = 0; lx < CHUNK; ++lx)
+        for (int lz = 0; lz < CHUNK; ++lz) {
+            int64_t ax = c0x + lx, az = c0z + lz;
+            SkyCol sc = skyProfile(ax, az);
+            SkyCol sn = skyProfile(ax, az + 1);
+            for (int band = 0; band < 3; ++band) {
+                SkySpan sp = band == 0 ? sc.a : band == 1 ? sc.b : sc.c;
+                SkySpan spn = band == 0 ? sn.a : band == 1 ? sn.b : sn.c;
+                int64_t y0 = (int64_t)ceilf(sp.bot), y1 = (int64_t)ceilf(sp.top);
+                if (y0 < c0y) y0 = c0y;
+                if (y1 > c0y + CHUNK) y1 = c0y + CHUNK;
+                for (int64_t ay = y0; ay < y1; ++ay) {
+                    if (ay < GEN_MIN_Y || ay > GEN_MAX_Y) continue;
+                    int depth = (int)(sp.top - 1.f - (float)ay);
+                    int under = (int)((float)ay - sp.bot);
+                    // ragged top and a dripping, tapering underside
+                    float carveT = (vnoise3((double)ax * 0.07 + 3.1,
+                                            (double)ay * 0.07 + 9.7,
+                                            (double)az * 0.07 + 5.3) - 0.5f) * 2.5f;
+                    float carveB = (vnoise3((double)ax * 0.05 + 17.9,
+                                            (double)ay * 0.05 + 3.3,
+                                            (double)az * 0.05 + 21.7) - 0.5f) * 4.5f;
+                    if (depth < -(int)carveT || under < (int)carveB) continue;
+                    float slope = fabsf(sp.top - spn.top);
+                    float strat = fbm3((double)ax * 0.009 + 41.3,
+                                       (double)ay * 0.009 + 17.9,
+                                       (double)az * 0.009 + 71.7, 2);
+                    ch.cells[(lz * CHUNK + (int)(ay - c0y)) * CHUNK + lx] =
+                        skyBlock(sc, band, sc.slabTop, depth, under, slope, strat);
+                }
+            }
+            // small plants on the grassy island tops
+            for (int band = 0; band < 3; band += 2) {
+                SkySpan sp = band == 0 ? sc.a : sc.c;
+                int64_t topSolid = (int64_t)ceilf(sp.top) - 1;
+                if (topSolid < c0y || topSolid >= c0y + CHUNK) continue;
+                if (topSolid < SEA_LEVEL) continue;
+                if (hashf2(ax * 3 + 1, az * 3 + 7) < 0.10f) {
+                    int sly = (int)(topSolid + 1 - c0y) * SUB_SCALE;
+                    ch.setSmall(lx * SUB_SCALE + 3, sly, lz * SUB_SCALE + 3,
+                                MAT_PLANT);
+                }
+            }
+        }
+
+    // trees on the sky islands: oaks on the low/high bands, spruces on the
+    // mountain meadows. Same re-derivation contract as the overworld: every
+    // chunk stamps the parts of the neighbouring columns' trees that reach
+    // into it.
+    constexpr int TREE_MARGIN = 3;
+    for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
+        for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz) {
+            int64_t ax = c0x + lx, az = c0z + lz;
+            SkyCol sc = skyProfile(ax, az);
+            for (int band = 0; band < 3; ++band) {
+                bool isTree = band == 1 ? sc.treeB : sc.tree;
+                if (!isTree) continue;
+                SkySpan sp = band == 0 ? sc.a : band == 1 ? sc.b : sc.c;
+                int64_t topSolid = (int64_t)ceilf(sp.top) - 1;
+                if (topSolid < SEA_LEVEL) continue;
+                if (band == 1 && sp.top >= sc.slabTop + 130.f)
+                    continue; // spruces only on the meadows, not the peaks
+                TreePlan t{band == 1 ? TREE_SPRUCE : TREE_OAK,
+                           sc.treeH,
+                           (uint32_t)(ihash2(ax * 37 + 1, az * 17 + 9) >> 32)};
+                int64_t y0 = topSolid + 1, y1 = topSolid + 1 + t.height + 2;
+                if (y1 < c0y || y0 >= c0y + CHUNK) continue;
+                stampTree(ch, c0x, c0y, c0z, ax, topSolid, az, t);
+            }
+        }
+}
+
 // ------------------------------------------------------------------ chunk
 void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
+    if (cy >= SKY_CHUNK) { generateSkyChunk(cx, cy, cz, ch); return; }
     const int64_t c0x = cx * CHUNK, c0y = cy * CHUNK, c0z = cz * CHUNK;
 
     // shape ring: the 8x8 columns plus a 1-wide border (one shape evaluation
@@ -797,6 +981,16 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     generateChunk(cx, cy, cz, ch);
+}
+
+// coarse spans of one sky column for the far-LOD grid (2D only, no carving)
+int skyLODSpans(int64_t bx, int64_t bz, int64_t out[6]) {
+    SkyCol sc = skyProfile(bx, bz);
+    int n = 0;
+    if (sc.a.top > sc.a.bot + 1) { out[n++] = (int64_t)ceilf(sc.a.bot); out[n++] = (int64_t)ceilf(sc.a.top); }
+    if (sc.b.top > sc.b.bot + 1) { out[n++] = (int64_t)ceilf(sc.b.bot); out[n++] = (int64_t)ceilf(sc.b.top); }
+    if (sc.c.top > sc.c.bot + 1) { out[n++] = (int64_t)ceilf(sc.c.bot); out[n++] = (int64_t)ceilf(sc.c.top); }
+    return n / 2; // span count; out holds {bot, top} per span
 }
 
 void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& water) {

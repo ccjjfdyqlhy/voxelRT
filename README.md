@@ -39,6 +39,15 @@ procedurally generated world and arbitrary-precision coordinates.
   hash and stamped by every chunk it touches, so canopies cross chunk
   borders seamlessly; the distant LOD grows tree proxies so forests stay
   visible from far away.
+- **The sky layer** (above Y=1024): the overworld generator gives way to a
+  band field of floating terrain — small classic floating islands, floating
+  mountain ranges whose slabs and ridged peaks span ~380 blocks of vertical
+  depth, and a sparse high-island band. The sky biome has its own surfaces
+  (grass and moss tops, dripping tapered undersides of gravel and stone,
+  snow caps above the mountain meadows), oak trees on the islands, spruces
+  on the meadows, and the far LOD carries the coarse spans so the floating
+  ranges are visible from across the void. Chunk-aligned, so a chunk is
+  either overworld or sky, never both.
 - **Stable-light cache** (Source-style, online): the indirect light of the
   scene is cached per chunk in a 2x2x2 irradiance-probe grid keyed by
   absolute chunk coordinates - the *stable* light. Converged probes let the
@@ -292,7 +301,7 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | `Shift` | Sprint |
 | `F` | Toggle fly mode |
 | `C` | Fly down; swim down while submerged |
-| `E` | Item catalog |
+| `E` | Item catalog (category tabs, wheel scrolls) |
 | `X` | Clear selected hotbar slot |
 | `1..9` / mouse wheel | Select hotbar slot |
 | Left mouse | Break block |
