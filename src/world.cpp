@@ -445,6 +445,7 @@ void World::buildMeta(int slot) {
     if(!meta.nonempty){winMeta[slot]=meta;return;}
     meta.uniform=materials[0];
     for(int i=1;i<CHUNK_CELLS;++i) if(materials[i]!=meta.uniform) {meta.uniform=0;break;}
+    meta.lod8=dominant(materials,CHUNK_CELLS); // the 8-unit LOD level
     for(int z=0;z<4;++z) for(int y=0;y<4;++y) for(int x=0;x<4;++x) {
         uint8_t samples[8]; int k=0;bool any=false;
         for(int dz=0;dz<2;++dz) for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx) {
