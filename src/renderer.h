@@ -45,7 +45,11 @@ static constexpr int   SET_LARGE  = CHUNK * SET_CHUNKS;    // 64 large blocks
 static constexpr int   MAX_WIN_W  = MAX_CHUNKS_XZ * CHUNK; // 1024
 static constexpr size_t MAX_LARGE_CELLS = (size_t)MAX_WIN_W * MAX_WIN_W * MAX_WIN_W;
 static constexpr int   SUB_CELLS  = SUB_SCALE * SUB_SCALE * SUB_SCALE; // 512
-static constexpr int   MAX_SUBDIV = 32768; // max subdivided large cells in window
+// Hard ceiling of the window sub-grid pool. The effective cap is the
+// user-configurable subdiv_pool_slots setting (rt_pool_slots()); this only
+// bounds what the setting may ask for.
+static constexpr int   MAX_SUBDIV_CAP = 1 << 20; // max subdivided large cells in window
+static constexpr int   DEFAULT_SUBDIV = 1 << 18; // 262144 slots = 128 MB per copy
 static constexpr int   MAX_SPHERES= 1024;
 static constexpr float SMALL_SIZE = 1.0f / SUB_SCALE; // 0.125
 
@@ -240,7 +244,10 @@ struct FarGridGPU {
 struct WorldGPU {
     const uint8_t*   large;      // cX*cY*cZ*CHUNK_CELLS bytes
     const int32_t*   subdivIdx;  // same count, -1 = none
-    const uint8_t*   subpool;    // MAX_SUBDIV * SUB_CELLS bytes
+    const uint8_t*   subpool;    // pool slots * SUB_CELLS bytes
+    const uint8_t*   submask;    // pool slots * 1 byte: 8-bit medium-group
+                                 // occupancy per slot (bit = (mz*2+my)*2+mx);
+                                 // the sub-cell DDA skips empty groups
     const SphereObj* spheres;
     int              numSpheres;
     int              cX, cY, cZ; // window size in chunks
@@ -285,6 +292,11 @@ struct WorldGPU {
     // rate; the DIRECT sun light and the analytic sky ambient stay live
     // (the "changing light"). Null until the first upload.
     const float4* probes = nullptr;
+    // capacity of the probes buffer in window chunks: probeLocate indexes it
+    // by ring-packed window slot, and the buffer only grows on the upload
+    // paths - without this bound a window larger than the buffer reads past
+    // its end (mapped VRM garbage, or a fault when the layout leaves a hole)
+    int probeCap = 0;
 };
 
 bool               rt_init(int w, int h);
@@ -298,7 +310,8 @@ void rt_set_window(int x, int y, int z, int rx, int ry, int rz,
 void rt_upload_meta(const ChunkMeta* meta, int count);
 void rt_upload_updates(const int* chunks, int n, const uint8_t* large,
                        const int32_t* subdiv, const ChunkMeta* meta,
-                       const int* slots, int ns, const uint8_t* pool);
+                       const int* slots, int ns, const uint8_t* pool,
+                       const uint8_t* mask);
 void rt_upload_far(const uint8_t* cells, int size, float3 origin, float distance,
                    int minY = 0, int maxY = -1);
 void rt_set_far_origin(float3 origin);
@@ -311,14 +324,20 @@ bool               rt_resize(int w, int h); // reallocate frame buffers (render 
 void               rt_shutdown();
 void               rt_mirror_wait(); // order other streams against mirror uploads
 void               rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                                   const uint8_t* subpool,
+                                   const uint8_t* subpool, const uint8_t* submask,
                                    int chunksX, int chunksY, int chunksZ,
                                    int poolSlots);
+// the sub-grid pool is sized at runtime (subdiv_pool_slots); changing it
+// reallocates the device buffers and must be followed by a full window
+// rebuild on every World
+void               rt_set_pool_slots(int slots);
+int                rt_pool_slots();
 void               rt_set_trace_dist(float d); // GPU ray budget (blocks)
 // incremental uploads (one window chunk = 512 cells / 512 subdiv ints)
 void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                                    const int32_t* subdivIdx);
-void               rt_upload_pool_slot(int slot, const uint8_t* data);
+void               rt_upload_pool_slot(int slot, const uint8_t* data,
+                                      uint8_t mask);
 void               rt_upload_spheres(const SphereObj* s, int n);
 // irradiance probe cache: upload the whole window grid or just the given
 // window chunk slots; rt_read_probes pulls the GPU-accumulated sums back

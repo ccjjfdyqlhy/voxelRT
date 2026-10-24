@@ -4,7 +4,9 @@
 #include "water.h"
 #include "world.h"
 
+#include <algorithm>
 #include <cmath>
+#include <vector>
 
 // ------------------------------------------------------------------ helpers
 namespace {
@@ -394,6 +396,83 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
     return MAT_STONE;
 }
 
+// ------------------------------------------------------- surface refinement
+// Refine the crossing block of a column with 0.5 medium blocks (aligned
+// 4x4x4 small-slot groups; the terrain never uses anything smaller). The
+// four half-block columns inside the cell take their surface height from a
+// bilinear interpolation of the four surrounding column heights plus a
+// small per-column jitter: the 1.0 staircase of the heightfield becomes a
+// 0.5 one that stays C0 across cell borders, because neighbouring cells
+// interpolate the same shared column heights.
+//
+// h00..h11 are the heights of columns (ax,az) .. (ax+1,az+1); the cell
+// (ay) currently holds the solid surface block 'mat'.
+void refineSurfaceCell(Chunk& ch, int lx, int ly, int lz,
+                       int64_t ax, int64_t ay, int64_t az, uint8_t mat,
+                       float h00, float h10, float h01, float h11) {
+    int layers[2][2];
+    int total = 0, bx = 0, bz = 0;
+    float bestH = -1e30f;
+    for (int mz = 0; mz < 2; ++mz)
+        for (int mx = 0; mx < 2; ++mx) {
+            float u = 0.25f + 0.5f * (float)mx, v = 0.25f + 0.5f * (float)mz;
+            float hMed = lerpf(lerpf(h00, h10, u), lerpf(h01, h11, u), v);
+            hMed += (hashf2(ax * 2 + mx + 911, az * 2 + mz + 337) - 0.5f) * 0.3f;
+            int L = (int)floorf((hMed - (float)ay) * 2.f);
+            layers[mz][mx] = L < 0 ? 0 : (L > 2 ? 2 : L);
+            total += layers[mz][mx];
+            if (hMed > bestH) { bestH = hMed; bx = mx; bz = mz; }
+        }
+    if (total >= 8) return;             // the full block it already is
+    if (total == 0) layers[bz][bx] = 1; // keep one medium: no surface dip
+
+    int idx = (lz * CHUNK + ly) * CHUNK + lx;
+    int slot = ch.allocSlot();          // zeroed
+    ch.cells[idx] = MAT_SUBDIV;
+    ch.subdiv[idx] = slot;
+    uint8_t* g = &ch.sub[(size_t)slot * SUB_CELLS];
+    for (int mz = 0; mz < 2; ++mz)
+        for (int mx = 0; mx < 2; ++mx)
+            for (int my = 0; my < layers[mz][mx]; ++my)
+                for (int dz = 0; dz < 4; ++dz)
+                    for (int dy = 0; dy < 4; ++dy)
+                        for (int dx = 0; dx < 4; ++dx)
+                            g[((size_t)(mz * 4 + dz) * SUB_SCALE +
+                               (my * 4 + dy)) * SUB_SCALE + mx * 4 + dx] = mat;
+}
+
+// ------------------------------------------------------------ plant tufts
+// A tuft of grass replaces the old 1-3 loose small blocks: 2-4 branching
+// blades of 0.125 blocks grown by a hash-driven random walk inside the
+// cell's sub-grid (which the old placement already allocated anyway, so the
+// storage cost is unchanged).
+void plantTuft(Chunk& ch, int slx, int sly, int slz, int64_t ax, int64_t az) {
+    int idx = ((slz >> 3) * CHUNK + (sly >> 3)) * CHUNK + (slx >> 3);
+    if (ch.cells[idx] != MAT_EMPTY) return;
+    uint64_t s = ihash2(ax * 71 + 5, az * 97 + 3);
+    int slot = ch.allocSlot();          // zeroed
+    ch.cells[idx] = MAT_SUBDIV;
+    ch.subdiv[idx] = slot;
+    uint8_t* g = &ch.sub[(size_t)slot * SUB_CELLS];
+    int blades = 2 + (int)(s % 3);
+    for (int b = 0; b < blades; ++b) {
+        uint64_t h = s >> (b * 11 + 5);
+        int x = 2 + (int)(h & 3);
+        int z = 2 + (int)((h >> 2) & 3);
+        int len = 2 + (int)((h >> 4) & 1);
+        for (int i = 0; i < len; ++i) {
+            g[((size_t)z * SUB_SCALE + (sly & 7) + i) * SUB_SCALE + x] = MAT_PLANT;
+            x += (int)((h >> (6 + i * 2)) & 3) - 1;
+            z += (int)((h >> (8 + i * 2)) & 3) - 1;
+            if (x < 1) x = 1; if (x > 6) x = 6;
+            if (z < 1) z = 1; if (z > 6) z = 6;
+        }
+        // a wider tip so the blade ends read as a leaf and not a stick
+        g[((size_t)z * SUB_SCALE + (sly & 7) + len) * SUB_SCALE + x] = MAT_PLANT;
+        if (x > 0) g[((size_t)z * SUB_SCALE + (sly & 7) + len) * SUB_SCALE + x - 1] = MAT_PLANT;
+    }
+}
+
 // ------------------------------------------------------------------ trees
 // One species per biome family; the trunk and the foliage are separate
 // materials of the tree series, so each biome's trees read distinctly.
@@ -464,11 +543,18 @@ TreePlan treeForBiome(const Climate& c, float roll, float variant) {
 }
 
 // Write one tree block if it lands inside this chunk. Canopy cells only
-// fill air; the trunk may claim the surface cell it roots in.
+// fill air; the trunk may claim the surface cell it roots in. Leaf positions
+// are recorded in absolute coordinates BEFORE the chunk-bounds test, so the
+// fractal fringe pass sees the whole canopy in every chunk that stamps it.
 struct TreeStamp {
     Chunk* ch;
     int64_t c0x, c0y, c0z;
     int trunkWrites = 0;
+    struct LeafPos { int64_t x, y, z; uint8_t mat; };
+    std::vector<LeafPos> leaves;
+    void leaf(int64_t wx, int64_t wy, int64_t wz, uint8_t m) {
+        leaves.push_back({wx, wy, wz, m});
+    }
     void put(int64_t wx, int64_t wy, int64_t wz, uint8_t m, bool trunk) {
         int64_t lx = wx - c0x, ly = wy - c0y, lz = wz - c0z;
         if (lx < 0 || ly < 0 || lz < 0 ||
@@ -493,6 +579,65 @@ inline int oakRadius(int dy) { // dy relative to the tree top
     return 1; // dy == -2
 }
 
+// --------------------------------------------------- fractal leaf clumps
+// One level of the leaf-clump octree: a hash decision per node, biased so
+// the side of the canopy cell that faces the trunk fills denser than the
+// outward side. Absolute small-slot coordinates feed the hash, so the
+// pattern is identical no matter which chunk stamps the tree.
+void clumpLevel(uint8_t* g, int64_t bx, int64_t by, int64_t bz,
+                int ox, int oy, int oz, int size, int level, uint8_t mat,
+                float pbase, float oxn, float ozn) {
+    if (size == 1) {
+        g[(size_t)oz * SUB_SCALE * SUB_SCALE + (size_t)oy * SUB_SCALE + ox] = mat;
+        return;
+    }
+    int half = size / 2;
+    for (int dz = 0; dz < 2; ++dz)
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx) {
+                int nx = ox + dx * half, ny = oy + dy * half, nz = oz + dz * half;
+                // outwardness: how far this node sits on the away-from-trunk
+                // side of the cell (-0.7..0.7); inward nodes fill denser
+                float nwx = ((float)nx + (float)size * 0.5f) / 8.f - 0.5f;
+                float nwy = ((float)ny + (float)size * 0.5f) / 8.f - 0.5f;
+                float nwz = ((float)nz + (float)size * 0.5f) / 8.f - 0.5f;
+                float outward = nwx * oxn + nwy * -0.35f + nwz * ozn;
+                float p = pbase - 0.18f * outward;
+                if (p < 0.35f) p = 0.35f;
+                if (p > 0.95f) p = 0.95f;
+                int64_t sx = bx + nx, sy = by + ny, sz = bz + nz;
+                float h = hashf3(sx * 3 + level * 7 + 1,
+                                 sy * 5 + level * 11 + 2,
+                                 sz * 7 + level * 13 + 3);
+                if (h < p)
+                    clumpLevel(g, bx, by, bz, nx, ny, nz, half, level + 1,
+                               mat, pbase, oxn, ozn);
+            }
+}
+
+// Replace one canopy leaf block with a fractal clump of 0.125 blocks
+// (~35-50% of the 512 slots). The cell must be empty inside this chunk;
+// cells outside it are skipped (the neighbouring chunk stamps its part).
+void writeLeafClump(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
+                    int64_t wx, int64_t wy, int64_t wz, uint8_t mat,
+                    int64_t anchorX, int64_t anchorZ) {
+    int lx = (int)(wx - c0x), ly = (int)(wy - c0y), lz = (int)(wz - c0z);
+    if (lx < 0 || ly < 0 || lz < 0 ||
+        lx >= CHUNK || ly >= CHUNK || lz >= CHUNK)
+        return;
+    int idx = (lz * CHUNK + ly) * CHUNK + lx;
+    if (ch.cells[idx] != MAT_EMPTY) return; // terrain or another clump wins
+    int slot = ch.allocSlot();              // zeroed
+    ch.cells[idx] = MAT_SUBDIV;
+    ch.subdiv[idx] = slot;
+    float dxn = (float)(wx - anchorX), dzn = (float)(wz - anchorZ);
+    float len = sqrtf(dxn * dxn + dzn * dzn) + 1e-3f;
+    // unit vector pointing outward from the trunk to this cell
+    clumpLevel(&ch.sub[(size_t)slot * SUB_CELLS],
+               wx * SUB_SCALE, wy * SUB_SCALE, wz * SUB_SCALE,
+               0, 0, 0, 8, 0, mat, 0.78f, dxn / len, dzn / len);
+}
+
 void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                int64_t ax, int64_t ay, int64_t az, const TreePlan& t) {
     const NatMats M = natMats();
@@ -515,7 +660,7 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                         if (r == 2 && abs(dx) == 2 && abs(dz) == 2 &&
                             hashf3(ax + dx, top + dy, az + dz) < 0.5f)
                             continue;
-                        st.put(ax + dx, top + dy, az + dz, M.leaves, false);
+                        st.leaf(ax + dx, top + dy, az + dz, M.leaves);
                     }
             }
             break;
@@ -530,7 +675,7 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                     for (int dz = -r; dz <= r; ++dz) {
                         if (dx == 0 && dz == 0 && dy < 1) continue;
                         if (dx * dx + dz * dz > r * r + 1) continue;
-                        st.put(ax + dx, top + dy, az + dz, M.birchLeaves, false);
+                        st.leaf(ax + dx, top + dy, az + dz, M.birchLeaves);
                     }
             }
             break;
@@ -539,7 +684,7 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
             for (int i = 1; i <= t.height; ++i)
                 st.put(ax, ay + i, az, M.wood, true);
             int top = ay + t.height;
-            st.put(ax, top + 1, az, M.spruceLeaves, false); // the tip
+            st.leaf(ax, top + 1, az, M.spruceLeaves); // the tip
             for (int dy = 0; dy >= -t.height + 2; --dy) {
                 int ring = t.height + dy;   // widen downwards
                 int r = (ring % 2 == 0) ? 1 : 2;
@@ -548,7 +693,7 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                     for (int dz = -r; dz <= r; ++dz) {
                         if (dx == 0 && dz == 0) continue;
                         if (abs(dx) == r && abs(dz) == r && r == 2) continue;
-                        st.put(ax + dx, top + dy, az + dz, M.spruceLeaves, false);
+                        st.leaf(ax + dx, top + dy, az + dz, M.spruceLeaves);
                     }
             }
             break;
@@ -565,10 +710,10 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                         int d2 = dx * dx + dz * dz;
                         if (d2 > r * r + 2) continue;
                         if (r == 3 && abs(dx) == 3 && abs(dz) == 3) continue;
-                        st.put(ax + dx, top + dy, az + dz, M.jungleLeaves, false);
+                        st.leaf(ax + dx, top + dy, az + dz, M.jungleLeaves);
                     }
             }
-            st.put(ax, top + 1, az, M.jungleLeaves, false);
+            st.leaf(ax, top + 1, az, M.jungleLeaves);
             break;
         }
         case TREE_ACACIA: {
@@ -581,12 +726,12 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                     int d2 = dx * dx + dz * dz;
                     if (d2 > 10) continue;
                     if (d2 > 5 && hashf3(ax + dx, top, az + dz) < 0.4f) continue;
-                    st.put(ax + dx, top, az + dz, M.acaciaLeaves, false);
+                    st.leaf(ax + dx, top, az + dz, M.acaciaLeaves);
                 }
             for (int dx = -1; dx <= 1; ++dx)
                 for (int dz = -1; dz <= 1; ++dz)
                     if (dx * dx + dz * dz <= 2)
-                        st.put(ax + dx, top + 1, az + dz, M.acaciaLeaves, false);
+                        st.leaf(ax + dx, top + 1, az + dz, M.acaciaLeaves);
             break;
         }
         case TREE_PALM: {
@@ -599,12 +744,12 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                 st.put(px, ay + i, pz, M.wood, true);
             }
             int topY = ay + t.height;
-            st.put(px, topY + 1, pz, M.palmLeaves, false);
+            st.leaf(px, topY + 1, pz, M.palmLeaves);
             const int dirs[4][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
             for (auto& d : dirs)
                 for (int k = 1; k <= 3; ++k)
-                    st.put(px + d[0] * k, topY + (k == 3 ? 0 : 1), pz + d[1] * k,
-                           M.palmLeaves, false);
+                    st.leaf(px + d[0] * k, topY + (k == 3 ? 0 : 1), pz + d[1] * k,
+                            M.palmLeaves);
             break;
         }
         case TREE_CACTUS: {
@@ -620,6 +765,46 @@ void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
         }
         default:
             break;
+    }
+
+    // ---- fractal leaf fringe. Canopy cells on the outline (a 6-neighbour
+    // missing from the leaf list) are candidates; a hash over the absolute
+    // cell coordinates picks ~35% of them (jungles stay sparser: their
+    // canopies are dense enough already), so every chunk that re-derives
+    // this tree agrees on which cells fluff out. Selected cells are replaced
+    // by a noise-eaten small-block clump; the rest stay solid leaf blocks,
+    // keeping the canopy's bulk and silhouette.
+    if (!st.leaves.empty()) {
+        const float fringeRate = t.species == TREE_JUNGLE ? 0.18f : 0.35f;
+        std::sort(st.leaves.begin(), st.leaves.end(),
+                  [](const TreeStamp::LeafPos& a, const TreeStamp::LeafPos& b) {
+                      if (a.x != b.x) return a.x < b.x;
+                      if (a.y != b.y) return a.y < b.y;
+                      return a.z < b.z;
+                  });
+        auto has = [&](int64_t x, int64_t y, int64_t z) {
+            size_t lo = 0, hi = st.leaves.size();
+            while (lo < hi) {
+                size_t mid = (lo + hi) / 2;
+                const TreeStamp::LeafPos& l = st.leaves[mid];
+                if (l.x != x)      l.x < x ? lo = mid + 1 : hi = mid;
+                else if (l.y != y) l.y < y ? lo = mid + 1 : hi = mid;
+                else if (l.z != z) l.z < z ? lo = mid + 1 : hi = mid;
+                else return true;
+            }
+            return false;
+        };
+        static const int NB[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+        for (const TreeStamp::LeafPos& L : st.leaves) {
+            bool outline = false;
+            for (auto& d : NB)
+                if (!has(L.x + d[0], L.y + d[1], L.z + d[2])) { outline = true; break; }
+            if (!outline || hashf3(L.x * 3 + 11, L.y * 5 + 7, L.z * 7 + 3) >= fringeRate) {
+                st.put(L.x, L.y, L.z, L.mat, false);
+                continue;
+            }
+            writeLeafClump(ch, c0x, c0y, c0z, L.x, L.y, L.z, L.mat, ax, az);
+        }
     }
 }
 
@@ -765,6 +950,29 @@ void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                         skyBlock(sc, band, sc.slabTop, depth, under, slope, strat);
                 }
             }
+            // ---- 0.5 medium refinement of each band's surface crossing
+            // cell (floating islands and mountain meadows get the same
+            // half-block smoothing as the overworld; carved tops stay blocky)
+            for (int band = 0; band < 3; ++band) {
+                const SkySpan& sp = band == 0 ? sc.a : band == 1 ? sc.b : sc.c;
+                int64_t topSolid = (int64_t)ceilf(sp.top) - 1;
+                if (topSolid < c0y || topSolid >= c0y + CHUNK) continue;
+                if (topSolid < GEN_MIN_Y || topSolid > GEN_MAX_Y) continue;
+                float frac = sp.top - (float)topSolid;
+                if (frac <= 0.02f) continue; // flush: the full block it is
+                int idx = (lz * CHUNK + (int)(topSolid - c0y)) * CHUNK + lx;
+                uint8_t m = ch.cells[idx];
+                if (m == MAT_EMPTY || m == MAT_SUBDIV) continue; // carved off
+                SkyCol sxp = skyProfile(ax + 1, az);
+                SkyCol sxx = skyProfile(ax + 1, az + 1);
+                float t00 = band == 0 ? sc.a.top : band == 1 ? sc.b.top : sc.c.top;
+                float t10 = band == 0 ? sxp.a.top : band == 1 ? sxp.b.top : sxp.c.top;
+                float t01 = band == 0 ? sn.a.top : band == 1 ? sn.b.top : sn.c.top;
+                float t11 = band == 0 ? sxx.a.top : band == 1 ? sxx.b.top : sxx.c.top;
+                refineSurfaceCell(ch, lx, (int)(topSolid - c0y), lz,
+                                  ax, topSolid, az, m, t00, t10, t01, t11);
+            }
+
             // small plants on the grassy island tops
             for (int band = 0; band < 3; band += 2) {
                 SkySpan sp = band == 0 ? sc.a : sc.c;
@@ -773,8 +981,7 @@ void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                 if (topSolid < SEA_LEVEL) continue;
                 if (hashf2(ax * 3 + 1, az * 3 + 7) < 0.10f) {
                     int sly = (int)(topSolid + 1 - c0y) * SUB_SCALE;
-                    ch.setSmall(lx * SUB_SCALE + 3, sly, lz * SUB_SCALE + 3,
-                                MAT_PLANT);
+                    plantTuft(ch, lx * SUB_SCALE, sly, lz * SUB_SCALE, ax, az);
                 }
             }
         }
@@ -873,6 +1080,32 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                 }
             }
 
+            // ---- 0.5 medium refinement of the surface crossing block.
+            // Only dry-land columns in the neutral carve band participate:
+            // carved hollows and rocky bumps keep their blocky shape, and
+            // ground under the sea stays sealed (the fluid fills only plain
+            // empty cells, and a subdivided cell must not trap air pockets).
+            if (flat < 0.5f && topSolid >= SEA_LEVEL - 1 &&
+                topSolid >= c0y && topSolid < c0y + CHUNK &&
+                topSolid <= GEN_MAX_Y) {
+                float carveS = (vnoise3((double)ax * 0.045 + 3.7,
+                                        (double)topSolid * 0.045 + 1.3,
+                                        (double)az * 0.045 + 5.9) - 0.5f) * 3.5f;
+                if (carveS >= 0.f && carveS < 1.f) {
+                    int idx = (lz * CHUNK + (int)(topSolid - c0y)) * CHUNK + lx;
+                    uint8_t m = ch.cells[idx];
+                    if (m != MAT_EMPTY && m != MAT_SUBDIV && m != MAT_WATER) {
+                        const Shape& s00 = rs[lx + 1][lz + 1]; // (ax, az)
+                        const Shape& s10 = rs[lx + 2][lz + 1]; // (ax+1, az)
+                        const Shape& s01 = rs[lx + 1][lz + 2]; // (ax, az+1)
+                        const Shape& s11 = rs[lx + 2][lz + 2]; // (ax+1, az+1)
+                        refineSurfaceCell(ch, lx, (int)(topSolid - c0y), lz,
+                                          ax, topSolid, az, m,
+                                          s00.h, s10.h, s01.h, s11.h);
+                    }
+                }
+            }
+
             // Ocean / lake / river water: fill the air column above the sea
             // floor up to the water surface. The flat spawn zone stays dry.
             // Cold biomes freeze: shallow water turns to ice entirely, deep
@@ -926,13 +1159,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                 topAir <= GEN_MAX_Y &&
                 hashf2(ax * 3 + 1, az * 3 + 7) < plantChance) {
                 int sly = (int)(topAir - c0y) * SUB_SCALE;
-                int n = 1 + (int)(hashf2(ax + 99, az + 17) * 2.99f);
-                for (int i = 0; i < n; ++i) {
-                    int ox = 2 + (int)(hashf2(ax * 13 + i * 7, az * 11 + i * 5) * 4.99f);
-                    int oz = 2 + (int)(hashf2(ax * 7 + i * 3, az * 17 + i * 13) * 4.99f);
-                    ch.setSmall(lx * SUB_SCALE + ox, sly,
-                                lz * SUB_SCALE + oz, MAT_PLANT);
-                }
+                plantTuft(ch, lx * SUB_SCALE, sly, lz * SUB_SCALE, ax, az);
             }
         }
 

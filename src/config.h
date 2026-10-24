@@ -74,6 +74,8 @@ struct Config {
                             // (8 blocks each) that the GPU sees around the player
     float lodStartChunks;   // full detail radius, then 2/4-unit chunk LOD
     float farDistChunks;    // outer coarse radius (0 disables all LOD)
+    float subdivPoolSlots;  // sub-grid pool capacity in slots (one 512-byte
+                            // sub-grid each); powers of two, 32768..524288
     int historyReprojection;
     int cloudCache;         // optional angular cloud cache
     float timeSpeed;        // day/night cycle speed multiplier

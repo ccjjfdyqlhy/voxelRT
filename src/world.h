@@ -108,7 +108,9 @@ public:
     std::vector<ChunkMeta> winMeta;
     std::vector<uint8_t> winLarge;    // winChunksX*winChunksY*winChunksZ*512
     std::vector<int32_t> winSubdiv;   // same cell count
-    std::vector<uint8_t> winPool;     // MAX_SUBDIV * SUB_CELLS
+    std::vector<uint8_t> winPool;     // poolSlots * SUB_CELLS
+    std::vector<uint8_t> winSubMask;  // poolSlots * 1 byte: medium-group
+                                      // occupancy per slot (bit (mz*2+my)*2+mx)
     std::vector<int32_t> winPoolFree;
     int                  winPoolNum = 0;
     std::vector<SphereObj> winSpheres; // window-local coords
@@ -121,6 +123,12 @@ public:
     // render distance: set the cubic window size in chunks (clamped to
     // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
     void setWindowChunks(int c);
+
+    // ---- sub-grid pool capacity (subdiv_pool_slots, live)
+    int  poolSlots() const { return m_poolSlots; }
+    // resizes the host mirror and forces a full window rebuild; the device
+    // buffers are reallocated inside (rt_set_pool_slots)
+    void setPoolSlots(int slots);
 
     // ---- coordinate helpers
     double  originX() const { return (double)winCX * 8.0; } // abs block of local 0
@@ -201,6 +209,15 @@ public:
     float farBuildProgress() const; // 0..1 while the async far grid builds
     void tickFarLOD();              // non-blocking pump (loading screen)
     const FarLODData& farLOD() const { return m_far; }
+    // the far grid is built, applied to the GPU and no rebuild is in flight.
+    // The loading screen waits on THIS, not on a renderVersion delta: the
+    // async build can land inside an earlier syncGPU() call, before any
+    // baseline the loader could have captured.
+    bool farLODReady() const {
+        if (m_farFuture.valid()) return false;      // still building
+        if (!m_lodEnabled) return true;             // nothing to wait for
+        return m_far.size > 0 && !m_farDirty;
+    }
     uint64_t renderVersion() const { return m_renderVersion; }
     size_t lastUploadedChunks() const { return m_lastUploadedChunks; }
     void refreshWindowSpheres() { rebuildWindowSpheres(); }
@@ -230,6 +247,13 @@ private:
     std::unordered_set<I64Key, I64Hash> m_loadedSets; // set files read already
     std::vector<int> m_dirtyChunks;
     std::vector<int> m_pendingMesh;
+    int      m_poolSlots = 0;         // host mirror size (slots)
+    // per window slot: 1 = the fine sub-grids live in the pool (LOD0 ring),
+    // 0 = the chunk renders from its meta proxies only
+    std::vector<uint8_t> m_slotPool;
+    bool slotWantsPool(int slot) const;
+    void refreshLODPools();          // promote/demote after a view chunk move
+    void freeSlotPool(int slot);
     std::atomic<int> m_preparedChunks{0};
     float3 m_pendingGpuShift{};
     bool m_packed = false;
@@ -238,6 +262,11 @@ private:
     std::string m_sceneDirectory;
     float3 m_viewPosition{};
     bool m_viewChanged=false,m_viewSpecified=false;
+    // the window origin at the time m_viewPosition was last set. A slide has
+    // to re-frame a stored view into the new window only when its caller has
+    // not already done so (setViewPosition called after the winCX change):
+    // re-framing twice anchors the LOD ring a full slide away from the eye.
+    int64_t m_viewWinCX=INT64_MIN,m_viewWinCY=INT64_MIN,m_viewWinCZ=INT64_MIN;
     bool m_lodEnabled = false;
     int m_lodStart = 12, m_farRadius = 96;
     bool m_farDirty = true;
@@ -248,7 +277,7 @@ private:
     uint64_t m_renderVersion = 0;
     size_t m_lastUploadedChunks = 0;
     void markDirty(int wci);
-    void buildMeta(int slot);
+    void buildMeta(int slot, const Chunk* c);
     void updateFarLOD(bool wait = false);
     void overlayFarEdits();
     std::vector<int> m_pendingChunks; // window chunk indices to upload

@@ -234,8 +234,7 @@ std::chrono::steady_clock::time_point g_loadStageStarted;
 float  g_loadZoom = 0.f;       // 0 = window view, 1 = far-region view (eased)
 int    g_loadLightFrames = 0;  // game-view frames rendered during the load
 bool   g_loadUploaded = false; // stage 4 one-shot guard
-uint64_t g_farVersionAtStart = 0; // renderVersion when the LOD stage began
-double g_loadSpinStart = -1.0;   // when the window->LOD 3-turn spin began
+double g_loadSpinStart = -1.0;   // when the window->LOD 1-turn spin began
 constexpr int LOAD_LIGHT_FRAMES = 42; // probe-warm length (~0.5 s of frames)
 
 double nowSeconds(); // defined in the input section below
@@ -352,22 +351,22 @@ bool stepLoading() {
             g_loadProgress=0.70f+0.08f*fminf(held/0.45f,1.f);
             if(held>=0.45f){g_loadUploaded=false;g_loadProgress=0.78f;g_loadStage=5;
                             g_loadStageStarted=std::chrono::steady_clock::now();
-                            g_farVersionAtStart=g_world.renderVersion();
                             if(g_loadSpinStart<0)g_loadSpinStart=nowSeconds();}
             return false;
         }
-        case 5: { // far-LOD build: the ring fills from the save's cached
-                  // proxies + the procedural columns; game frames render so
-                  // the stable-light probes start warming behind the UI
+        case 5: { // far-LOD build: the blue LOD cube fills from the save's
+                  // cached proxies + the procedural columns; game frames
+                  // render so the stable-light probes warm behind the UI
             g_world.tickFarLOD();
-            float fp=g_world.farBuildProgress();
-            // the far grid counts as ready once its data is applied to the
-            // GPU (the builder finishing alone leaves one upload frame)
-            bool ready = g_world.farLOD().size>0 && fp>=1.f;
-            g_loadProgress=0.78f+0.14f*(ready?1.f:fp);
+            // the far grid counts as ready once it is applied to the GPU and
+            // no rebuild is in flight -- NOT when a version number moves:
+            // the async build often lands inside an earlier syncGPU(), long
+            // before this stage begins
+            bool ready = g_world.farLODReady();
+            g_loadProgress=0.78f+0.14f*(ready?1.f:g_world.farBuildProgress());
             renderLoadingGameFrame();
-            if(ready && g_world.renderVersion()!=g_farVersionAtStart){
-                // hold a beat after the sweep completes so the board settles
+            if(ready){
+                // hold a beat after the sweep completes so the cube settles
                 float held=std::chrono::duration<float>(
                     std::chrono::steady_clock::now()-g_loadStageStarted).count();
                 if(held>=0.25f){
@@ -382,7 +381,12 @@ bool stepLoading() {
                   // over; the converged frame is the one the game starts on
             renderLoadingGameFrame();
             g_loadProgress=0.92f+0.08f*fminf((float)g_loadLightFrames/(float)LOAD_LIGHT_FRAMES,1.f);
-            if(g_loadLightFrames>=LOAD_LIGHT_FRAMES){
+            // don't cut the window->LOD handover animation short: the spin
+            // (0.9 s) and the zoom out (0.8 s) play out before the game takes
+            // over -- the whole point of this schematic
+            bool handoverDone = g_loadSpinStart < 0 ||
+                nowSeconds() - g_loadSpinStart >= 0.9 + 0.8;
+            if(g_loadLightFrames>=LOAD_LIGHT_FRAMES && handoverDone){
                 g_loadProgress=1.f;g_loadStage=7;
                 g_loadStageStarted=std::chrono::steady_clock::now();
             }
@@ -456,9 +460,10 @@ static void renderLoadingGameFrame() {
 // (grey pending, teal generated, green on the GPU, gold lit), painter-sorted
 // so the rotation reads through the glass. The first half second shows only
 // the white wireframe, slowly turning. When loading hands over from the
-// window to the far LOD the cube spins three fast full turns, then the view
-// eases out: the window cube shrinks while a diamond board fades in under
-// it -- the board spans exactly the area the cube used to fill, so the
+// window to the far LOD the cube spins one fast full turn, then the view
+// eases out: the window cube shrinks to its share of the far region while a
+// larger blue LOD cube fades in AROUND it, concentric and proportional --
+// the blue cube spans exactly the area the window cube used to fill, so the
 // schematic's overall footprint never changes size. Every animation runs
 // through cubic/quintic eases.
 static float lerpf2(float a, float b, float t) { return a + (b - a) * t; }
@@ -519,17 +524,18 @@ void drawLoadingScreen() {
     const int NC = (N + agg - 1) / agg;           // cells per cube axis
     const int farSize = g_world.farLOD().size > 0
                             ? g_world.farLOD().size : N;
-    const int farAgg = 4;                         // chunks per far-board cell
+    // far-cube cells, aggregated so one face stays under ~40x40 quads
+    const int farAgg = farSize > 40 ? (farSize + 39) / 40 : 1;
     const int FC = (farSize + farAgg - 1) / farAgg;
 
     // ---- animations (all non-linear)
     double tStart = now - g_loadStart;
-    // the window->LOD handover: three fast full turns (0.9 s, cubic ease)
+    // the window->LOD handover: one fast full turn (0.9 s, cubic ease)
     // followed by the zoom out (0.8 s)
     float spin = 0.f, zoomT = 0.f;
     if (g_loadSpinStart > 0) {
         double st = now - g_loadSpinStart;
-        spin = 6.2831853f * 3.f * easeInOutCubic((float)(st / 0.9));
+        spin = 6.2831853f * easeInOutCubic((float)(st / 0.9));
         zoomT = easeInOutCubic((float)((st - 0.9) / 0.8));
     }
     float yaw = 0.22f * (float)tStart + spin;     // the slow base rotation
@@ -537,13 +543,14 @@ void drawLoadingScreen() {
     float cellAlpha = 0.42f * smoothStep01(0.5, 0.9, tStart);
 
     // scales: the window cube fills the schematic at the start; zoomed out,
-    // the BOARD spans exactly that original area while the cube shrinks
+    // the far cube spans exactly that original area while the window cube
+    // shrinks to its share of it (both stay concentric: the iso projection
+    // of a cube's centre is exactly (ox, oy), whatever its size)
     float sBase = fminf((float)WIN_H * 0.36f / ((float)N * 2.42f),
                         (float)WIN_W * 0.40f / ((float)N * 2.45f));
     float sWin = sBase * lerpf2(1.f, (float)N / (float)farSize, zoomT);
-    float sBoard = sBase * (float)N / (float)farSize; // constant footprint
+    float sFar = sBase * (float)N / (float)farSize; // constant footprint
     float ox = (float)WIN_W * 0.5f, oy = (float)WIN_H * 0.46f;
-    float baseY = zoomT * (float)N * 0.25f;       // the cube lifts as it shrinks
     float cy = (float)N * 0.5f;                   // rotation pivot (cube centre)
     float cosY = cosf(yaw), sinY = sinf(yaw);
     // rotate a cube-space point about the vertical axis through the centre
@@ -552,43 +559,81 @@ void drawLoadingScreen() {
         *rx = dx * cosY + dz * sinY + cy;
         *rz = -dx * sinY + dz * cosY + cy;
     };
+    // face order for the painter sorts: fixed axis + coordinate
+    const int faceAxis[5] = {1, 0, 0, 2, 2};       // 0=x 1=y 2=z
+    const int facePos[5]  = {1, 1, 0, 1, 0};       // 1 = high side
 
-    // ---- the far board: a flat diamond under the cube, its cells sweeping
-    // in the builder's column order; it fades in with the zoom and spans
-    // exactly the area the window cube started with
-    if (zoomT > 0.01f) {
-        float fp = g_world.farBuildProgress();
-        long cols = (long)(fp * (float)farSize * (float)farSize);
-        int wx0 = (farSize - N) / 2;
-        float bA = zoomT * 0.75f;
-        float fcy = (float)farSize * 0.5f;
-        float fcosY = cosf(yaw), fsinY = sinf(yaw);
-        auto brot = [&](float x, float z, float* rx, float* rz) {
+    // ---- the far LOD cube: a larger translucent blue cube around the
+    // window cube -- the far region with the detail window nested in its
+    // centre. Its cells sweep in with the builder's column order and it
+    // fades in with the zoom, spanning exactly the area the window cube
+    // started with. All five faces draw BEFORE the golden window cube, so
+    // the detail window stays clearly readable inside the blue shell.
+    const bool farCubeOn = g_world.lodEnabled() && zoomT > 0.01f;
+    int farOrder[5]; float farDepth[5];
+    auto drawFarFace = [&](int f) {
+        const int axis = faceAxis[f], hi = facePos[f];
+        const float Ff = (float)farSize;
+        const float fcy = Ff * 0.5f;
+        auto frot = [&](float x, float z, float* rx, float* rz) {
             float dx = x - fcy, dz = z - fcy;
-            *rx = dx * fcosY + dz * fsinY + fcy;
-            *rz = -dx * fsinY + dz * fcosY + fcy;
+            *rx = dx * cosY + dz * sinY + fcy;
+            *rz = -dx * sinY + dz * cosY + fcy;
         };
-        for (int fz = 0; fz < FC; ++fz)
-            for (int fx = 0; fx < FC; ++fx) {
-                int64_t c0x = wx0 + fx * farAgg, c0z = wx0 + fz * farAgg;
-                if (c0x < wx0 + N && c0z < wx0 + N)
-                    continue; // the window cube occupies this footprint
-                long first = (long)(fz * farAgg) * farSize + (fx * farAgg);
-                bool done = first < cols;
-                float u0 = (float)(fx * farAgg), v0 = (float)(fz * farAgg);
-                float u1 = u0 + (float)farAgg, v1 = v0 + (float)farAgg;
-                float c[12];
-                float rx[4], rz[4];
-                brot(u0, v0, &rx[0], &rz[0]); brot(u1, v0, &rx[1], &rz[1]);
-                brot(u1, v1, &rx[2], &rz[2]); brot(u0, v1, &rx[3], &rz[3]);
-                for (int i = 0; i < 4; ++i) {
-                    c[i * 3] = rx[i]; c[i * 3 + 1] = 0.f; c[i * 3 + 2] = rz[i];
+        float fp = g_world.farBuildProgress();
+        long cols = (long)(fp * Ff * Ff);
+        float shade = axis == 1 ? 1.f : (axis == 0 ? 0.80f : 0.66f);
+        for (int a = 0; a < FC; ++a)
+            for (int b = 0; b < FC; ++b) {
+                float u0 = (float)(a * farAgg), v0 = (float)(b * farAgg);
+                float u1 = fminf(Ff, u0 + (float)farAgg);
+                float v1 = fminf(Ff, v0 + (float)farAgg);
+                // the builder sweeps columns z-major: each face cell lights
+                // with the far-grid column its footprint starts in
+                float colX = axis == 0 ? (hi ? Ff : 0.f) : u0;
+                float colZ = axis == 2 ? (hi ? Ff : 0.f) : (axis == 1 ? v0 : u0);
+                bool done = (long)colZ * (long)farSize + (long)colX < cols;
+                float p[4][3];
+                if (axis == 1) { // top: corners (x,z) at y=F
+                    float xx[4] = {u0, u1, u1, u0}, zz[4] = {v0, v0, v1, v1};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = Ff; p[i][2] = zz[i]; }
+                } else if (axis == 0) { // x plane: (z,y)
+                    float zz[4] = {u0, u1, u1, u0}, yy[4] = {v0, v0, v1, v1};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = hi ? Ff : 0.f; p[i][1] = yy[i]; p[i][2] = zz[i]; }
+                } else { // z plane: (x,y)
+                    float xx[4] = {u0, u1, u1, u0}, yy[4] = {v0, v0, v1, v1};
+                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = yy[i]; p[i][2] = hi ? Ff : 0.f; }
                 }
-                isoQuad(c, sBoard, ox, oy,
-                        done ? 0.14f : 0.07f,
-                        done ? 0.34f : 0.09f,
-                        done ? 0.42f : 0.14f, bA);
+                float rc[12];
+                for (int i = 0; i < 4; ++i) {
+                    frot(p[i][0], p[i][2], &rc[i * 3], &rc[i * 3 + 2]);
+                    rc[i * 3 + 1] = p[i][1];
+                }
+                isoQuad(rc, sFar, ox, oy,
+                        (done ? 0.13f : 0.06f) * shade,
+                        (done ? 0.33f : 0.10f) * shade,
+                        (done ? 0.44f : 0.17f) * shade,
+                        zoomT * (done ? 0.45f : 0.20f));
             }
+    };
+    if (farCubeOn) {
+        for (int f = 0; f < 5; ++f) {
+            farOrder[f] = f;
+            float Ff = (float)farSize;
+            float mx[3] = {Ff * 0.5f, Ff * 0.5f, Ff * 0.5f};
+            mx[faceAxis[f]] = facePos[f] ? Ff : 0.f;
+            float dx = mx[0] - Ff * 0.5f, dz = mx[2] - Ff * 0.5f;
+            float rx = dx * cosY + dz * sinY + Ff * 0.5f;
+            float rz = -dx * sinY + dz * cosY + Ff * 0.5f;
+            farDepth[f] = rx + rz;                  // larger = closer
+        }
+        for (int i = 1; i < 5; ++i) {               // insertion sort, back first
+            int o = farOrder[i]; float d = farDepth[i];
+            int j = i - 1;
+            while (j >= 0 && farDepth[j] > d) { farOrder[j + 1] = farOrder[j]; farDepth[j + 1] = farDepth[j]; --j; }
+            farOrder[j + 1] = o; farDepth[j + 1] = d;
+        }
+        for (int fi = 0; fi < 5; ++fi) drawFarFace(farOrder[fi]);
     }
 
     // ---- the window cube: five faces (the bottom is never seen from above),
@@ -618,9 +663,8 @@ void drawLoadingScreen() {
         else if (slot < prepFront)   { *r = 0.16f; *g = 0.45f; *b = 0.62f; }
         else                         { *r = 0.10f; *g = 0.12f; *b = 0.19f; }
     };
-    // face order for the painter sort: fixed axis + coordinate
-    const int faceAxis[5] = {1, 0, 0, 2, 2};       // 0=x 1=y 2=z
-    const int facePos[5]  = {1, 1, 0, 1, 0};       // 1 = high side
+    // face order for the painter sort: fixed axis + coordinate (declared
+    // above with the geometry, shared with the far cube)
     int order[5];
     float depth[5];
     for (int f = 0; f < 5; ++f) {
@@ -655,12 +699,12 @@ void drawLoadingScreen() {
                 float u1 = u0 + (float)fmin(N, (u0 > 0.f ? 0 : 0) + agg);
                 u1 = fminf((float)N, u0 + (float)agg);
                 float v1 = fminf((float)N, v0 + (float)agg);
-                float y0 = (float)cy2 * agg + baseY;
-                float y1 = (float)fmin(N, (cy2 + 1) * agg) + baseY;
+                float y0 = (float)cy2 * agg;
+                float y1 = (float)fmin(N, (cy2 + 1) * agg);
                 float p[4][3];
                 if (axis == 1) { // top: corners (u,v) at y=N
                     float xx[4] = {u0, u1, u1, u0}, zz[4] = {v0, v0, v1, v1};
-                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = (float)N + baseY; p[i][2] = zz[i]; }
+                    for (int i = 0; i < 4; ++i) { p[i][0] = xx[i]; p[i][1] = (float)N; p[i][2] = zz[i]; }
                 } else if (axis == 0) { // x plane: (z,y)
                     float zz[4] = {v0, v0, v1, v1}, yy[4] = {y0, y1, y1, y0};
                     for (int i = 0; i < 4; ++i) { p[i][0] = hi ? (float)N : 0.f; p[i][1] = yy[i]; p[i][2] = zz[i]; }
@@ -678,14 +722,14 @@ void drawLoadingScreen() {
             }
     }
     // cube edges: the white wireframe, always visible (it IS the intro)
-    float e = (float)N, eb = baseY;
+    float e = (float)N;
     float E[12][6] = {
-        {0,e+eb,0, e,e+eb,0}, {e,e+eb,0, e,e+eb,e},
-        {e,e+eb,e, 0,e+eb,e}, {0,e+eb,e, 0,e+eb,0},
-        {0,eb,0, e,eb,0}, {e,eb,0, e,eb,e},
-        {e,eb,e, 0,eb,e}, {0,eb,e, 0,eb,0},
-        {0,eb,0, 0,e+eb,0}, {e,eb,0, e,e+eb,0},
-        {e,eb,e, e,e+eb,e}, {0,eb,e, 0,e+eb,e},
+        {0,e,0, e,e,0}, {e,e,0, e,e,e},
+        {e,e,e, 0,e,e}, {0,e,e, 0,e,0},
+        {0,0,0, e,0,0}, {e,0,0, e,0,e},
+        {e,0,e, 0,0,e}, {0,0,e, 0,0,0},
+        {0,0,0, 0,e,0}, {e,0,0, e,e,0},
+        {e,0,e, e,e,e}, {0,0,e, 0,e,e},
     };
     glBegin(GL_LINES);
     glColor4f(0.92f, 0.94f, 0.98f, 0.75f);
@@ -699,9 +743,40 @@ void drawLoadingScreen() {
     }
     glEnd();
 
+    // ---- the far cube's blue wireframe, on top of everything so the LOD
+    // shell reads as one cube around the golden window
+    if (farCubeOn) {
+        float fe = (float)farSize, fcy = fe * 0.5f;
+        auto frot = [&](float x, float z, float* rx, float* rz) {
+            float dx = x - fcy, dz = z - fcy;
+            *rx = dx * cosY + dz * sinY + fcy;
+            *rz = -dx * sinY + dz * cosY + fcy;
+        };
+        float FE[12][6] = {
+            {0,fe,0, fe,fe,0}, {fe,fe,0, fe,fe,fe},
+            {fe,fe,fe, 0,fe,fe}, {0,fe,fe, 0,fe,0},
+            {0,0,0, fe,0,0}, {fe,0,0, fe,0,fe},
+            {fe,0,fe, 0,0,fe}, {0,0,fe, 0,0,0},
+            {0,0,0, 0,fe,0}, {fe,0,0, fe,fe,0},
+            {fe,0,fe, fe,fe,fe}, {0,0,fe, 0,fe,fe},
+        };
+        glBegin(GL_LINES);
+        glColor4f(0.32f, 0.58f, 0.80f, 0.40f * zoomT);
+        for (auto& ed : FE) {
+            for (int k = 0; k < 2; ++k) {
+                float rx, rz, X, Y;
+                frot(ed[k * 3], ed[k * 3 + 2], &rx, &rz);
+                isoPt(rx, rz, ed[k * 3 + 1], sFar, ox, oy, &X, &Y);
+                glVertex2f(X, Y);
+            }
+        }
+        glEnd();
+    }
+
     // ---- percent + phase label, under the schematic
-    // the lowest vertex of the rotated cube (worst case over the yaw)
-    float bottom = oy - (float)N * sWin * 1.21f;
+    // the lowest vertex of the rotated OUTER cube (worst case over the yaw);
+    // the far cube keeps the original footprint, so this never moves
+    float bottom = oy - (float)N * sBase * 1.21f;
     char pct[16];
     snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadShown * 100.f + 0.5f));
     float pw = (float)uiHudTextW(pct, 2.f);
@@ -729,6 +804,8 @@ void backToMenu() {
         g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     else g_menuWorld.markGpuStale();
     g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+    if(g_menuWorld.poolSlots()!=(int)g_cfg.subdivPoolSlots)
+        g_menuWorld.setPoolSlots((int)g_cfg.subdivPoolSlots);
     g_menuWorld.syncGPU();
     g_menuAccum = 1;
 }
@@ -1561,6 +1638,15 @@ static void spawnBreakParticles(float3 center, float3 color, bool emissive,
     }
 }
 
+// leaf and plant materials break as one clump: hitting any small block of a
+// leaf-fringe or plant-tuft sub-grid clears the whole large cell it grew
+// from (see doBreak). Wood and the cactus stem stay structural.
+static bool isFoliageMat(uint8_t m) {
+    return m == MAT_PLANT || m == MAT_LEAVES || m == MAT_SPRUCE_LEAVES ||
+           m == MAT_BIRCH_LEAVES || m == MAT_JUNGLE_LEAVES ||
+           m == MAT_ACACIA_LEAVES || m == MAT_PALM_LEAVES;
+}
+
 void doBreak() {
     float3 eye = g_player.pos + f3(0, Player::EYE, 0);
     Pick pk;
@@ -1582,16 +1668,30 @@ void doBreak() {
     } else if (pk.isSmall) {
         int sx = pk.cx * 8 + pk.sx, sy = pk.cy * 8 + pk.sy, sz = pk.cz * 8 + pk.sz;
         uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
+        bool foliage = isFoliageMat(m);
         // a complete aligned 4x4x4 same-material group is a medium block:
         // break it as a unit; anything else breaks one small block at a time
         int gx = align4(sx), gy = align4(sy), gz = align4(sz);
-        bool full = m != MAT_EMPTY;
+        bool full = !foliage && m != MAT_EMPTY;
         for (int dz = 0; dz < 4 && full; ++dz)
             for (int dy = 0; dy < 4 && full; ++dy)
                 for (int dx = 0; dx < 4 && full; ++dx)
                     if (g_world.voxelAtSmall(gx + dx, gy + dy, gz + dz) != m)
                         full = false;
-        if (full) {
+        if (foliage) {
+            // the fuzzy part grown from a large block takes the whole block
+            // with it: one journal record clears the cell and its sub-grid
+            changed = g_world.setLargeLocal(pk.cx, pk.cy, pk.cz, MAT_EMPTY);
+            if (changed) {
+                save_journal_large(g_world.originBlockX() + pk.cx,
+                                   g_world.originBlockY() + pk.cy,
+                                   g_world.originBlockZ() + pk.cz, MAT_EMPTY);
+                spawnBreakParticles(f3((float)pk.cx + 0.5f, (float)pk.cy + 0.5f,
+                                       (float)pk.cz + 0.5f),
+                                    breakColor(m), matIsEmissive(m), 16,
+                                    1.f, 0.09f, 1.0f, false);
+            }
+        } else if (full) {
             for (int dz = 0; dz < 4; ++dz)
                 for (int dy = 0; dy < 4; ++dy)
                     for (int dx = 0; dx < 4; ++dx) {
@@ -2317,6 +2417,11 @@ void renderMenuFrame() {
         g_menuWorld.syncGPU();
         g_menuAccum = 1;
     }
+    if (g_menuWorld.poolSlots() != (int)g_cfg.subdivPoolSlots) {
+        g_menuWorld.setPoolSlots((int)g_cfg.subdivPoolSlots);
+        g_menuWorld.syncGPU();
+        g_menuAccum = 1;
+    }
     CamParams cam{};
     float3 mf = norm3(f3(58.f, 3.f, 46.f) - f3(24.f, 9.f, 92.f));
     float3 mr = norm3(cross3(mf, f3(0, 1, 0)));
@@ -2391,6 +2496,7 @@ float adaptiveSimulate(const int* rendered, const int* converged,
 int VOXELRT_MAIN() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
+    rt_set_pool_slots((int)g_cfg.subdivPoolSlots); // sub-grid pool capacity
     // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
     // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
     // (or 2) to the VoxelRT3 cell/cluster topology
@@ -2744,6 +2850,10 @@ int VOXELRT_MAIN() {
             int rd = (int)g_cfg.renderDistChunks;
             if (rd != g_world.winChunksX) {
                 g_world.setWindowChunks(rd);
+                g_needReset = true;
+            }
+            if (g_world.poolSlots() != (int)g_cfg.subdivPoolSlots) {
+                g_world.setPoolSlots((int)g_cfg.subdivPoolSlots);
                 g_needReset = true;
             }
             static uint64_t version=0;

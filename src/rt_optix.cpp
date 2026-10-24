@@ -567,6 +567,9 @@ bool rt_optix_sync(World& w) {
     int nc=w.winChunksX*w.winChunksY*w.winChunksZ;
     bool resized=nc!=g_nchunks||w.winChunksX!=g_cX||w.winChunksY!=g_cY||w.winChunksZ!=g_cZ;
     if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged()))return true;
+    // The rebuilds below release and re-allocate BLAS buffers that the
+    // previous frame's trace may still be traversing on its stream.
+    rt_wait();
     std::vector<int> changed=w.pendingMeshChunks();
     if(resized) {
         for(auto& c:g_chunks)releaseChunkAS(c);
@@ -583,7 +586,10 @@ bool rt_optix_sync(World& w) {
         for(int i:w.pendingMeshChunks()) {
             if(i<0||i>=nc) continue;
             if(!voxelChanged[i] && g_chunks[i].lod==w.chunkLODLevel(i)) continue;
-            if(!rebuildChunk(w,i))return false;
+            if(!rebuildChunk(w,i))return false;changed.push_back(i);
+            // rebuildChunk released and re-allocated the BLAS buffers: the
+            // SBT record must be refreshed and the TLAS rebuilt, exactly like
+            // the LOD-only rebuilds below.
         }
         for(int i=0;i<nc;++i)if(g_chunks[i].lod!=w.chunkLODLevel(i)) {
             if(!rebuildChunk(w,i))return false;changed.push_back(i);

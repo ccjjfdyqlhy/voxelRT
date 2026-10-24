@@ -142,6 +142,11 @@ def test_state_roundtrip():
 def test_merged_view(root, scene_name, exe):
     scene = vs.Scene(root, scene_name)
     info = scene.info()
+    if info["saved_chunks"] == 0 and (scene.state is None or scene.meta is None):
+        # A scene that was created but never played (only meta.bin) has
+        # nothing to cross-check; that is not a reader bug.
+        print("[SKIP] merged view (scene %r has no stored chunks)" % scene_name)
+        return
     check("scene: reads meta and state", scene.meta is not None and scene.state is not None)
     check("scene: finds stored chunks", info["saved_chunks"] > 0,
           "saved_chunks=%s" % info["saved_chunks"])
@@ -194,6 +199,11 @@ def test_edit_roundtrip(root, scene_name, exe):
     # does), and must be visible to our own merged view.
     if exe is None:
         print("[SKIP] edit round-trip (no C++ compiler available)")
+        return
+    if vs.Scene(root, scene_name).info()["saved_chunks"] == 0:
+        # the C++ verifier reads the set files; a scene that was created but
+        # never played (only meta.bin) gives it nothing to work with
+        print("[SKIP] edit round-trip (scene %r has no stored chunks)" % scene_name)
         return
     with tempfile.TemporaryDirectory() as tmp:
         copy = os.path.join(tmp, "scene")
