@@ -291,6 +291,12 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
     64×64×64 blocks). Only visited chunks are stored, so saves grow linearly
     with exploration.
 - `saves/last.txt` — the last opened scene, for the Continue button.
+- `tools/v2sl/` — the `v2sl` package (V2SL, Save Library) reads and edits these
+  files directly, without the game: a JSON CLI, an MCP server, bulk
+  selection / transformation of voxels, a ruler and alignment checker, and a
+  camera that renders the scene (`src/voxelshot.cpp`). Install it with
+  `pip install --user -e .`. See
+  [tools/v2sl/README.md](tools/v2sl/README.md).
 - `config.cfg` — graphics / renderer / infra options and key bindings,
   written on every change.
 
@@ -321,6 +327,10 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   config.cpp         config.cfg load/save, render presets, key bindings
   test_render.cpp    offline render test (PPM output, no X11)
 tools/build.sh       reproducible CUDA build (sm_75 default)
+tools/v2sl/     agent access to the saves: CLI + MCP server, no build needed
+  v2sl.sh       launcher for the CLI (JSON output; also an MCP server)
+  selftest.py        cross-checks the reader against verify_format.cpp
+src/voxelshot.cpp    offline renderer for a save scene (drives `v2sl render`)
 shader/              GLSL reference shaders for the pipeline implemented in CUDA
 tools/bake_font.py   bakes the LanaPixel TTF into src/lanapixel_font.h
 third_party/gmp/     vendored GMP static libraries (arbitrary precision)

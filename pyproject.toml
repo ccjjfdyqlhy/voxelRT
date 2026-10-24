@@ -1,0 +1,6 @@
+[build-system]
+# The metadata lives in setup.cfg so that the package installs with the
+# setuptools that ships with the distribution (>= 45) as well as with the
+# newest one.
+requires = ["setuptools>=45", "wheel"]
+build-backend = "setuptools.build_meta"

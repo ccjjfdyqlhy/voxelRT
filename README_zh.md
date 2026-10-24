@@ -235,6 +235,10 @@ peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对�
   - `set_<sx>_<sy>_<sz>.bin` — 一个 *set*（8×8×8 chunk，即 64×64×64 格）
     的快照。只保存访问过的 chunk，因此存档随探索线性增长。
 - `saves/last.txt` — 最后打开的场景，供 Continue 按钮使用。
+- `tools/v2sl/` — `v2sl` 包（V2SL，Save Library）直接读写这些存档文件，无需启动游戏：
+  JSON 命令行、MCP 服务器、体素批量选取与变换、标尺与对齐检查，以及
+  摄像机渲染（`src/voxelshot.cpp`）。用 `pip install --user -e .` 安装。
+  详见 [tools/v2sl/README.md](tools/v2sl/README.md)。
 - `config.cfg` — 图形 / 渲染器 / Infra 选项与按键绑定，改动即保存。
 
 ## 项目结构
@@ -260,6 +264,10 @@ src/                 game: 主循环、世界、物理、UI、渲染器、配置
   config.cpp         config.cfg 读写、渲染预设、按键绑定
   test_render.cpp    离线渲染测试（PPM 输出，无需 X11）
 tools/build.sh        CUDA sm_75 默认构建与测试入口
+tools/v2sl/      Agent 访问存档：CLI + MCP 服务器，无需构建
+  v2sl.sh        命令行入口（JSON 输出；亦可作为 MCP 服务器）
+  selftest.py         用 verify_format.cpp 交叉校验存档读取器
+src/voxelshot.cpp     存档场景离线渲染器（`v2sl render` 的后端）
 shader/              CUDA 实现的渲染管线所对应的 GLSL 参考着色器
 tools/bake_font.py   将 LanaPixel 字体烘焙为 src/lanapixel_font.h
 third_party/gmp/     内置 GMP 静态库（任意精度）
