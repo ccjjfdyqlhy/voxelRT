@@ -31,16 +31,17 @@ __global__ void debugTraceKernel(WorldGPU w,const TestRay* rays,TestHit* result,
 }
 
 struct ChunkUpload {int slot;ChunkMeta meta;uint8_t cells[CHUNK_CELLS];int32_t subdiv[CHUNK_CELLS];};
-struct PoolUpload {int slot;uint8_t cells[SUB_CELLS];};
+struct PoolUpload {int slot;uint8_t mask;uint8_t cells[SUB_CELLS];};
 __global__ void scatterChunks(const ChunkUpload* updates,int count,uint8_t* cells,int32_t* subdiv,ChunkMeta* meta) {
     int chunk=blockIdx.x;if(chunk>=count)return;const auto& u=updates[chunk];
     size_t offset=(size_t)u.slot*CHUNK_CELLS;
     for(int i=threadIdx.x;i<CHUNK_CELLS;i+=blockDim.x){cells[offset+i]=u.cells[i];subdiv[offset+i]=u.subdiv[i];}
     if(!threadIdx.x)meta[u.slot]=u.meta;
 }
-__global__ void scatterPool(const PoolUpload* updates,int count,uint8_t* pool) {
+__global__ void scatterPool(const PoolUpload* updates,int count,uint8_t* pool,uint8_t* mask) {
     int slot=blockIdx.x;if(slot>=count)return;const auto& u=updates[slot];
     for(int i=threadIdx.x;i<SUB_CELLS;i+=blockDim.x)pool[(size_t)u.slot*SUB_CELLS+i]=u.cells[i];
+    if(!threadIdx.x)mask[u.slot]=u.mask;
 }
 
 struct HistoryPixel {float3 radiance,normal,albedo;float depth;int length;};
@@ -245,6 +246,8 @@ struct DevCtx {
     uint8_t*  large = nullptr;
     int32_t*  subdiv = nullptr;
     uint8_t*  subpool = nullptr;
+    uint8_t*  submask = nullptr;  // 1 byte per pool slot (medium occupancy)
+    int       poolCap = 0;        // slots allocated in subpool/submask
     SphereObj* spheres = nullptr;
     int       numSpheres = 0;
     // per-voxel texture table (RGBA8, one file per texture material)
@@ -276,6 +279,7 @@ size_t g_chunkUpdateCap=0,g_poolUpdateCap=0;
 uint64_t g_frameSerial=0,g_hostSerial=~uint64_t(0);
 uint64_t g_worldEpoch=0;
 float     g_traceDist = 256.f;     // GPU ray budget (blocks)
+int       g_poolSlots = DEFAULT_SUBDIV; // sub-grid pool slots (subdiv_pool_slots)
 
 #define CUDA_CHECK(x)                                                          \
     do { cudaError_t e = (x);                                                  \
@@ -324,7 +328,9 @@ bool devAllocWorld(DevCtx& d) {
     cudaSetDevice(d.id);
     CUDA_CHECK(cudaMalloc(&d.large,  INITIAL_WORLD_CELLS));
     CUDA_CHECK(cudaMalloc(&d.subdiv, INITIAL_WORLD_CELLS * sizeof(int32_t)));
-    CUDA_CHECK(cudaMalloc(&d.subpool, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMalloc(&d.subpool, (size_t)g_poolSlots * SUB_CELLS));
+    CUDA_CHECK(cudaMalloc(&d.submask, (size_t)g_poolSlots));
+    d.poolCap = g_poolSlots;
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
     CUDA_CHECK(cudaMalloc(&d.texOffset, (MAX_TEX + 1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d.texSize, MAX_TEX * sizeof(int)));
@@ -347,7 +353,8 @@ bool devAllocWorld(DevCtx& d) {
     CUDA_CHECK(cudaMemset(d.large,  0, INITIAL_WORLD_CELLS));
     CUDA_CHECK(cudaMemset(d.subdiv, 0xFF,
                           INITIAL_WORLD_CELLS * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemset(d.subpool, 0, (size_t)MAX_SUBDIV * SUB_CELLS));
+    CUDA_CHECK(cudaMemset(d.subpool, 0, (size_t)g_poolSlots * SUB_CELLS));
+    CUDA_CHECK(cudaMemset(d.submask, 0, (size_t)g_poolSlots));
     CUDA_CHECK(cudaMemset(d.texOffset, 0, (MAX_TEX + 1) * sizeof(int)));
     d.numSpheres = 0;
     d.texCount = 0;
@@ -396,12 +403,13 @@ bool devGrowWorld(DevCtx& d, size_t cells) {
 void devFreeWorld(DevCtx& d) {
     if (d.id < 0) return;
     cudaSetDevice(d.id);
-    cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool);
+    cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool); cudaFree(d.submask);
     cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.chunkUpdateCap=d.poolUpdateCap=0;
     cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);cudaFree(d.farCells);
     d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farCells=nullptr;d.farCap=0;d.far={};
     cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
-    d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr;
+    d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr; d.submask = nullptr;
+    d.poolCap = 0;
     d.spheres = nullptr; d.numSpheres = 0; d.worldCap = 0;
     d.texData = nullptr; d.texOffset = nullptr; d.texSize = nullptr;
     d.texCount = 0; d.texDataCap = 0;
@@ -652,7 +660,8 @@ void rt_shutdown() {
 }
 
 void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
-                      const uint8_t* subpool, int chunksX, int chunksY,
+                      const uint8_t* subpool, const uint8_t* submask,
+                      int chunksX, int chunksY,
                       int chunksZ, int poolSlots) {
     size_t cells = (size_t)chunksX * chunksY * chunksZ * CHUNK_CELLS;
     for (int i = 0; i < g_ndev; ++i) { // broadcast the full window mirror
@@ -664,11 +673,49 @@ void rt_upload_world(const uint8_t* large, const int32_t* subdivIdx,
         cudaMemcpy(d.large, large, cells, cudaMemcpyHostToDevice);
         cudaMemcpy(d.subdiv, subdivIdx, cells * sizeof(int32_t),
                    cudaMemcpyHostToDevice);
-        if (poolSlots > 0)
+        if (poolSlots > 0) {
             cudaMemcpy(d.subpool, subpool, (size_t)poolSlots * SUB_CELLS,
                        cudaMemcpyHostToDevice);
+            cudaMemcpy(d.submask, submask, (size_t)poolSlots,
+                       cudaMemcpyHostToDevice);
+        }
     }
 }
+
+// Resize the sub-grid pool. Every World must follow with a full window
+// rebuild (its host mirror is sized separately); the device buffers are
+// reallocated here. Safe before rt_init: it only moves the size then.
+void rt_set_pool_slots(int slots) {
+    if (slots < 1024) slots = 1024;
+    if (slots > MAX_SUBDIV_CAP) slots = MAX_SUBDIV_CAP;
+    if (slots == g_poolSlots) return;
+    g_poolSlots = slots;
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        if (!d.subpool || d.poolCap == slots) continue;
+        cudaSetDevice(d.id);
+        cudaFree(d.subpool); cudaFree(d.submask);
+        if (cudaMalloc(&d.subpool, (size_t)slots * SUB_CELLS) == cudaSuccess &&
+            cudaMalloc(&d.submask, (size_t)slots) == cudaSuccess) {
+            cudaMemset(d.subpool, 0, (size_t)slots * SUB_CELLS);
+            cudaMemset(d.submask, 0, (size_t)slots);
+            d.poolCap = slots;
+        } else { // allocation failed: keep the previous size working
+            cudaGetLastError();
+            if (cudaMalloc(&d.subpool, (size_t)d.poolCap * SUB_CELLS) == cudaSuccess &&
+                cudaMalloc(&d.submask, (size_t)d.poolCap) == cudaSuccess) {
+                cudaMemset(d.subpool, 0, (size_t)d.poolCap * SUB_CELLS);
+                cudaMemset(d.submask, 0, (size_t)d.poolCap);
+            } else {
+                cudaGetLastError();
+                d.subpool = nullptr; d.submask = nullptr; d.poolCap = 0;
+            }
+            g_poolSlots = d.poolCap; // reflect what the devices actually hold
+        }
+    }
+}
+
+int rt_pool_slots() { return g_poolSlots; }
 
 void rt_wait(){if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}for(int i=0;i<g_ndev;++i){if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}}}
 uint64_t rt_frame_serial(){return g_frameSerial;}
@@ -681,7 +728,7 @@ void rt_upload_meta(const ChunkMeta* meta,int count) {
         cudaMemcpy(d.meta,meta,(size_t)count*sizeof(ChunkMeta),cudaMemcpyHostToDevice);
     }
 }
-void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_t* sub,const ChunkMeta* meta,const int* slots,int ns,const uint8_t* pool) {
+void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_t* sub,const ChunkMeta* meta,const int* slots,int ns,const uint8_t* pool,const uint8_t* mask) {
     if(!n&&!ns)return;
     auto checked=[](cudaError_t e){if(e!=cudaSuccess){fprintf(stderr,"update staging: %s\n",cudaGetErrorString(e));std::abort();}};
     bool mirrorTouched=false;
@@ -691,7 +738,7 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
     }
     if(ns>16) {
         if((size_t)ns>g_poolUpdateCap){cudaFreeHost(g_poolUpdates);checked(cudaHostAlloc(&g_poolUpdates,(size_t)ns*sizeof(PoolUpload),cudaHostAllocPortable));g_poolUpdateCap=ns;}
-        for(int i=0;i<ns;++i){g_poolUpdates[i].slot=slots[i];std::memcpy(g_poolUpdates[i].cells,pool+(size_t)slots[i]*SUB_CELLS,SUB_CELLS);}
+        for(int i=0;i<ns;++i){g_poolUpdates[i].slot=slots[i];g_poolUpdates[i].mask=mask?mask[slots[i]]:0;std::memcpy(g_poolUpdates[i].cells,pool+(size_t)slots[i]*SUB_CELLS,SUB_CELLS);}
     }
     for(int dev=0;dev<g_ndev;++dev){auto& d=g_devs[dev];cudaSetDevice(d.id);
         if(n>16) {
@@ -707,10 +754,11 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
         if(ns>16) {
             if((size_t)ns>d.poolUpdateCap){cudaFree(d.poolUpdates);checked(cudaMalloc(&d.poolUpdates,(size_t)ns*sizeof(PoolUpload)));d.poolUpdateCap=ns;}
             checked(cudaMemcpyAsync(d.poolUpdates,g_poolUpdates,(size_t)ns*sizeof(PoolUpload),cudaMemcpyHostToDevice,d.stream));
-            scatterPool<<<ns,128,0,d.stream>>>(d.poolUpdates,ns,d.subpool);
+            scatterPool<<<ns,128,0,d.stream>>>(d.poolUpdates,ns,d.subpool,d.submask);
             mirrorTouched=true;
         } else for(int i=0;i<ns;){int first=slots[i],last=first;while(++i<ns&&slots[i]==last+1)last=slots[i];size_t offset=(size_t)first*SUB_CELLS,count=(size_t)(last-first+1)*SUB_CELLS;
-            checked(cudaMemcpy(d.subpool+offset,pool+offset,count,cudaMemcpyHostToDevice));}
+            checked(cudaMemcpy(d.subpool+offset,pool+offset,count,cudaMemcpyHostToDevice));
+            if(mask)checked(cudaMemcpy(d.submask+first,mask+first,(size_t)(last-first+1),cudaMemcpyHostToDevice));}
         if(mirrorTouched)
             checked(cudaEventRecord(d.mirrorReady,d.stream));
     }
@@ -719,7 +767,20 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
 void rt_upload_probes(const float4* data, int chunkCount,
                       const int* slots, int n) {
     for(int dev=0;dev<g_ndev;++dev){auto& d=g_devs[dev];cudaSetDevice(d.id);
-        if((size_t)chunkCount>d.probeCap)continue;
+        if((size_t)chunkCount>d.probeCap){
+            // the window outgrew the buffer (a larger render distance, or the
+            // OptiX path which never runs devGrowWorld): reallocate it. The
+            // previous frame's trace may still be reading the old buffer.
+            rt_wait();
+            cudaFree(d.probes);d.probes=nullptr;d.probeCap=0;
+            if(cudaMalloc(&d.probes,(size_t)chunkCount*8*sizeof(float4))==cudaSuccess){
+                cudaMemset(d.probes,0,(size_t)chunkCount*8*sizeof(float4));
+                d.probeCap=chunkCount;
+            } else {
+                cudaGetLastError();
+                continue; // probes stay disabled this frame; probeCap==0 gates them
+            }
+        }
         if(!slots||n<=0){
             cudaMemcpyAsync(d.probes,data,(size_t)chunkCount*8*sizeof(float4),
                             cudaMemcpyHostToDevice,d.stream);
@@ -780,12 +841,14 @@ void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
     }
 }
 
-void rt_upload_pool_slot(int slot, const uint8_t* data) {
+void rt_upload_pool_slot(int slot, const uint8_t* data, uint8_t mask) {
     for (int i = 0; i < g_ndev; ++i) {
         DevCtx& d = g_devs[i];
         cudaSetDevice(d.id);
+        if ((size_t)(slot + 1) > (size_t)d.poolCap) continue;
         cudaMemcpy(d.subpool + (size_t)slot * SUB_CELLS, data, SUB_CELLS,
                    cudaMemcpyHostToDevice);
+        cudaMemcpy(d.submask + slot, &mask, 1, cudaMemcpyHostToDevice);
     }
 }
 
@@ -848,11 +911,12 @@ void gpuCheck(cudaError_t e,const char* operation) {
     if(e!=cudaSuccess){fprintf(stderr,"renderer: %s: %s\n",operation,cudaGetErrorString(e));std::abort();}
 }
 WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
-    WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;
+    WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;w.submask=d.submask;
     w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
     w.mats=d.mats;
     static const bool noProbes=std::getenv("VOXELRT_NO_PROBES")!=nullptr;
     w.probes=noProbes?nullptr:d.probes;
+    w.probeCap=noProbes?0:d.probeCap;
     w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
     w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
     w.cloudCenter=cam.pos;
@@ -990,6 +1054,14 @@ bool rt_gl_register_buffers(unsigned color,unsigned depth) {
     g_glActive=true;return true;
 }
 void rt_render(const CamParams& cam) {
+    if((cam.width!=g_w||cam.height!=g_h)&&cam.width>0&&cam.height>0) {
+        // the per-device tile buffers are sized w*tileH: rendering with a
+        // camera whose width differs from the frame indexes them out of
+        // bounds, so the frame follows the camera
+        fprintf(stderr,"renderer: resizing the %dx%d frame to the %dx%d camera\n",
+                g_w,g_h,cam.width,cam.height);
+        if(!rt_resize(cam.width,cam.height)){fprintf(stderr,"renderer: camera resize failed\n");std::abort();}
+    }
     for(int i=0;i<g_ndev;++i) {
         auto& d=g_devs[i];cudaSetDevice(d.id);
         gpuCheck(cudaEventRecord(d.uploaded,0),"upload event");

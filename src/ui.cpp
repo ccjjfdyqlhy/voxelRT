@@ -430,12 +430,13 @@ void scCreateRect(int& x, int& y, int& w, int& h) {
 //   10  RENDER ENGINE          (restart)
 //   11  MAX FPS
 //   12  VSYNC
+//   13  SUBDIV POOL            (cycling; live sub-grid pool capacity)
 // Every row shares one vertical pitch so the tab stays tidy, and the whole
 // block scrolls inside the panel.
 constexpr int SLIDERS = 11;      // slider rows (row 3 is the disabled one)
 constexpr int G_RES_MULT = 0;    // slider row: manual internal resolution
 constexpr int G_ADAPTIVE = 12;   // cycling row: adaptive resolution on/off
-constexpr int G_CYCLES = 4;
+constexpr int G_CYCLES = 5;
 constexpr int G_ROWS = SLIDERS + G_CYCLES;
 constexpr int G_ROW_PITCH = 64;  // tall enough for a slider and for a cycle box
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54; // (SL_ROW kept for the renderer tab)
@@ -550,9 +551,20 @@ const CycleDef CYCLE_DEFS[G_CYCLES] = {
     { "RENDER ENGINE", "Renderer backend: CUDA DDA, OptiX (per chunk) or RT3 (cells). Takes effect on restart" },
     { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can). ADAPTIVE RES holds the frame rate of this cap" },
     { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
+    { "SUBDIV POOL",   "Capacity of the fine sub-grid pool (one 512-byte grid per refined cell: half-block terrain detail, leaf fringes, plants). Raise it when dense foliage degrades to blocks at mid distance; applies immediately" },
 };
 
-int cycleCount(int i) { return i == 2 ? kMaxFpsCount : 2; }
+// sub-grid pool ladder (slots; one slot = one 512-byte sub-grid, mirrored on
+// the GPU and the host)
+const float kPoolSlots[] = {32768.f, 65536.f, 131072.f, 262144.f, 524288.f};
+const int   kPoolSlotsCount = 5;
+int poolSlotsIndex(float v) {
+    for (int i = 0; i < kPoolSlotsCount; ++i)
+        if (kPoolSlots[i] == v) return i;
+    return 3; // 262144, the default
+}
+
+int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }
 
 int cycleValue(int i) {
     if (i == 0) return g_cfg.adaptiveRes ? 1 : 0;
@@ -563,6 +575,7 @@ int cycleValue(int i) {
             if (kMaxFpsOptions[k] == g_cfg.maxFps) return k;
         return 0;
     }
+    if (i == 4) return poolSlotsIndex(g_cfg.subdivPoolSlots);
     return g_cfg.vsync ? 1 : 0;
 }
 
@@ -578,6 +591,11 @@ const char* cycleLabel(int i, int v) {
     }
     if (i == 2)
         return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
+    if (i == 4) {
+        int mb = (int)(kPoolSlots[v] * 512.f / (1024.f * 1024.f));
+        snprintf(buf, sizeof(buf), "%dK · %d MB", (int)(kPoolSlots[v] / 1024.f), mb);
+        return buf;
+    }
     return v ? "ON" : "OFF";
 }
 
@@ -591,6 +609,11 @@ void cycleApply(int i, int dir) {
         g_cfg.renderBackend = v;
     } else if (i == 2) {
         g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
+    } else if (i == 4) {
+        int v = poolSlotsIndex(g_cfg.subdivPoolSlots) + (dir > 0 ? 1 : -1);
+        if (v < 0) v = 0;
+        if (v >= kPoolSlotsCount) v = kPoolSlotsCount - 1;
+        g_cfg.subdivPoolSlots = kPoolSlots[v]; // picked up by the frame loop
     } else {
         g_cfg.vsync = g_cfg.vsync ? 0 : 1;
     }

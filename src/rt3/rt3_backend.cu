@@ -1076,7 +1076,12 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     for (const auto& cl : dev.clusters) if (cl.ias) ++stats.clusters;
     stats.totalMs = msSince(t0);
     g_stats = stats;
-    dev.structuresDirty = false;
+    // Keep the sync alive while the streaming build still has invalid cells:
+    // clearing the flag unconditionally let the early-out swallow the next
+    // frame, so a cell deferred by the budget was never retried and kept
+    // rendering through the far grid until some unrelated change re-dirtied
+    // the plan.
+    dev.structuresDirty = deferredCells;
     return true;
 }
 

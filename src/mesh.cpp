@@ -3,9 +3,13 @@
 #include "materials.h"
 
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 
 namespace {
+
+// defined below; smallAt needs it for the coarse proxy of pool-less cells
+uint8_t lodMaterial(const World& w, int x, int y, int z);
 
 // window-local large-cell material (MAT_EMPTY outside the window)
 inline uint8_t largeAt(const World& w, int x, int y, int z) {
@@ -26,7 +30,11 @@ inline uint8_t smallAt(const World& w, int x, int y, int z) {
     int ci = w.windowCellIndex(lx,ly,lz);
     if (w.winLarge[ci] != MAT_SUBDIV) return MAT_EMPTY;
     int slot = w.winSubdiv[ci];
-    if (slot < 0) return MAT_EMPTY;
+    if (slot < 0) {
+        // pool-less (LOD) chunk: the cell renders as its coarse proxy, so an
+        // interface face has to cull against that proxy and not against air
+        return lodMaterial(w, lx, ly, lz);
+    }
     int sx = x & 7, sy = y & 7, sz = z & 7;
     return w.winPool[(size_t)slot * SUB_CELLS + (sz * SUB_SCALE + sy) * SUB_SCALE + sx];
 }
@@ -232,7 +240,20 @@ bool meshAppendSubdivChunk(const World& w, int wci, ChunkMesh& out) {
         if (m == MAT_SUBDIV) {
             const int ci = w.windowCellIndex(x,y,z);
             const int slot = w.winSubdiv[ci];
-            if (slot < 0) continue;
+            if (slot < 0) {
+                // pool-less (LOD) chunk: the GPU pass emits no faces around
+                // a MAT_SUBDIV cell and there is no fine data to append, so
+                // stand the cell in with a solid block of its coarse proxy
+                // material - the same value the DDA's meta proxies render.
+                // Without it every refined surface cell would be a pit.
+                const uint8_t proxy = lodMaterial(w, x, y, z);
+                if (!proxy) continue;
+                uint8_t solid[SUB_CELLS];
+                memset(solid, proxy, sizeof(solid));
+                meshSmallGrid(w, out, x, y, z, lx, ly, lz, solid);
+                any = true;
+                continue;
+            }
             const uint8_t* sub = &w.winPool[(size_t)slot * SUB_CELLS];
             meshSmallGrid(w, out, x, y, z, lx, ly, lz, sub);
             any = true;

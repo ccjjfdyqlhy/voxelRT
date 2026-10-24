@@ -103,11 +103,14 @@ void World::init() {
     // with the render distance; the 128-chunk max is not pre-allocated)
     size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
+    m_slotPool.assign(cells / CHUNK_CELLS, 1);
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
     winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
     m_probesUploaded = false;
-    winPool.assign((size_t)MAX_SUBDIV * SUB_CELLS, MAT_EMPTY);
+    m_poolSlots = rt_pool_slots();
+    winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
+    winSubMask.assign((size_t)m_poolSlots, 0);
     winPoolFree.clear();
     winPoolNum = 0;
     winSpheres.clear();
@@ -131,9 +134,15 @@ void World::setWindowChunks(int c) {
     winChunksX = winChunksY = winChunksZ = c; // cubic: Y follows X/Z
     size_t cells = (size_t)c * c * c * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
+    m_slotPool.assign(cells / CHUNK_CELLS, 1);
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
     winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
+    if (m_poolSlots != rt_pool_slots()) { // the pool setting changed meanwhile
+        m_poolSlots = rt_pool_slots();
+        winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
+        winSubMask.assign((size_t)m_poolSlots, 0);
+    }
     m_probesUploaded = false;
     windowDirty = true;
     m_packed = false; m_fullUpload = true;
@@ -141,6 +150,24 @@ void World::setWindowChunks(int c) {
     m_pendingGpuShift=f3(0,0,0);
     ringX = ringY = ringZ = 0;
     m_dirtyChunks.clear(); m_pendingMesh.clear();
+}
+
+// Resize the host side of the sub-grid pool (the device side reallocates
+// inside rt_set_pool_slots). Everything in flight is dropped: the caller
+// follows with a full window rebuild through windowDirty.
+void World::setPoolSlots(int slots) {
+    if (slots < 1024) slots = 1024;
+    if (slots > MAX_SUBDIV_CAP) slots = MAX_SUBDIV_CAP;
+    rt_set_pool_slots(slots);
+    if (m_poolSlots == rt_pool_slots()) return;
+    m_poolSlots = rt_pool_slots();
+    winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
+    winSubMask.assign((size_t)m_poolSlots, 0);
+    winPoolFree.clear();
+    winPoolNum = 0;
+    std::fill(winSubdiv.begin(), winSubdiv.end(), -1);
+    windowDirty = true;
+    m_fullUpload = true;
 }
 
 // ------------------------------------------------------------------ cache
@@ -372,7 +399,7 @@ int World::winPoolAlloc() {
         winPoolFree.pop_back();
         return s;
     }
-    if (winPoolNum >= MAX_SUBDIV) return -1;
+    if (winPoolNum >= m_poolSlots) return -1;
     return winPoolNum++;
 }
 
@@ -429,14 +456,33 @@ static uint8_t lodSubMaterial(const uint8_t* sub) {
         if(covered<SUB_CELLS/4)return MAT_EMPTY;}
     return mat;
 }
-void World::buildMeta(int slot) {
+// 8-bit occupancy of the eight aligned 4x4x4 medium groups of one sub-grid
+// (bit (mz*2+my)*2+mx); the device sub-cell DDA skips empty groups
+static uint8_t mediumMask(const uint8_t* sub) {
+    uint8_t mask=0;
+    for(int mz=0;mz<2;++mz)for(int my=0;my<2;++my)for(int mx=0;mx<2;++mx) {
+        const uint8_t* g=sub+((size_t)(mz*4)*SUB_SCALE+(size_t)my*4)*SUB_SCALE+mx*4;
+        for(int dz=0;dz<4;++dz)for(int dy=0;dy<4;++dy)for(int dx=0;dx<4;++dx)
+            if(g[((size_t)dz*SUB_SCALE+dy)*SUB_SCALE+dx]) {
+                mask|=uint8_t(1<<((mz*2+my)*2+mx)); dz=4;break;
+            }
+    }
+    return mask;
+}
+// 'c' is the cache chunk behind this window slot: pool-less cells (LOD
+// chunks, pool exhaustion) still need their proxy materials, read straight
+// from the cache instead of the window mirror
+void World::buildMeta(int slot, const Chunk* c) {
     ChunkMeta meta{}; const auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
     uint8_t materials[CHUNK_CELLS],occupied[CHUNK_CELLS];
     for(int i=0;i<CHUNK_CELLS;++i) {
         materials[i]=cells[i];occupied[i]=cells[i]!=MAT_EMPTY;
         if(cells[i]==MAT_SUBDIV) {
             int pool=winSubdiv[(size_t)slot*CHUNK_CELLS+i];
-            const uint8_t* sub=pool>=0?&winPool[(size_t)pool*SUB_CELLS]:nullptr;
+            const uint8_t* sub=nullptr;
+            if(pool>=0) sub=&winPool[(size_t)pool*SUB_CELLS];
+            else if(c&&c->cells[i]==MAT_SUBDIV&&c->subdiv[i]>=0)
+                sub=&c->sub[(size_t)c->subdiv[i]*SUB_CELLS];
             materials[i]=sub?lodSubMaterial(sub):MAT_EMPTY;
             occupied[i]=sub&&dominant(sub,SUB_CELLS)!=MAT_EMPTY;
         }
@@ -463,23 +509,69 @@ void World::buildMeta(int slot) {
     }
     winMeta[slot]=meta;
 }
+// fine sub-grids of this chunk live in the pool? Chunks the renderer draws
+// from meta proxies only (beyond the LOD0 ring, widened by one chunk so no
+// cell inside the ring can fall through to a pool-less fine hit) skip the
+// pool entirely: the biggest single saving of the LOD system.
+bool World::slotWantsPool(int slot) const {
+    if(!m_lodEnabled)return true;
+    int x,y,z;windowChunkCoords(slot,x,y,z);
+    float dist=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),
+                         fabsf((y*CHUNK+4)-m_viewPosition.y),
+                         fabsf((z*CHUNK+4)-m_viewPosition.z)});
+    return dist<=(float)m_lodStart*CHUNK+(float)CHUNK;
+}
+void World::freeSlotPool(int slot) {
+    auto* dstSub=&winSubdiv[(size_t)slot*CHUNK_CELLS];
+    for(int i=0;i<CHUNK_CELLS;++i) {
+        if(dstSub[i]>=0){winSubMask[dstSub[i]]=0;winPoolFree.push_back(dstSub[i]);}
+        dstSub[i]=-1;
+    }
+}
+// Promote/demote window slots between "fine sub-grids in the pool" and
+// "meta proxies only" after the view moved or the LOD settings changed.
+// Runs on the main thread after the window has been (re)packed, so the ring
+// layout always matches m_viewPosition. Deliberately does NOT rebuild the
+// whole window: the CUDA mirror stays byte-identical outside the promoted /
+// demoted slots, and the OptiX/RT3 backends (which never re-upload the
+// device mirror) keep a consistent chunk layout.
+void World::refreshLODPools() {
+    if(!m_packed)return;
+    for(int slot=0;slot<(int)winMeta.size();++slot) {
+        bool want=slotWantsPool(slot);
+        if(want==(bool)m_slotPool[slot])continue;
+        m_slotPool[slot]=want?1:0;
+        if(want)rebuildWindowChunk(slot); // re-copies pool + meta + probes
+        else freeSlotPool(slot);          // meta proxies stay valid (cache)
+        m_pendingMesh.push_back(slot);
+    }
+}
 void World::rebuildWindowChunk(int slot) {
     int wx,wy,wz; windowChunkCoords(slot,wx,wy,wz);
     Chunk* c=ensureChunk(winCX+wx,winCY+wy,winCZ+wz);
+    const bool wantPool=slotWantsPool(slot);
     auto* dstCells=&winLarge[(size_t)slot*CHUNK_CELLS];
     auto* dstSub=&winSubdiv[(size_t)slot*CHUNK_CELLS];
     for(int i=0;i<CHUNK_CELLS;++i) {
-        if(dstSub[i]>=0) winPoolFree.push_back(dstSub[i]);
+        if(dstSub[i]>=0){winSubMask[dstSub[i]]=0;winPoolFree.push_back(dstSub[i]);}
         dstSub[i]=-1;
     }
     std::memcpy(dstCells,c->cells,CHUNK_CELLS);
     for(int i=0;i<CHUNK_CELLS;++i) if(c->cells[i]==MAT_SUBDIV && c->subdiv[i]>=0) {
+        if(!wantPool) continue; // proxy-only chunk: no fine data in the pool
+        const uint8_t* src=&c->sub[(size_t)c->subdiv[i]*SUB_CELLS];
         int pool=winPoolAlloc();
-        if(pool<0) {dstCells[i]=MAT_EMPTY;continue;}
-        std::memcpy(&winPool[(size_t)pool*SUB_CELLS],&c->sub[(size_t)c->subdiv[i]*SUB_CELLS],SUB_CELLS);
+        if(pool<0) { // pool exhausted: promote to a solid block of the
+                     // dominant material instead of vanishing (no holes)
+            dstCells[i]=(uint8_t)lodSubMaterial(src);
+            continue;
+        }
+        std::memcpy(&winPool[(size_t)pool*SUB_CELLS],src,SUB_CELLS);
+        winSubMask[pool]=mediumMask(src);
         dstSub[i]=pool; m_pendingSlots.push_back(pool);
     }
-    buildMeta(slot); m_pendingChunks.push_back(slot);
+    m_slotPool[slot]=wantPool?1:0;
+    buildMeta(slot,c); m_pendingChunks.push_back(slot);
     // stable light: the entering chunk loads its cached probes (a chunk
     // that left the window keeps its converged light in probeCache)
     if (probeCache.size() > 400000) probeCache.clear();
@@ -495,7 +587,11 @@ void World::rebuildWindowChunk(int slot) {
 void World::rebuildWindow() {
     m_preparedChunks.store(0,std::memory_order_relaxed);
     const int64_t dx=winCX-m_packedCX,dy=winCY-m_packedCY,dz=winCZ-m_packedCZ;
-    if(m_packed)m_viewPosition=m_viewPosition-f3((float)(dx*CHUNK),(float)(dy*CHUNK),(float)(dz*CHUNK));
+    // Re-frame the stored view into the new window - unless the caller set
+    // it after the winCX change (then it is already in the new frame and a
+    // second shift would anchor the LOD ring a full slide away from the eye).
+    if(m_packed && (m_viewWinCX!=winCX||m_viewWinCY!=winCY||m_viewWinCZ!=winCZ))
+        m_viewPosition=m_viewPosition-f3((float)(dx*CHUNK),(float)(dy*CHUNK),(float)(dz*CHUNK));
     const bool slide=m_packed && (dx||dy||dz) && std::abs(dx)<winChunksX && std::abs(dy)<winChunksY && std::abs(dz)<winChunksZ;
     if(slide) {
         if(m_farRefreshOnSlide)m_farDirty=true; // deferred near edits just left
@@ -564,6 +660,7 @@ void World::setLOD(bool enabled,int start,int radius) {
 }
 void World::setViewPosition(float3 position) {
     m_viewSpecified=true;
+    m_viewWinCX=winCX;m_viewWinCY=winCY;m_viewWinCZ=winCZ;
     position=f3(floorf(position.x/CHUNK)*CHUNK+4,floorf(position.y/CHUNK)*CHUNK+4,floorf(position.z/CHUNK)*CHUNK+4);
     if(len3(position-m_viewPosition)>.01f){m_viewPosition=position;m_viewChanged=true;}
 }
@@ -688,6 +785,7 @@ void World::syncGPU() {
     if(switched){m_fullUpload=true;active=this;}
     if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() || m_spheresDirty || m_fullUpload || switched || (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
     prepareWindow();
+    refreshLODPools(); // after the (re)pack: ring layout matches m_viewPosition
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
                   m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
                   m_pendingGpuShift.x,m_pendingGpuShift.y,m_pendingGpuShift.z);
@@ -697,10 +795,10 @@ void World::syncGPU() {
         if(!rt_optix_sync(*this))return;
     } else {
         if(m_fullUpload) {
-            rt_upload_world(winLarge.data(),winSubdiv.data(),winPool.data(),winChunksX,winChunksY,winChunksZ,winPoolNum);
+            rt_upload_world(winLarge.data(),winSubdiv.data(),winPool.data(),winSubMask.data(),winChunksX,winChunksY,winChunksZ,winPoolNum);
             rt_upload_meta(winMeta.data(),(int)winMeta.size());m_lastUploadedChunks=winMeta.size();
         } else {
-            rt_upload_updates(m_pendingChunks.data(),(int)m_pendingChunks.size(),winLarge.data(),winSubdiv.data(),winMeta.data(),m_pendingSlots.data(),(int)m_pendingSlots.size(),winPool.data());
+            rt_upload_updates(m_pendingChunks.data(),(int)m_pendingChunks.size(),winLarge.data(),winSubdiv.data(),winMeta.data(),m_pendingSlots.data(),(int)m_pendingSlots.size(),winPool.data(),winSubMask.data());
             m_lastUploadedChunks=m_pendingChunks.size();
         }
     }

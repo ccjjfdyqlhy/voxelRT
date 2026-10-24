@@ -89,9 +89,16 @@ __device__ inline float3 closestFace(float3 local, float size, int sx, int sy, i
 // Template on kMedium so a ray in air compiles to exactly the loop it always
 // had: the medium handling disappears entirely instead of costing a few
 // comparisons on every cell.
+//
+// 'mask' is the pool slot's 8-bit medium-group occupancy (bit
+// (mz*2+my)*2+mx, null = unknown). For rays in air, an entirely empty
+// 4x4x4 group is crossed with one boundary test instead of up to four
+// small-cell steps. In a medium the empty slots ARE the exit interface, so
+// the skip is compiled out there.
 template <bool kMedium>
 __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
-                             const uint8_t* sub, float tEnter, float tExit,
+                             const uint8_t* sub, const uint8_t* mask,
+                             float tEnter, float tExit,
                              Hit& hit, int medium) {
     const float S = SMALL_SIZE;
     float3 base = f3((float)px, (float)py, (float)pz);
@@ -109,9 +116,30 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
     float tmz = ((base.z + (float)(cz + (stepz > 0 ? 1 : 0)) * S) - ray.o.z) / ray.d.z;
     float t = tEnter;
     int lastAxis = -1;
-    for (int i = 0; i < 26; ++i) {
+    for (int i = 0; i < 40; ++i) {
         uint8_t m = sub[(cz * SUB_SCALE + cy) * SUB_SCALE + cx];
         float3 cmin = base + f3(cx * S, cy * S, cz * S);
+        if constexpr (!kMedium) {
+            if (mask && !(((*mask >> (((cz >> 2) * 2 + (cy >> 2)) * 2 + (cx >> 2))) & 1))) {
+                // jump to the exit face of the empty 4x4x4 group
+                int mx = cx >> 2, my = cy >> 2, mz = cz >> 2;
+                float fx = ((base.x + (float)((mx + (stepx > 0 ? 1 : 0)) * 4) * S) - ray.o.x) / ray.d.x;
+                float fy = ((base.y + (float)((my + (stepy > 0 ? 1 : 0)) * 4) * S) - ray.o.y) / ray.d.y;
+                float fz = ((base.z + (float)((mz + (stepz > 0 ? 1 : 0)) * 4) * S) - ray.o.z) / ray.d.z;
+                float next = fminf(fx, fminf(fy, fz));
+                if (next > tExit) return false;
+                lastAxis = fx <= fy && fx <= fz ? 0 : (fy <= fz ? 1 : 2);
+                t = next;
+                float3 np = ray.o + ray.d * (next + 1e-4f);
+                float3 l2 = (np - base) * (float)SUB_SCALE;
+                cx = (int)floorf(l2.x); cy = (int)floorf(l2.y); cz = (int)floorf(l2.z);
+                tmx = ((base.x + (float)(cx + (stepx > 0 ? 1 : 0)) * S) - ray.o.x) / ray.d.x;
+                tmy = ((base.y + (float)(cy + (stepy > 0 ? 1 : 0)) * S) - ray.o.y) / ray.d.y;
+                tmz = ((base.z + (float)(cz + (stepz > 0 ? 1 : 0)) * S) - ray.o.z) / ray.d.z;
+                if ((unsigned)cx > 7u || (unsigned)cy > 7u || (unsigned)cz > 7u) return false;
+                continue;
+            }
+        }
         if constexpr (kMedium) {
             // left the medium: the first empty slot ends the body
             if (m == MAT_EMPTY && medium != MAT_EMPTY) {
@@ -264,6 +292,7 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
                 float tExit = fminf(fminf(tmx, tmy), tmz);
                 if (traceSubCell<kMedium>(ray, cx, cy, cz,
                                  w.subpool + (size_t)slot * SUB_CELLS,
+                                 w.submask ? w.submask + slot : nullptr,
                                  t, tExit, hit, medium))
                     return true;
             }
@@ -905,6 +934,7 @@ __device__ inline bool probeLocate(const WorldGPU& w, float3 pos, int& slot,
     int wx = (bx >> 3) + w.ringX, wy = (by >> 3) + w.ringY, wz = (bz >> 3) + w.ringZ;
     if (wx >= w.cX) wx -= w.cX; if (wy >= w.cY) wy -= w.cY; if (wz >= w.cZ) wz -= w.cZ;
     slot = (wz * w.cY + wy) * w.cX + wx;
+    if (slot >= w.probeCap) return false; // the device buffer is smaller
     lx = bx & 7; ly = by & 7; lz = bz & 7;
     return true;
 }
