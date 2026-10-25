@@ -174,6 +174,12 @@ WorldState collectState() {
         ws.slotMat[i] = slots[i].mat;
         ws.slotShape[i] = (uint8_t)slots[i].shape;
     }
+    Item inv[36];
+    uiGetInventory(inv);
+    for (int i = 0; i < 36; ++i) {
+        ws.invMat[i] = inv[i].mat;
+        ws.invShape[i] = (uint8_t)inv[i].shape;
+    }
     ws.selected = (uint8_t)uiSelectedSlot();
     ws.sphereRadius = g_sphereRadius;
     ws.zoomLevel = g_zoomLevel;
@@ -200,6 +206,13 @@ void applyState(const WorldState& ws) {
     }
     uiSetSlots(slots);
     uiSelectSlot(ws.selected < 9 ? ws.selected : 0);
+    Item inv[36];
+    for (int i = 0; i < 36; ++i) {
+        inv[i].mat = ws.invMat[i];
+        inv[i].shape = ws.invShape[i] == (uint8_t)SHAPE_SPHERE
+                         ? SHAPE_SPHERE : SHAPE_BLOCK;
+    }
+    uiSetInventory(inv);
     if (ws.sphereRadius >= 0.1f) g_sphereRadius = ws.sphereRadius;
     if (ws.zoomLevel > 0.01f) g_zoomLevel = ws.zoomLevel;
     if (ws.blockSize <= (uint8_t)BSIZE_LARGE) g_blockSize = ws.blockSize;
@@ -1942,6 +1955,12 @@ void handleKey(KeySym ks, bool down) {
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
     if (ks == XK_F3) { g_showHud = !g_showHud; return; }
+    // Alt (hold) lifts the inventory column above the selected hotbar slot;
+    // the wheel walks the cursor and the release swaps (see ui_game.cpp)
+    if (ks == XK_Alt_L || ks == XK_Alt_R) {
+        uiAltHold(down);
+        return;
+    }
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
@@ -2053,6 +2072,8 @@ void processEvents() {
                 // item is selected) or block size (when a block item is
                 // selected) > zoom-wheel > hotbar cycle
                 if (ev.xbutton.button == Button4) {
+                    // the Alt column owns the wheel while it is open
+                    if (gameKeys && uiInvPeek()) { uiInvNav(1); break; }
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fminf(2.0f, g_sphereRadius * 1.1f);
                     else if (gameKeys && shiftB && blockSel)
@@ -2064,6 +2085,8 @@ void processEvents() {
                     break;
                 }
                 if (ev.xbutton.button == Button5) {
+                    // the Alt column owns the wheel while it is open
+                    if (gameKeys && uiInvPeek()) { uiInvNav(-1); break; }
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
                     else if (gameKeys && shiftB && blockSel)
@@ -2075,6 +2098,7 @@ void processEvents() {
                     break;
                 }
                 if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
+                if (gameKeys && uiInvPeek()) break; // the Alt column owns them
                 if (ev.xbutton.button == Button1) {
                     if (gameKeys && g_app == APP_GAME) {
                         if (g_tool == TOOL_BRUSH)  { g_paintHeld = 1; brushTick(); }
@@ -2097,7 +2121,7 @@ void processEvents() {
             }
             case ButtonRelease:
                 if (ev.xbutton.button == Button1) {
-                    uiMouseUp();
+                    uiMouseUp(ev.xbutton.x, ev.xbutton.y);
                     g_selDragging = false;
                     if (g_paintHeld == 1) g_paintHeld = 0;
                 }
@@ -2940,6 +2964,29 @@ int VOXELRT_MAIN() {
             if(smokeFrames==36){g_cfg.gpuSplit=.4f;}
             if(smokeFrames==48){g_cfg.gpuMode=1;g_cfg.renderScale=1.f;}
             if(smokeFrames==60){g_cfg.gpuMode=0;}
+        }
+        // VOXELRT_SMOKE_GAME_UI=catalog|inventory pins a game-screen UI
+        // state for headless screenshots (Xvfb): the catalog with its
+        // backpack grid, or the Alt column with the cursor two rows up
+        static bool smokeGameUiDone = false;
+        if (!smokeGameUiDone && g_app == APP_GAME) {
+            smokeGameUiDone = true;
+            const char* sui = std::getenv("VOXELRT_SMOKE_GAME_UI");
+            if (sui && !strcmp(sui, "catalog")) {
+                uiSetMenuOpen(true);
+            } else if (sui && !strcmp(sui, "inventory")) {
+                Item inv[36];
+                for (int i = 0; i < 36; ++i)
+                    inv[i] = Item{ MAT_EMPTY, SHAPE_BLOCK };
+                inv[0]  = Item{ MAT_GOLD,  SHAPE_BLOCK };
+                inv[2]  = Item{ MAT_GLASS, SHAPE_BLOCK };
+                inv[11] = Item{ MAT_SNOW,  SHAPE_SPHERE };
+                inv[20] = Item{ (uint8_t)(MAT_NAT_BASE + 8), SHAPE_BLOCK }; // ice
+                uiSetInventory(inv);
+                uiAltHold(true);
+                uiInvNav(1);
+                uiInvNav(1);
+            }
         }
         // Pace from the previous frame's start: the loop has early exits
         // (loading, menu), and pacing at the top covers all of them.

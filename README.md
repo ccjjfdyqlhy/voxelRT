@@ -132,6 +132,16 @@ procedurally generated world and arbitrary-precision coordinates.
   rigid body, hold-left grabs and drags one, and a tap shoves it with an
   impulse at the hit point. A bottom-right status panel shows the held item
   and its size, the active tool and the current weather.
+- **Inventory (hotbar + backpack, 45 slots)**: the 9-slot hotbar plus a
+  4×9 backpack aligned on its columns. Hold `Alt` and the column above the
+  selected slot lifts out of it with a staggered slide-up animation; the
+  wheel walks a cursor up and down the column, and releasing `Alt`
+  collapses it and **swaps** the cell under the cursor with the hotbar slot
+  (the cursor starts on the hotbar itself — no scroll, no swap). With the
+  catalog open (`E`) the whole backpack shows above the hotbar and items
+  **drag** from the catalog into any slot (or move between slots); a plain
+  click on a catalog entry still assigns it to the selected hotbar slot.
+  The backpack persists with the scene (`state.bin`, `VWS5`).
 - **Voxel rigid bodies**: a physicalized region becomes one body — mass
   from the voxel count, centre of mass and box inertia from the voxel
   distribution, quaternion orientation. Collisions resolve with impulses
@@ -351,7 +361,8 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | `Shift` | Sprint |
 | `F` | Toggle fly mode |
 | `C` | Fly down; swim down while submerged |
-| `E` | Item catalog (category tabs, wheel scrolls) |
+| `E` | Item catalog + backpack (drag items into slots; wheel scrolls) |
+| `Alt` (hold) | Lift the inventory column; wheel selects, release swaps with the hotbar slot |
 | `X` | Clear selected hotbar slot |
 | `1..9` / mouse wheel | Select hotbar slot |
 | `Tab` | Cycle the edit tool (single / brush / define) |
@@ -386,8 +397,9 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
   material table, so `materials.cfg` decides what the world is made of.
 - **Scenes** live under `saves/<scene>/`:
   - `meta.bin` — scene metadata (name, created / last opened, play time)
-  - `state.bin` — world clock, window origin + local player position,
-    velocity/view, hotbar, block placement size
+  - `state.bin` (`VWS5`) — world clock, window origin + local player
+    position, velocity/view, hotbar + 36-slot backpack, block placement
+    size. Older `VWS4` files still load (the backpack comes up empty).
   - `journal.bin` — incremental edit journal (absolute coordinates),
     replayed on load; compacted into the set files when it grows large.
     It also carries the `REC_WATER_SOURCE` records, so the fluid simulation
@@ -435,9 +447,15 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   weather.cpp        biome-driven weather state machine (clouds, fog,
                      overcast, precipitation), eased over ~10 s
   test_entities.cpp  headless rigid-body tests (entitytest)
-  ui.cpp             hotbar, item catalog, menus/options, infra monitor, HUD
-                     (legacy GL; left-docked glass-button menus; animation
-                     kernel behind the cross-fading screens)
+  ui_engine.h/.cpp   the shared UI engine: animation kernel, drawing
+                     primitives, screen manager, input dispatch
+  ui_game.cpp        hotbar, the Alt inventory column, the item catalog
+  ui_main.cpp        main menu + startup title sequence
+  ui_scenes.cpp      scene selection (list, text fields, confirms)
+  ui_pause.cpp       pause screen
+  ui_options.cpp     options (six tabs; infra monitor, keybinds, legal)
+                     (legacy GL; left-docked glass-button menus; every
+                     screen animates through the engine's easing kernel)
   hwinfo.cpp         NVML (dlopen) + /proc hardware monitor for the Infra tab
   savegame.cpp       per-set snapshots + incremental journal + scene management
   config.cpp         config.cfg load/save, render presets, key bindings

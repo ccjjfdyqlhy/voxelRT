@@ -5,9 +5,10 @@
 // Each scene is a directory  saves/<sceneName>/  containing:
 //   meta.bin    - 'VWM1' scene metadata (name, created/lastOpened time,
 //                 total play seconds)
-//   state.bin   - 'VWS3' world state: total open time, world clock, window
+//   state.bin   - 'VWS5' world state: total open time, world clock, window
 //                 origin (int64 chunk coords, incl. Y) + local player pos,
-//                 view/hotbar, etc.
+//                 view/hotbar/backpack, etc. ('VWS4' files still load -
+//                 the backpack comes up empty)
 //   journal.bin - 'VWJ2' appended incremental edit journal (absolute int64
 //                 coordinate records)
 //   set_<sx>_<sy>_<sz>.bin - 'VXS2' snapshot of one 64x64x64-block set
@@ -41,6 +42,8 @@ struct WorldState {
     uint8_t fly = 0, onGround = 0, selected = 0;
     uint8_t slotMat[9]   = {};     // MAT_EMPTY = empty slot
     uint8_t slotShape[9] = {};
+    uint8_t invMat[36]   = {};     // the backpack: 4 rows x 9 cols above
+    uint8_t invShape[36] = {};     // the hotbar (VWS5; empty in VWS4 saves)
     uint8_t blockSize = 2;         // block placement size (BlockSize)
 };
 

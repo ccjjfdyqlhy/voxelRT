@@ -432,6 +432,7 @@ void uiSetMouse(int x, int yTop) {
 void uiMouseUp(int x, int y) {
     g_lmbDown = false;
     uiOptionsMouseUp();
+    uiGameMouseUp(x, y);   // resolves an item drag, if one is held
 }
 
 void uiClick(int x, int yTop) {

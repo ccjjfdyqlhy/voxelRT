@@ -16,7 +16,9 @@ namespace {
 
 const char* SAVE_ROOT = "saves";
 
-const uint32_t STATE_MAGIC = 0x34535756; // 'VWS4' (adds blockSize)
+const uint32_t STATE_MAGIC = 0x35535756;        // 'VWS5' (adds the backpack)
+const uint32_t STATE_MAGIC_LEGACY = 0x34535756; // 'VWS4': loads, backpack empty
+constexpr size_t LEGACY_STATE_BYTES = 104;      // sizeof(WorldState) at VWS4
 const uint32_t SET_MAGIC   = 0x32535856; // 'VXS2'
 const uint32_t SET_FARLOD_TAG = 0x464C4431; // "FLD1": far-LOD proxy section
 const uint32_t JRN_MAGIC   = 0x324A5756; // 'VWJ2'
@@ -526,8 +528,16 @@ bool save_state_load(WorldState& s) {
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t magic = 0;
-    bool ok = fread(&magic, 4, 1, f) == 1 && magic == STATE_MAGIC &&
-              fread(&s, sizeof(WorldState), 1, f) == 1;
+    bool ok = fread(&magic, 4, 1, f) == 1 &&
+              (magic == STATE_MAGIC || magic == STATE_MAGIC_LEGACY);
+    if (ok) {
+        // VWS4 is the head of VWS5 (the backpack was appended): a legacy
+        // file fills the head and leaves the backpack fields at their
+        // default (empty slots)
+        size_t want = magic == STATE_MAGIC ? sizeof(WorldState)
+                                           : LEGACY_STATE_BYTES;
+        ok = fread(&s, want, 1, f) == 1;
+    }
     fclose(f);
     return ok;
 }
@@ -548,7 +558,8 @@ bool save_world_exists() {
     FILE* f = fopen(path, "rb");
     if (!f) return false;
     uint32_t magic = 0;
-    bool ok = fread(&magic, 4, 1, f) == 1 && magic == STATE_MAGIC;
+    bool ok = fread(&magic, 4, 1, f) == 1 &&
+              (magic == STATE_MAGIC || magic == STATE_MAGIC_LEGACY);
     fclose(f);
     return ok;
 }

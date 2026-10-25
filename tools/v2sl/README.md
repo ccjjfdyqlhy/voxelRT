@@ -113,7 +113,8 @@ A scene directory holds two overlapping layers:
 ```
 saves/<scene>/
   meta.bin            scene metadata
-  state.bin           world state (player, window origin, hotbar, clock)
+  state.bin           world state (player, window origin, hotbar,
+                      backpack, clock)
   journal.bin         append-only log of every edit ever made
   set_<sx>_<sy>_<sz>.bin   snapshot of one 64x64x64-block set
 ```

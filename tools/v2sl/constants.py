@@ -14,7 +14,8 @@ SUB_CELLS = SUB_SCALE ** 3    # 512 small voxels per subdivided large cell
 SMALL_PER_LARGE = SUB_CELLS
 
 # ---------------------------------------------------------------- magics
-STATE_MAGIC = 0x34535756      # 'VWS4'  world state
+STATE_MAGIC = 0x35535756         # 'VWS5'  world state (adds the backpack)
+STATE_MAGIC_LEGACY = 0x34535756  # 'VWS4'  world state (hotbar only)
 SET_MAGIC = 0x32535856        # 'VXS2'  set snapshot
 JRN_MAGIC = 0x324A5756        # 'VWJ2'  edit journal
 META_MAGIC = 0x314D5756       # 'VWM1'  scene metadata
