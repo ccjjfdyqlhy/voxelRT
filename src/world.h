@@ -95,6 +95,13 @@ struct FarLODData {
     int minY = INT_MAX, maxY = -1; // conservative occupied coarse Y slab
     void includeY(int y) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
     std::vector<uint8_t> cells;
+    // near band: half-chunk (4-block) cells over the inner ring of the same
+    // region -- the finer LOD level just outside the render window. nearSize
+    // counts 4-block cells per axis; 0 = no near band (LOD off).
+    int nearSize = 0;
+    int nearMinY = INT_MAX, nearMaxY = -1;
+    void includeNearY(int y) { if (y < nearMinY) nearMinY = y; if (y > nearMaxY) nearMaxY = y; }
+    std::vector<uint8_t> nearCells;
 };
 class World {
 public:
@@ -183,7 +190,12 @@ public:
 
     // ---- streaming / GPU sync
     void markGpuStale() { m_fullUpload=true; } // mirror was reallocated; CPU cache remains valid
-    void syncGPU();   // rebuilds/uploads the window when dirty, else uploads
+    // rebuilds/uploads the window when dirty, else uploads pending edits.
+    // stream=true keeps a slide's entering-chunk rebuild budgeted (~one
+    // frame slice; the far-LOD proxies cover the gap through cellReady).
+    // The default drains the stream queue fully, so tests and offline
+    // renderers always see a complete window.
+    void syncGPU(bool stream = false);
                       // only the chunks/pool slots touched since last call
     void buildDemo(); // demo structures around the spawn point (abs edits)
 
@@ -207,6 +219,9 @@ public:
     void beginFarLOD(); // CPU-only prefetch; safe during background window preparation
     void waitFarLOD();
     float farBuildProgress() const; // 0..1 while the async far grid builds
+    // coarse band only: the loading screen's blue LOD cube lights its cells
+    // by coarse columns, so its sweep reads this, not the combined progress
+    float farCoarseProgress() const;
     void tickFarLOD();              // non-blocking pump (loading screen)
     const FarLODData& farLOD() const { return m_far; }
     // the far grid is built, applied to the GPU and no rebuild is in flight.
@@ -254,6 +269,17 @@ private:
     bool slotWantsPool(int slot) const;
     void refreshLODPools();          // promote/demote after a view chunk move
     void freeSlotPool(int slot);
+    // ---- streaming window fill: entering chunks of a slide are cleared and
+    // rebuilt a slice at a time; traceFar renders the far-LOD proxies for
+    // the not-yet-built part (the cellReady bitmap), so a slide never
+    // stalls the frame on terrain generation
+    std::vector<int> m_streamQueue;  // window slots waiting for a rebuild
+    bool m_cellReadyOn = false;      // this world uploaded a readiness mask
+    bool m_streamSorted = false;     // queue ordered near-the-view first
+    void clearWindowSlot(int slot);  // empty mirror + freed pool + dark probes
+    void streamWindow(float budgetMs);// rebuild queued slots within a budget
+    // (re)upload or clear the readiness mask; forceReplace on a world switch
+    void updateCellReady(bool forceReplace = false);
     std::atomic<int> m_preparedChunks{0};
     float3 m_pendingGpuShift{};
     bool m_packed = false;

@@ -1127,6 +1127,8 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     // the distant terrain floated far above the ground and the underground
     // part of the coarse columns showed up in the sky.
     p.world.far.origin = p.world.far.origin + p.world.windowOrigin;
+    // ... and the near half-chunk band rides along with the same shift
+    p.world.farNear.origin = p.world.farNear.origin + p.world.windowOrigin;
     p.accum = accum; p.albedo = albedo; p.normal = normal; p.depth = depth;
     p.handle = (uint64_t)dev.tlas;
     p.spheres = (const SphereObj*)dev.sphereData;

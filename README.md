@@ -17,10 +17,14 @@ procedurally generated world and arbitrary-precision coordinates.
   window centered (with hysteresis) on the player — the render distance
   (8–128 chunks = 64–1024 blocks) applies to all three axes, Y included.
   The near-world buffers are sized at runtime. A ring of chunk slots reuses
-  the overlapping region when the window moves; only entering chunks upload.
+  the overlapping region when the window moves. Entering chunks are cleared
+  at once and then rebuilt **a slice at a time** within a per-frame budget,
+  while the far-LOD proxies render the gap (a per-cell readiness mask) — a
+  slide never stalls the frame on terrain generation.
 - **Distant chunk LOD**: four levels inside the near window -- fine voxels,
-  then 2-, 4- and 8-block proxies by distance band -- and one 8-block proxy
-  per chunk in the far grid beyond it, so fidelity steps down smoothly with
+  then 2-, 4- and 8-block proxies by distance band -- then a 4-block **near
+  band** ringing the window and one 8-block proxy per chunk in the far grid
+  beyond it, so fidelity steps down smoothly with
   distance. The far grid overlays player edits read straight from the save:
   every set file carries a per-chunk proxy table (the dominant material,
   written with the set), so edited chunks show their edits in the distance
@@ -118,6 +122,35 @@ procedurally generated world and arbitrary-precision coordinates.
   a semi-transparent placement preview shows the exact target voxel (red when
   blocked), and a full medium block breaks as a unit. AABB physics with fly
   mode (double-tap jump).
+- **Three edit tools** (`Tab` cycles): **SINGLE** — the classic crosshair,
+  break / place one item; **BRUSH** — held-button painting and erasing in
+  12 Hz dabs, `B` toggles a free voxel blob and a sphere, `Shift`+wheel
+  resizes; **DEFINE** — `CURSOR` drags a box selection that transforms with
+  the same ops the Python SDK offers (`R` rotate / `M` mirror, then an axis
+  key, `G` nudge onto the face under the crosshair, `S` scale, `P` stamp,
+  `Del` clear), while `HAND` right-click physicalizes the selection into a
+  rigid body, hold-left grabs and drags one, and a tap shoves it with an
+  impulse at the hit point. A bottom-right status panel shows the held item
+  and its size, the active tool and the current weather.
+- **Voxel rigid bodies**: a physicalized region becomes one body — mass
+  from the voxel count, centre of mass and box inertia from the voxel
+  distribution, quaternion orientation. Collisions resolve with impulses
+  applied at the contact point (a corner hit spins the body), body-to-body
+  impulse exchange conserves momentum exactly, and bodies sleep and bake
+  back into the save when they settle. The player is a physical entity of
+  mass 2.0: shoving a light crate barely slows you, a falling body carries
+  real momentum.
+- **Per-material ground physics**: every material carries a friction
+  (ice 0.04 slick, mud 0.95 full grip) and an air drag (foliage flutters
+  down, stone drops). The material under the feet sets the player's grip —
+  on slick surfaces the wish velocity blends in slowly and you keep
+  sliding after letting go of the keys.
+- **Weather**: a biome-driven state machine picks from clear, cloudy,
+  overcast, rain, storm, snow and fog, and eases every render parameter
+  over ~10 s — cloud density and cumulonimbus towers (dome profile with an
+  anvil top, charcoal storm bases), overcast sun dimming and a grey sheet
+  of sky, aerial fog on the primary ray, wind, and rain / snow particles
+  that only spawn in open air. `VOXELRT_WEATHER=<0..6>` pins a state.
 - **Break debris**: destroyed voxels burst into sun-lit particle cubes with
   real voxel collision (they fall, bounce and settle on whatever is below);
   light blocks scatter glowing embers. Debris, the voxel outline and the
@@ -142,7 +175,12 @@ procedurally generated world and arbitrary-precision coordinates.
   Continue/Resume, colourless otherwise, whitening on hover), rebindable
   keys, and in-game options grouped in Graphics / Renderer / Overlay / Infra
   / Keybind tabs. The Overlay tab tunes the crosshair, voxel outline and
-  placement preview (on/off, width, brightness, opacity).
+  placement preview (on/off, width, brightness, opacity). The whole UI is
+  animated — screens cross-fade and slide, the hotbar selection glides
+  between slots, toggles morph between their two colours — and a full-screen
+  overlay (pause / options) stops the path tracer entirely: the world holds
+  its last frame while the UI runs at 60 Hz, so dragging a slider stays
+  smooth even at the heaviest preset.
 - **Scene loading with a progress bar**: opening a scene shows a progress UI
   (over the animated menu world) while the edit journal replays incrementally
   and CPU window preparation runs in the background. The final GPU upload
@@ -180,6 +218,7 @@ This produces:
 - `build/voxeltest` — offline multi-view PPM renderer (no X11)
 - `build/voxelregress` — headless GPU regression tests (DDA, dual, OptiX)
 - `build/voxelwatertest` — headless water tests: the shared wave field (CPU vs GPU), buoyancy, swimming and the fluid simulation
+- `build/entitytest` — headless rigid-body tests: physicalize, fall, impulses, sleep and bake
 - `build/voxelbench` — reproducible image and timing benchmarks
 - `build/rt3bench` — VoxelRT3 spike: RT-core throughput and acceleration-structure build times (see `docs/rt-core-engine-plan.md`)
 - `build/rt3meshbench` — VoxelRT3 GPU mesher: compares the GPU greedy mesher against the CPU mesher chunk by chunk
@@ -218,11 +257,16 @@ the engine that needs a restart. Every row is saved instantly.
 | 7 | **LOD START** | Full-detail radius before 2/4-block LOD |
 | 8 | **FAR LOD RADIUS** | Coarse distant proxy radius (0 disables) |
 | 9 | **TIME SPEED** | Day/night cycle (0 pauses time, which enables the freeze) |
-| 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX` / `RT3`, applies on the next start |
+| 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX`, applies on the next start |
 | 11 | **MAX FPS** | `UNLIMITED` (default) or 300 down to 24 |
 | 12 | **VSYNC** | Locks to the display refresh (off by default) |
 
 Click the left half of a cycling box to step down, the right half to step up.
+
+The third backend, RT3 (cell GAS → cluster IAS → TLAS), left the options UI
+— it crashed for players and OptiX covers the hardware path. It stays
+reachable for development with `VOXELRT_BACKEND=rt3`; a stale selection in
+`config.cfg` migrates back to the DDA.
 
 ### ADAPTIVE RES
 
@@ -268,8 +312,9 @@ wheel and a scrollbar shows the position.
 ## Distant rendering and performance options
 
 Near chunks remain detailed. At the default 12-chunk distance, geometry
-progressively switches to 2/4-block proxies; the outside world uses one
-8-block proxy per chunk up to a 96-chunk radius. Set **LOD START** and
+progressively switches to 2/4-block proxies; the outside world uses a
+4-block near band just beyond the window and one 8-block proxy per chunk up
+to a 96-chunk radius. Set **LOD START** and
 **FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far radius disables
 both. The effective radius is at least the near-window half-width plus
 8 chunks. Distant caves and sparse small plants are omitted; saved block
@@ -309,6 +354,9 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | `E` | Item catalog (category tabs, wheel scrolls) |
 | `X` | Clear selected hotbar slot |
 | `1..9` / mouse wheel | Select hotbar slot |
+| `Tab` | Cycle the edit tool (single / brush / define) |
+| `B` | Brush: blob ↔ sphere; define: cursor ↔ hand |
+| `R` `M` `G` `S` `P` `Del` | Define-cursor transforms: rotate / mirror (then an axis key), nudge onto the crosshair face, scale, stamp, clear the selection |
 | Left mouse | Break block |
 | Right mouse | Place block / sphere |
 | `V` (hold) | Zoom (telescope); wheel adjusts zoom depth |
@@ -373,14 +421,23 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   test_optimizations.cpp  GPU regression suite
   world.cpp          infinite chunked world + picking + savegame interface
   terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
-  physics.cpp        AABB player physics (large + small blocks + spheres)
+  physics.cpp        AABB player physics (large + small blocks + spheres,
+                     plus momentum exchange with the rigid bodies)
   particles.cpp      break-debris particles (voxel collision, GL overlay)
   water.h            the shared wave field + water optics constants
                      (one field for the renderer AND the physics)
   fluid.cpp          the fluid simulation (sources, levels, bounded tick)
   test_water.cpp     headless water tests (waves, buoyancy, swimming, fluid)
+  tools.cpp          the three edit tools: single, brush, define/hand
+                     (the define transforms mirror the v2sl ops)
+  entities.cpp       voxel rigid bodies: impulse dynamics at the contact
+                     point, sleep + bake back into the save
+  weather.cpp        biome-driven weather state machine (clouds, fog,
+                     overcast, precipitation), eased over ~10 s
+  test_entities.cpp  headless rigid-body tests (entitytest)
   ui.cpp             hotbar, item catalog, menus/options, infra monitor, HUD
-                     (legacy GL; left-docked glass-button menus)
+                     (legacy GL; left-docked glass-button menus; animation
+                     kernel behind the cross-fading screens)
   hwinfo.cpp         NVML (dlopen) + /proc hardware monitor for the Infra tab
   savegame.cpp       per-set snapshots + incremental journal + scene management
   config.cpp         config.cfg load/save, render presets, key bindings

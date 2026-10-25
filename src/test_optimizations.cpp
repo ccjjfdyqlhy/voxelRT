@@ -115,7 +115,9 @@ int main(int argc,char** argv) {
         w.prepareWindow();require(w.pendingChunks().size()==1,"64 edits must repack one chunk");w.syncGPU();
         if(!optix)require(w.lastUploadedChunks()==1,"edit uploads must be deduplicated");
         w.winCX+=1;w.windowDirty=true;w.syncGPU();
-        if(!optix){require(w.lastUploadedChunks()==64,"one-chunk slide should only upload entering slab");compareRays(w);}
+        // the stream slide uploads the entering slab twice: once cleared (so
+        // the stale mirror never renders at the new position), once rebuilt
+        if(!optix){require(w.lastUploadedChunks()==128,"one-chunk slide must only touch the entering slab (cleared + rebuilt)");compareRays(w);}
         w.winCY-=1;w.winCZ-=2;w.windowDirty=true;w.syncGPU();
         if(!optix)compareRays(w);
         rt_render(camera());

@@ -202,6 +202,61 @@ bool matIsMetal(uint8_t id)      { return matById(id).kind == MK_METAL; }
 bool matIsDielectric(uint8_t id) { return matById(id).kind == MK_DIELECTRIC; }
 bool matIsEmissive(uint8_t id)   { return matById(id).kind == MK_EMISSIVE; }
 
+// ---- physics ----------------------------------------------------------------
+// Friction 0..1 (0 = ice slick, 1 = full grip) and linear air drag per
+// second. The values hand-tune to how the materials read: polished metal
+// and glass slide, mud grips, foliage drags in the air.
+float matFriction(uint8_t id) {
+    switch (id) {
+        case MAT_MIRROR:            return 0.25f; // polished
+        case MAT_GOLD:              return 0.30f; // smooth metal
+        case MAT_GLASS:             return 0.22f;
+        case MAT_ACRYLIC:           return 0.35f;
+        case MAT_QUARTZ: case MAT_LIGHT: return 0.40f;
+        case MAT_NAT_BASE + 8:               return 0.04f; // the slick one
+        case MAT_SNOW:              return 0.45f;
+        case MAT_STONE:             return 0.65f;
+        case MAT_DIRT:              return 0.75f;
+        case MAT_GRASS:             return 0.80f;
+        case MAT_SAND:              return 0.85f;
+        case MAT_WOOD: case MAT_BIRCH_WOOD: return 0.55f;
+        case MAT_CACTUS:            return 0.70f;
+        case MAT_PLANT: case MAT_LEAVES: case MAT_SPRUCE_LEAVES:
+        case MAT_BIRCH_LEAVES: case MAT_JUNGLE_LEAVES:
+        case MAT_ACACIA_LEAVES: case MAT_PALM_LEAVES:
+                                    return 0.82f; // fuzzy foliage
+        case MAT_NAT_BASE + 0:      return 0.85f; // gravel
+        case MAT_NAT_BASE + 1:      return 0.70f; // clay
+        case MAT_NAT_BASE + 2:      return 0.95f; // mud
+        case MAT_NAT_BASE + 3:      return 0.70f; // sandstone
+        case MAT_NAT_BASE + 4:      return 0.65f; // limestone
+        case MAT_NAT_BASE + 5:      return 0.60f; // granite
+        case MAT_NAT_BASE + 6:      return 0.60f; // basalt
+        case MAT_NAT_BASE + 7:      return 0.90f; // moss
+        case MAT_NAT_BASE + 9:      return 0.60f; // permafrost
+        default:                    return 0.50f; // textures, unknown ids
+    }
+}
+float matDrag(uint8_t id) {
+    switch (id) {
+        case MAT_PLANT: case MAT_LEAVES: case MAT_SPRUCE_LEAVES:
+        case MAT_BIRCH_LEAVES: case MAT_JUNGLE_LEAVES:
+        case MAT_ACACIA_LEAVES: case MAT_PALM_LEAVES:
+                                    return 0.60f; // foliage flutters down
+        case MAT_SNOW:              return 0.30f;
+        case MAT_QUARTZ: case MAT_MIRROR: case MAT_GOLD:
+        case MAT_GLASS: case MAT_ACRYLIC: case MAT_LIGHT:
+                                    return 0.05f;
+        case MAT_STONE: case MAT_DIRT: case MAT_GRASS: case MAT_SAND:
+                                    return 0.03f;
+        case MAT_WOOD: case MAT_BIRCH_WOOD: case MAT_CACTUS:
+                                    return 0.06f;
+        case MAT_NAT_BASE + 8:               return 0.02f;
+        case MAT_NAT_BASE + 7:      return 0.15f; // moss
+        default:                    return 0.08f;
+    }
+}
+
 void matIconColor(uint8_t id, float& r, float& g, float& b) {
     const MaterialDef& d = matById(id);
     r = d.icon[0]; g = d.icon[1]; b = d.icon[2];

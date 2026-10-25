@@ -31,6 +31,11 @@ struct Player {
     static constexpr float HALF_W = 0.30f;  // half width  -> 0.6 wide
     static constexpr float HEIGHT = 2.0f;   // exactly 2 large blocks tall
     static constexpr float EYE    = 1.7f;   // eye height above feet
+    // inertial mass in the same unit the rigid bodies use (one large block
+    // of average density = 1.0): the player exchanges momentum with bodies
+    // through this, so shoving a light crate barely slows you and a body
+    // slamming into you carries real momentum
+    static constexpr float MASS = 2.0f;
 };
 
 // view basis from yaw/pitch

@@ -116,6 +116,9 @@ add_executable(voxelrt
     src/world.cpp
     src/terrain.cpp
     src/physics.cpp
+    src/tools.cpp
+    src/entities.cpp
+    src/weather.cpp
     src/ui.cpp
     src/title_intro.cpp
     src/config.cpp
@@ -219,7 +222,8 @@ add_test(NAME render_regression COMMAND voxelregress)
 
 # Water model and swimming physics (headless, CPU only).
 add_executable(voxelwatertest src/test_water.cpp src/materials.cpp src/world.cpp src/terrain.cpp
-    src/savegame.cpp src/textures.cpp src/physics.cpp src/renderer.cu src/fluid.cpp
+    src/savegame.cpp src/textures.cpp src/physics.cpp src/tools.cpp src/entities.cpp
+    src/weather.cpp src/renderer.cu src/fluid.cpp
     src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu src/mesh.cpp)
 target_include_directories(voxelwatertest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelwatertest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
@@ -229,6 +233,20 @@ target_compile_options(voxelwatertest PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 add_test(NAME water_physics COMMAND voxelwatertest)
 set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
+
+# Voxel rigid-body physics (entities): physicalize, fall, impulse, bake.
+add_executable(entitytest src/test_entities.cpp src/materials.cpp src/world.cpp src/terrain.cpp
+    src/savegame.cpp src/textures.cpp src/physics.cpp src/tools.cpp src/entities.cpp
+    src/weather.cpp src/renderer.cu src/fluid.cpp
+    src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu src/mesh.cpp)
+target_include_directories(entitytest PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(entitytest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(entitytest voxelrt_optix_ptx)
+target_compile_options(entitytest PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3>
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+add_test(NAME entity_physics COMMAND entitytest)
+set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
 # Adaptive-resolution controller state machine (CPU only: it links main.cpp
 # for the controller and drives it through the adaptiveSimulate hook - no
 # window, no world, no GPU work).
@@ -236,7 +254,7 @@ set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
 # the way and the test provides its own entry point
 add_executable(adaptivetest src/test_adaptive.cpp src/materials.cpp src/ui.cpp src/title_intro.cpp
     src/config.cpp src/savegame.cpp src/hwinfo.cpp src/world.cpp src/terrain.cpp
-    src/physics.cpp src/particles.cpp src/fluid.cpp src/textures.cpp
+    src/physics.cpp src/tools.cpp src/entities.cpp src/weather.cpp src/particles.cpp src/fluid.cpp src/textures.cpp
     src/mesh.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 # (source-file properties are directory-wide, which would rename main() in

@@ -541,7 +541,10 @@ void World::refreshLODPools() {
         bool want=slotWantsPool(slot);
         if(want==(bool)m_slotPool[slot])continue;
         m_slotPool[slot]=want?1:0;
-        if(want)rebuildWindowChunk(slot); // re-copies pool + meta + probes
+        if(want) { // promote: queued like a slide -- the meta proxies the
+                   // chunk already renders with stay valid until then
+            m_streamQueue.push_back(slot);m_streamSorted=false;
+        }
         else freeSlotPool(slot);          // meta proxies stay valid (cache)
         m_pendingMesh.push_back(slot);
     }
@@ -614,7 +617,15 @@ void World::rebuildWindow() {
                 std::memcpy(c.data(),&winProbes[(size_t)slot*8],8*sizeof(float4));
             }
             if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
-                int slot=windowChunkIndex(x,y,z);rebuildWindowChunk(slot);markDirty(slot);
+                // entering chunk: clear the stale mirror NOW (the leaving
+                // chunk's voxels must not render at the new position) and
+                // queue it -- the stream fills it over the next frames while
+                // traceFar renders the far-LOD proxies for the gap
+                int slot=windowChunkIndex(x,y,z);
+                clearWindowSlot(slot);
+                m_pendingChunks.push_back(slot);
+                m_pendingMesh.push_back(slot);
+                m_streamQueue.push_back(slot);m_streamSorted=false;
             } else if(x==0 || y==0 || z==0 || x==winChunksX-1 || y==winChunksY-1 || z==winChunksZ-1)
                 m_pendingMesh.push_back(windowChunkIndex(x,y,z));
             if((x&31)==31)m_preparedChunks.store((z*winChunksY+y)*winChunksX+x+1,std::memory_order_relaxed);
@@ -623,6 +634,7 @@ void World::rebuildWindow() {
         ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
         std::fill(winSubdiv.begin(),winSubdiv.end(),-1);
         m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();
+        m_streamQueue.clear(); // a full rebuild fills everything synchronously
         for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
             rebuildWindowChunk(i);m_pendingMesh.push_back(i);
             if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
@@ -649,6 +661,65 @@ void World::prepareWindow() {
     }
     m_dirtyChunks.clear();uniqueIndices(m_pendingChunks);uniqueIndices(m_pendingSlots);uniqueIndices(m_pendingMesh);
 }
+// ---- streaming window fill (slides): the entering chunks rebuild a slice
+// at a time while the far LOD covers the gap (see traceFar's cellReady path)
+void World::clearWindowSlot(int slot) {
+    freeSlotPool(slot); // return sub-grid pool slots, reset the subdiv table
+    // pre-mark the slot's pool intent so refreshLODPools does not re-queue
+    // it before the stream rebuild (which recomputes the flag anyway)
+    m_slotPool[slot]=slotWantsPool(slot)?1:0;
+    auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
+    std::fill(cells,cells+CHUNK_CELLS,MAT_EMPTY);
+    winMeta[slot]=ChunkMeta{};
+    std::fill(winProbes.begin()+slot*8,winProbes.begin()+slot*8+8,float4{0.f,0.f,0.f,0.f});
+    m_pendingProbeSlots.push_back(slot);
+}
+void World::streamWindow(float budgetMs) {
+    if(m_streamQueue.empty())return;
+    if(!m_streamSorted) { // near-the-view first: the player looks at closeby
+        const float vx=m_viewPosition.x/CHUNK,vy=m_viewPosition.y/CHUNK,vz=m_viewPosition.z/CHUNK;
+        std::sort(m_streamQueue.begin(),m_streamQueue.end(),[&](int a,int b){
+            int ax,ay,az,bx,by,bz;windowChunkCoords(a,ax,ay,az);windowChunkCoords(b,bx,by,bz);
+            float da=(ax+0.5f-vx)*(ax+0.5f-vx)+(ay+0.5f-vy)*(ay+0.5f-vy)+(az+0.5f-vz)*(az+0.5f-vz);
+            float db=(bx+0.5f-vx)*(bx+0.5f-vx)+(by+0.5f-vy)*(by+0.5f-vy)+(bz+0.5f-vz)*(bz+0.5f-vz);
+            return da>db; // descending: pop_back() takes the closest
+        });
+        m_streamSorted=true;
+    }
+    auto t0=std::chrono::steady_clock::now();
+    while(!m_streamQueue.empty()) {
+        int slot=m_streamQueue.back();m_streamQueue.pop_back();
+        rebuildWindowChunk(slot);
+        if(std::chrono::duration<double,std::milli>(
+               std::chrono::steady_clock::now()-t0).count()>=budgetMs)break;
+    }
+}
+// one bit per 8x8x8-chunk acceleration cell of the window; 1 = the fine
+// geometry is built (traceFar skips the cell), 0 = render the far proxy.
+// Matches traceFar's addressing: (windowChunk + originMod) / span.
+void World::updateCellReady(bool forceReplace) {
+    if(m_streamQueue.empty()) {
+        if(m_cellReadyOn||forceReplace){rt_set_cell_ready(nullptr,0,0,0,0,nullptr);m_cellReadyOn=false;}
+        return;
+    }
+    constexpr int span=8; // kCellChunks: chunks per mask cell edge
+    const int mod3[3]={(int)(((winCX%span)+span)%span),
+                       (int)(((winCY%span)+span)%span),
+                       (int)(((winCZ%span)+span)%span)};
+    const int dim[3]={(mod3[0]+winChunksX+span-1)/span,
+                      (mod3[1]+winChunksY+span-1)/span,
+                      (mod3[2]+winChunksZ+span-1)/span};
+    std::vector<uint64_t> mask(((size_t)dim[0]*dim[1]*dim[2]+63)/64,~0ull);
+    for(int slot:m_streamQueue) {
+        int x,y,z;windowChunkCoords(slot,x,y,z);
+        size_t bit=(((size_t)((mod3[2]+z)/span)*dim[1]+
+                     (size_t)((mod3[1]+y)/span))*dim[0]+
+                    (size_t)((mod3[0]+x)/span));
+        mask[bit>>6]&=~(1ull<<(bit&63));
+    }
+    rt_set_cell_ready(mask.data(),dim[0],dim[1],dim[2],span,mod3);
+    m_cellReadyOn=true;
+}
 void World::setLOD(bool enabled,int start,int radius) {
     start=std::max(2,std::min(128,start));radius=std::max(16,std::min(128,radius));
     if(enabled==m_lodEnabled && start==m_lodStart && radius==m_farRadius)return;
@@ -670,23 +741,75 @@ int World::chunkLODLevel(int slot) const {
     float distance=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),fabsf((y*CHUNK+4)-m_viewPosition.y),fabsf((z*CHUNK+4)-m_viewPosition.z)});
     return distance>m_lodStart*CHUNK*2?2:distance>m_lodStart*CHUNK?1:0;
 }
-// progress of the running far-grid build (one column at a time, z-major --
-// the loading screen sweeps its LOD view with the same order)
-static std::atomic<int> g_farColumnDone{0};
-static std::atomic<int> g_farColumnTotal{0};
+// progress of the running far-grid build, per band (each band sweeps its
+// columns z-major; the loading screen's LOD view sweeps with the same order)
+static std::atomic<int> g_farNearDone{0};
+static std::atomic<int> g_farNearTotal{0};
+static std::atomic<int> g_farCoarseDone{0};
+static std::atomic<int> g_farCoarseTotal{0};
 
-static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,std::string directory) {
+static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,int nearRadius,
+                              std::string directory) {
     FarLODData f;f.cx=cx;f.cy=cy;f.cz=cz;f.size=size;
     f.cells.assign((size_t)size*size*size,0);
-    g_farColumnDone.store(0,std::memory_order_relaxed);
-    g_farColumnTotal.store(size*size,std::memory_order_relaxed);
-    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);g_farColumnDone.store(size*size,std::memory_order_relaxed);return f;}
+    g_farNearDone.store(0,std::memory_order_relaxed);
+    g_farNearTotal.store(0,std::memory_order_relaxed);
+    g_farCoarseDone.store(0,std::memory_order_relaxed);
+    g_farCoarseTotal.store(size*size,std::memory_order_relaxed);
+    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);
+        g_farCoarseDone.store(size*size,std::memory_order_relaxed);return f;}
     // the sky layer overlaps this grid? (band field of floating islands)
     const int64_t skyCell0 = std::max<int64_t>(0, (int64_t)(SKY_BASE_Y/CHUNK) - cy);
     const int64_t skyCell1 = std::min<int64_t>(size-1, (int64_t)(SKY_TOP_Y/CHUNK) - cy);
     const bool skyVisible = skyCell0 <= skyCell1;
+    // ---- near band: half-chunk (4-block) cells over the inner ring. The
+    // finer silhouette reads as terrain instead of chunk blocks right
+    // outside the render window; the coarse band covers everything beyond.
+    if(nearRadius>0) {
+        const int ns=nearRadius*4;             // 4-block cells per axis
+        f.nearSize=ns;
+        f.nearCells.assign((size_t)ns*ns*ns,0);
+        g_farNearTotal.store(ns*ns,std::memory_order_relaxed);
+        const int64_t obx=cx*CHUNK,oby=cy*CHUNK,obz=cz*CHUNK;
+        for(int nz=0;nz<ns;++nz) {
+            for(int nx=0;nx<ns;++nx) {
+                g_farNearDone.store(nz*ns+nx+1,std::memory_order_relaxed);
+                int top;uint8_t surface;bool water;
+                terrainLODColumn(obx+nx*4+2,obz+nz*4+2,top,surface,water);
+                int topCell=floorDiv(top-oby,4);
+                if(topCell>=ns)topCell=ns-1;
+                if(topCell>=0) {
+                    for(int c=0;c<=topCell;++c)
+                        f.nearCells[((size_t)nz*ns+c)*ns+nx]=c==topCell?surface:MAT_STONE;
+                    f.includeNearY(0);f.includeNearY(topCell);
+                }
+                if(water) {
+                    int seaTop=floorDiv(-oby,4);   // cell containing sea level 0
+                    if(seaTop>=ns)seaTop=ns-1;
+                    for(int c=topCell+1;c<=seaTop;++c) {
+                        if(c<0||c>=ns)continue;
+                        f.nearCells[((size_t)nz*ns+c)*ns+nx]=MAT_WATER;
+                        f.includeNearY(c);
+                    }
+                }
+                if(skyVisible) {
+                    int64_t spans[6];
+                    int n=skyLODSpans(obx+nx*4+2,obz+nz*4+2,spans);
+                    for(int i=0;i<n;++i) {
+                        int64_t c0=std::max<int64_t>(0,floorDiv(spans[i*2]-oby,4));
+                        int64_t c1=std::min<int64_t>(ns-1,floorDiv(spans[i*2+1]-1-oby,4));
+                        for(int64_t c=c0;c<=c1;++c)
+                            f.nearCells[((size_t)nz*ns+c)*ns+nx]= c==c1?MAT_GRASS:MAT_STONE;
+                        if(c0<=c1){f.includeNearY((int)c0);f.includeNearY((int)c1);}
+                    }
+                }
+            }
+        }
+    }
+    // ---- coarse band: one cell per chunk, the coarsest LOD (one colour
+    // block per chunk); saved proxies overlay it at the end
     for(int z=0;z<size;++z) for(int x=0;x<size;++x) {
-        g_farColumnDone.store(z*size+x+1,std::memory_order_relaxed);
+        g_farCoarseDone.store(z*size+x+1,std::memory_order_relaxed);
         int top;uint8_t surface;bool water;
         terrainLODColumn((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,top,surface,water);
         int minY=std::max<int64_t>(0,GEN_MIN_Y/CHUNK-cy),maxY=std::min<int64_t>(size-1,floorDiv(top,CHUNK)-cy);
@@ -728,10 +851,22 @@ void World::beginFarLOD() {
     if(!m_lodEnabled || m_farFuture.valid())return;
     const int radius=std::max(m_farRadius,std::max({winChunksX,winChunksY,winChunksZ})/2+8);
     const int size=radius*2;
+    // the near band covers the ring just outside the window (at least the
+    // window's own extent) but never exceeds ~64 chunks: its half-chunk
+    // grid costs 8 bytes per covered chunk
+    const int nearRadius=std::min(radius,
+        std::max(64,std::max({winChunksX,winChunksY,winChunksZ})/2+8));
     int64_t cx=winCX+(int64_t)floorf(m_viewPosition.x/CHUNK)-radius;
     int64_t cy=winCY+(int64_t)floorf(m_viewPosition.y/CHUNK)-radius;
     int64_t cz=winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK)-radius;
-    m_farFuture=std::async(std::launch::async,generateFar,cx,cy,cz,size,m_sceneDirectory);
+    m_farFuture=std::async(std::launch::async,generateFar,cx,cy,cz,size,nearRadius,m_sceneDirectory);
+}
+// upload both LOD bands of a far grid (origin in window-local blocks)
+static void uploadFarGrid(const FarLODData& f,float3 origin,float distance) {
+    const bool nearOn=f.nearSize>0&&!f.nearCells.empty()&&f.nearMaxY>=f.nearMinY;
+    rt_upload_far(f.cells.data(),f.size,origin,distance,f.minY,f.maxY,
+                  nearOn?f.nearCells.data():nullptr,f.nearSize,
+                  nearOn?f.nearMinY:0,nearOn?f.nearMaxY:-1);
 }
 void World::updateFarLOD(bool wait) {
     if(!m_lodEnabled)return;
@@ -743,7 +878,7 @@ void World::updateFarLOD(bool wait) {
         FarLODData ready=m_farFuture.get();
         if(ready.size==size && std::abs(cx-ready.cx)<8 && std::abs(cy-ready.cy)<8 && std::abs(cz-ready.cz)<8) {
             m_far=std::move(ready);overlayFarEdits();
-            rt_upload_far(m_far.cells.data(),m_far.size,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK,m_far.minY,m_far.maxY);
+            uploadFarGrid(m_far,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK);
             m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
         }
         moved=!m_far.size||m_far.size!=size||std::abs(cx-m_far.cx)>=8||std::abs(cy-m_far.cy)>=8||std::abs(cz-m_far.cz)>=8;
@@ -752,7 +887,7 @@ void World::updateFarLOD(bool wait) {
         beginFarLOD();
         if(wait){updateFarLOD(true);return;}
     } else if(m_farDirty && m_far.size && !m_farFuture.valid()) {
-        overlayFarEdits();rt_upload_far(m_far.cells.data(),m_far.size,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK,m_far.minY,m_far.maxY);
+        overlayFarEdits();uploadFarGrid(m_far,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK);
         m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
     }
     if(m_far.size)rt_set_far_origin(f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)));
@@ -760,9 +895,19 @@ void World::updateFarLOD(bool wait) {
 void World::waitFarLOD(){updateFarLOD(true);}
 void World::tickFarLOD(){updateFarLOD(false);}
 float World::farBuildProgress() const {
-    int total=g_farColumnTotal.load(std::memory_order_relaxed);
+    int nt=g_farNearTotal.load(std::memory_order_relaxed);
+    int nd=g_farNearDone.load(std::memory_order_relaxed);
+    int ct=g_farCoarseTotal.load(std::memory_order_relaxed);
+    int cd=g_farCoarseDone.load(std::memory_order_relaxed);
+    int total=nt+ct;
     if(total<=0)return 1.f;
-    int done=g_farColumnDone.load(std::memory_order_relaxed);
+    int done=std::min(nd,nt)+std::min(cd,ct);
+    return done>=total?1.f:(float)done/(float)total;
+}
+float World::farCoarseProgress() const {
+    int total=g_farCoarseTotal.load(std::memory_order_relaxed);
+    if(total<=0)return 1.f;
+    int done=g_farCoarseDone.load(std::memory_order_relaxed);
     return done>=total?1.f:(float)done/(float)total;
 }
 
@@ -779,13 +924,16 @@ void World::resetProbes() {
         // probeCache keep the zeroed entries so entering chunks stay empty
     }
 }
-void World::syncGPU() {
+void World::syncGPU(bool stream) {
     static World* active=nullptr;
     bool switched=active!=this;
     if(switched){m_fullUpload=true;active=this;}
     if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() || m_spheresDirty || m_fullUpload || switched || (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
     prepareWindow();
     refreshLODPools(); // after the (re)pack: ring layout matches m_viewPosition
+    // slides stream in: entering chunks rebuild a frame slice at a time in
+    // the game (stream), or all at once for tests/offline renderers
+    streamWindow(stream ? 10.f : 1e9f);
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
                   m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
                   m_pendingGpuShift.x,m_pendingGpuShift.y,m_pendingGpuShift.z);
@@ -832,14 +980,17 @@ void World::syncGPU() {
     m_viewChanged=false;
     m_fullUpload=false;clearPending();
     if(hadUpdates)++m_renderVersion;
+    // the readiness mask describes the uploaded mirror: refresh it after the
+    // uploads, and on a world switch replace whatever the old world left
+    updateCellReady(switched);
     if(switched) {
         // Each World owns a different far grid. Never render another scene's
         // proxies while this world's asynchronous terrain is still building.
         if(m_lodEnabled && m_far.size) {
             overlayFarEdits();
-            rt_upload_far(m_far.cells.data(),m_far.size,
+            uploadFarGrid(m_far,
                 f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),
-                (float)m_farRadius*CHUNK,m_far.minY,m_far.maxY);
+                (float)m_farRadius*CHUNK);
             m_farDirty=false;m_farRefreshOnSlide=false;
         } else rt_upload_far(nullptr,0,f3(0,0,0),0);
     }

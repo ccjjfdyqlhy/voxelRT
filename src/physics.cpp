@@ -1,14 +1,20 @@
 #include "physics.h"
 #include "materials.h"
+#include "entities.h"
 #include <cmath>
+#include <cstdlib>
 
 namespace {
 
 constexpr float GRAVITY = 22.0f;
 
-// max auto step-up height: 0.5625 climbs small-block stairs (0.125 rises)
-// and half-block steps, but NOT full 1.0 large blocks (those need jumping)
-constexpr float STEP_H = 0.5625f;
+// max auto step-up height. 0.375 walks small-block stairs (0.125 rises) and
+// gentle 0.25 ledges, but NOT half-block (0.5) steps: the surface-refined
+// terrain quantizes every slope into 0.5 risers, and a step-up that could
+// clear those turned each vertical wall of refined blocks into a staircase
+// the player climbed at walking speed (the "runs into a building, ends up on
+// its roof" bug). Half-block steps and steeper need a jump.
+constexpr float STEP_H = 0.375f;
 
 // perpendicular scan inset: ignores floating-point sliver overlaps so a
 // wall the player is merely pressed against is never treated as a floor
@@ -78,6 +84,32 @@ float submergedFraction(World& w, const Player& p, bool& headUnder) {
     return total ? (float)wet / (float)total : 0.f;
 }
 
+// ---- momentum exchange with rigid bodies ----------------------------------
+// moveAxis records the solid cells that belong to a body (approach speed
+// and contact point); playerStep resolves them into impulses afterwards.
+struct BodyContact {
+    VoxelBody* body;
+    int axis;
+    float approach;  // player speed along the push direction at impact
+    float3 point;    // window-local contact point (block coords)
+};
+constexpr int MAX_PCONTACTS = 8;
+static BodyContact g_pcontacts[MAX_PCONTACTS];
+static int g_npcontacts = 0;
+
+static void recordBodyContact(VoxelBody* b, int axis, float approach,
+                              float3 point) {
+    if (!b || g_npcontacts >= MAX_PCONTACTS) return;
+    for (int i = 0; i < g_npcontacts; ++i)
+        if (g_pcontacts[i].body == b && g_pcontacts[i].axis == axis) {
+            // keep the strongest approach for this body/axis
+            if (fabsf(approach) > fabsf(g_pcontacts[i].approach))
+                g_pcontacts[i].approach = approach;
+            return;
+        }
+    g_pcontacts[g_npcontacts++] = { b, axis, approach, point };
+}
+
 // Move the player along one axis and resolve collisions at small-block
 // resolution. Scan ranges perpendicular to the motion are inset by INSET.
 void moveAxis(Player& p, World& w, int axis, float d) {
@@ -105,10 +137,22 @@ void moveAxis(Player& p, World& w, int axis, float d) {
         z0 = (int)floorf(minz / S);        z1 = (int)floorf((maxz - 1e-6f) / S);
     }
 
+    const float vApp = axis == 0 ? p.vel.x : axis == 1 ? p.vel.y : p.vel.z;
     for (int sy = y0; sy <= y1; ++sy)
         for (int sz = z0; sz <= z1; ++sz)
             for (int sx = x0; sx <= x1; ++sx) {
                 if (!solidAt(w, sx, sy, sz)) continue;
+                // does this solid cell belong to a live rigid body? Then the
+                // player and the body exchange momentum (see playerStep).
+                if (entityCount() > 0) {
+                    int64_t ax = w.originBlockX() * SUB_SCALE + sx;
+                    int64_t ay = w.originBlockY() * SUB_SCALE + sy;
+                    int64_t az = w.originBlockZ() * SUB_SCALE + sz;
+                    if (VoxelBody* b = entityAtCellBody(ax, ay, az))
+                        recordBodyContact(b, axis, vApp,
+                                          f3((sx + 0.5f) * S, (sy + 0.5f) * S,
+                                             (sz + 0.5f) * S));
+                }
                 float cminx = sx * S, cmaxx = cminx + S;
                 float cminy = sy * S, cmaxy = cminy + S;
                 float cminz = sz * S, cmaxz = cminz + S;
@@ -158,9 +202,20 @@ void spherePushout(Player& p, World& w) {
     }
 }
 
+// friction of the material right under the feet (full control in the air)
+float groundFriction(World& w, const Player& p) {
+    int sx = (int)floorf(p.pos.x * (float)SUB_SCALE);
+    int sz = (int)floorf(p.pos.z * (float)SUB_SCALE);
+    int sy = (int)floorf((p.pos.y - 0.06f) * (float)SUB_SCALE);
+    uint8_t m = w.voxelAtSmall(sx, sy, sz);
+    if (m == MAT_EMPTY || matIsLiquid(m)) return 1.f;
+    return matFriction(m);
+}
+
 } // namespace
 
 void playerStep(Player& p, World& w, float dt) {
+    g_npcontacts = 0;
     // ---- how wet is the player?
     // Sampled from the voxel field, so this is the same water the renderer
     // draws. It drives the buoyancy, the drag and the camera's underwater
@@ -205,6 +260,19 @@ void playerStep(Player& p, World& w, float dt) {
             p.vel.z += (want.z - p.vel.z) * k;
             p.vel.x -= p.vel.x * WATER_DRAG_XZ * sub * dt;
             p.vel.z -= p.vel.z * WATER_DRAG_XZ * sub * dt;
+        } else if (wasGrounded) {
+            // the ground material sets the grip: on ice (or anything with
+            // friction < 0.5) the wish velocity blends in over time and the
+            // player keeps sliding after letting go; normal ground snaps
+            float gf = groundFriction(w, p);
+            if (gf < 0.5f) {
+                float k = 1.f - expf(-(1.5f + 9.f * gf) * dt);
+                p.vel.x += (want.x - p.vel.x) * k;
+                p.vel.z += (want.z - p.vel.z) * k;
+            } else {
+                p.vel.x = want.x;
+                p.vel.z = want.z;
+            }
         } else {
             p.vel.x = want.x;
             p.vel.z = want.z;
@@ -252,6 +320,29 @@ void playerStep(Player& p, World& w, float dt) {
     int stepsV = (int)fmaxf(1.f, ceilf(fabsf(dy) / halfCell));
     for (int i = 0; i < stepsV; ++i)
         moveAxis(p, w, 1, dy / stepsV);
+
+    // ---------------- momentum exchange with rigid bodies
+    // The player is a physical entity of mass Player::MASS: every contact
+    // with a body's cells becomes an impulse pair, MP*dvp + mb*dvb = 0.
+    // Standing on a body transfers weight (gravity re-approaches each
+    // frame); walking into one shoves it and costs speed.
+    for (int i = 0; i < g_npcontacts; ++i) {
+        BodyContact& c = g_pcontacts[i];
+        float3 n = c.axis == 0 ? f3(c.approach > 0 ? 1.f : -1.f, 0, 0)
+                 : c.axis == 1 ? f3(0, c.approach > 0 ? 1.f : -1.f, 0)
+                               : f3(0, 0, c.approach > 0 ? 1.f : -1.f);
+        float vAlongN = n.x * c.approach + n.y * c.approach + n.z * c.approach;
+        float vbn = c.body->vel.x * n.x + c.body->vel.y * n.y +
+                    c.body->vel.z * n.z;
+        float vn = vbn - fabsf(vAlongN); // player moves along n at impact
+        if (vn >= 0.f) continue;         // separating: nothing to exchange
+        float jn = -vn / (1.f / Player::MASS + c.body->invMass); // e = 0
+        double ox = w.originX(), oy = w.originY(), oz = w.originZ();
+        entityImpulse(c.body, ox + c.point.x, oy + c.point.y, oz + c.point.z,
+                      n * jn);
+        p.vel = p.vel - n * (jn / Player::MASS); // recoil
+    }
+    g_npcontacts = 0;
 
     spherePushout(p, w);
 

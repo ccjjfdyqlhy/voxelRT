@@ -201,6 +201,9 @@ struct CamParams {
     int    cloudQuality = 2; // 0 off / 1 planar / 2 volumetric (CQ_*)
     float  cloudDensity = 1.f; // cloud density multiplier
     float  windSpeed = 1.f;    // cloud wind speed multiplier
+    float  cloudTowers = 0.f;  // cumulonimbus vertical development 0..1
+    float  overcast = 0.f;     // sky desaturation + sun dimming 0..1
+    float  fogDensity = 0.f;   // aerial fog extinction (1/m)
     int    tonemapCurve = 0; // 0 reinhard / 1 aces / 2 agx (TM_*)
     float  denoiseStrength = 1.f; // ATrous edge sigma scale
     int    denoiseRadius = 4;     // ATrous iterations (0..4)
@@ -241,6 +244,17 @@ struct FarGridGPU {
     int minY = 0, maxY = -1; // inclusive occupied rows; -1 = entirely empty
     float distance = 0.f;
 };
+// one LOD band of the far terrain: a cubic uint8 grid of `cellBlocks`-sized
+// voxels. The coarse band uses one cell per chunk (8 blocks -- the coarsest
+// LOD, one colour block per chunk); the near band uses half-chunk cells
+// (4 blocks) for the ring just outside the render window.
+struct FarBandGPU {
+    const uint8_t* cells = nullptr;
+    float3 origin{};       // window-local, chunk-aligned (== the coarse band's)
+    int size = 0;          // cells per axis
+    float cellBlocks = 8.f;
+    int minY = 0, maxY = -1; // inclusive occupied cell rows; -1 = empty
+};
 struct WorldGPU {
     const uint8_t*   large;      // cX*cY*cZ*CHUNK_CELLS bytes
     const int32_t*   subdivIdx;  // same count, -1 = none
@@ -264,7 +278,8 @@ struct WorldGPU {
     float lodStart = 0.f;
     const SphereBVHNode* sphereBvh = nullptr;
     int sphereNodeCount = 0;
-    FarGridGPU far;
+    FarGridGPU far;        // coarse band: one cell per chunk
+    FarBandGPU farNear;    // near band: half-chunk cells around the window
     int reference = 0;
     float            traceDist;  // primary/specular budget, extended for far LOD
     float            nearTraceDist; // diffuse secondary-ray budget
@@ -312,9 +327,18 @@ void rt_upload_updates(const int* chunks, int n, const uint8_t* large,
                        const int32_t* subdiv, const ChunkMeta* meta,
                        const int* slots, int ns, const uint8_t* pool,
                        const uint8_t* mask);
+// both LOD bands in one upload; nearCells may be null (no near band).
+// distance is informational (the LOD grids trace without a radius).
 void rt_upload_far(const uint8_t* cells, int size, float3 origin, float distance,
-                   int minY = 0, int maxY = -1);
-void rt_set_far_origin(float3 origin);
+                   int minY = 0, int maxY = -1, const uint8_t* nearCells = nullptr,
+                   int nearSize = 0, int nearMinY = 0, int nearMaxY = -1);
+void rt_set_far_origin(float3 origin); // slides both bands with the window
+// Streaming readiness of the fine window for traceFar's LOD fallback (see
+// WorldGPU::cellReady). bits=nullptr clears it (every cell built, the fast
+// whole-window skip). span is window chunks per mask cell edge; mod is the
+// window chunk origin mod span, per axis.
+void rt_set_cell_ready(const uint64_t* bits, int dimX, int dimY, int dimZ,
+                       int span, const int mod[3]);
 void rt_postprocess(const CamParams& cam);
 bool rt_gl_register_buffers(unsigned color, unsigned depth);
 void rt_gl_unregister_buffers();
