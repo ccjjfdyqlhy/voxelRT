@@ -119,7 +119,12 @@ add_executable(voxelrt
     src/tools.cpp
     src/entities.cpp
     src/weather.cpp
-    src/ui.cpp
+    src/ui_engine.cpp
+    src/ui_game.cpp
+    src/ui_main.cpp
+    src/ui_scenes.cpp
+    src/ui_pause.cpp
+    src/ui_options.cpp
     src/title_intro.cpp
     src/config.cpp
     src/savegame.cpp
@@ -252,7 +257,9 @@ set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
 # window, no world, no GPU work).
 # main.cpp is compiled with VOXELRT_TEST_MAIN so its main() is renamed out of
 # the way and the test provides its own entry point
-add_executable(adaptivetest src/test_adaptive.cpp src/materials.cpp src/ui.cpp src/title_intro.cpp
+add_executable(adaptivetest src/test_adaptive.cpp src/materials.cpp src/ui_engine.cpp
+    src/ui_game.cpp src/ui_main.cpp src/ui_scenes.cpp src/ui_pause.cpp src/ui_options.cpp
+    src/title_intro.cpp
     src/config.cpp src/savegame.cpp src/hwinfo.cpp src/world.cpp src/terrain.cpp
     src/physics.cpp src/tools.cpp src/entities.cpp src/weather.cpp src/particles.cpp src/fluid.cpp src/textures.cpp
     src/mesh.cpp src/rt_optix.cpp src/renderer.cu

@@ -39,6 +39,18 @@ const char*  uiSelectedLabel();      // full name or "EMPTY"
 void         uiGetSlots(Item* out);  // copy out all 9 slots (for saving)
 void         uiSetSlots(const Item* in); // restore all 9 slots (loading)
 
+// ------------------------------------------------------------- inventory
+// 45 slots in total: the 9 hotbar slots plus a 4x9 backpack aligned on the
+// hotbar columns. Hold Alt in the game to lift the column above the
+// selected hotbar slot (staggered slide-up); the wheel walks a cursor up
+// and down it, and releasing Alt swaps the cell under the cursor with the
+// hotbar slot (cursor row 0 = the hotbar slot itself: no swap).
+void         uiGetInventory(Item* out);       // 36 items, row 0 = just above the hotbar
+void         uiSetInventory(const Item* in);
+void         uiAltHold(bool down);            // Alt pressed / released
+bool         uiInvPeek();                     // the Alt column is open (input routes to it)
+void         uiInvNav(int dir);               // walk the cursor, +1 = up a row
+
 // ------------------------------------------------------------- catalog (E)
 bool uiMenuOpen();
 void uiSetMenuOpen(bool open);
@@ -78,7 +90,8 @@ void uiBindKeySym(int ks); // assign (XK_Escape cancels)
 // ------------------------------------------------------------- input (X11 coords)
 void uiSetMouse(int x, int y);
 void uiClick(int x, int y);  // left button pressed
-void uiMouseUp();            // left button released (ends slider drags)
+void uiMouseUp(int x = -1, int y = -1); // left button released (ends drags);
+                                        // pass the X11 point to resolve item drops
 
 // ------------------------------------------------------------- draw
 void uiDraw();               // after frame blit, before swap
