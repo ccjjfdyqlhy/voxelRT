@@ -213,26 +213,6 @@ Shape blendedShape(int64_t bx, int64_t bz) {
 // Earth-like classification (a Whittaker diagram): temperature against
 // humidity picks the biome, altitude overrides. The same two fields also
 // drive the surface materials and the tree species of each biome.
-enum Biome {
-    BIOME_ICE_SHEET = 0,  // polar ice: frozen ground, frozen sea
-    BIOME_TUNDRA,         // cold, dry: permafrost, no trees
-    BIOME_TAIGA,          // cold, humid: boreal coniferous forest (spruce)
-    BIOME_TEMPERATE_GRASSLAND,
-    BIOME_TEMPERATE_FOREST,      // oak + birch
-    BIOME_TEMPERATE_RAINFOREST,  // dense, mossy
-    BIOME_DESERT,                // hot, dry: sand + cactus
-    BIOME_SAVANNA,               // hot, seasonal: acacia
-    BIOME_TROPICAL_SEASONAL_FOREST,
-    BIOME_TROPICAL_RAINFOREST,   // tall jungle trees
-    BIOME_BEACH,
-    BIOME_MOUNTAIN,
-    BIOME_PEAK,
-};
-
-struct Climate {
-    int   biome;
-    float temp, hum;
-};
 
 Climate climateAt(int64_t bx, int64_t bz, float h) {
     double x = (double)bx, z = (double)bz;
@@ -1205,6 +1185,12 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 }
 
 } // namespace
+
+int biomeAtColumn(int64_t bx, int64_t bz) {
+    int top; uint8_t s; bool w;
+    terrainLODColumn(bx, bz, top, s, w);
+    return climateAt(bx, bz, (float)top).biome;
+}
 
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     generateChunk(cx, cy, cz, ch);

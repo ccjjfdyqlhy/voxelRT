@@ -16,6 +16,7 @@ enum Action {
     ACT_CATALOG,
     ACT_CLEARSLOT,
     ACT_ZOOM,
+    ACT_TOOL,     // cycle the edit tool (single / brush / define)
     ACT_COUNT
 };
 

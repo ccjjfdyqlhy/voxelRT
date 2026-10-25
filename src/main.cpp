@@ -51,10 +51,14 @@
 #include "renderer.h"
 #include "materials.h"
 #include "water.h"
+#include "terrain.h"
 #include "rt3/rt3_backend.h"
 #include "world.h"
 #include "physics.h"
 #include "ui.h"
+#include "tools.h"
+#include "entities.h"
+#include "weather.h"
 #include "title_intro.h"   // startup title sequence clock
 #include "config.h"
 #include "savegame.h"
@@ -138,6 +142,17 @@ float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
 float    g_frameMs = 0.f;      // the real duration of the last frame
 double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
+
+// ---- tools (tools.h declares the state)
+WeatherSystem g_weather;       // biome-driven weather state machine
+int      g_weatherBiome = -1;  // biome id sampled every 0.5 s
+double   g_weatherBiomeAt = 0.0;
+int      g_paintHeld = 0;      // 0 none, 1 painting (LMB), 2 erasing (RMB)
+char     g_selChord = 0;       // pending R/M transform chord
+float    g_brushTimer = 0.f;   // dab pacing while the button is held
+float    g_precipCarry = 0.f;  // fractional raindrop carry between frames
+int      g_grabBody = -1;      // held body index
+constexpr float SHOVE_J = 9.f;   // hand-tool tap impulse (velocity change)
 
 inline int64_t floorDivM(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
@@ -439,8 +454,11 @@ static void renderLoadingGameFrame() {
     cam.gi = g_cfg.giEnabled;
     cam.ao = g_cfg.aoEnabled;
     cam.cloudQuality = g_cfg.cloudQuality;
-    cam.cloudDensity = g_cfg.cloudDensity;
-    cam.windSpeed = g_cfg.windSpeed;
+    cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
+    cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+    cam.cloudTowers = g_weather.cloudTowers;
+    cam.overcast = g_weather.overcast;
+    cam.fogDensity = g_weather.fog;
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
@@ -580,7 +598,10 @@ void drawLoadingScreen() {
             *rx = dx * cosY + dz * sinY + fcy;
             *rz = -dx * sinY + dz * cosY + fcy;
         };
-        float fp = g_world.farBuildProgress();
+        // the builder sweeps the coarse band z-major: each face cell lights
+        // with the far-grid column its footprint starts in (the near band's
+        // half-chunk columns are counted in the percent, not in this sweep)
+        float fp = g_world.farCoarseProgress();
         long cols = (long)(fp * Ff * Ff);
         float shade = axis == 1 ? 1.f : (axis == 0 ? 0.80f : 0.66f);
         for (int a = 0; a < FC; ++a)
@@ -1012,7 +1033,7 @@ void maybeRecenter(bool syncGPU) {
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
     g_world.windowDirty = true;
-    if(syncGPU)g_world.syncGPU();
+    if(syncGPU)g_world.syncGPU(true); // a recenter slides: stream it in
 }
 
 // ------------------------------------------------------------------ HUD
@@ -1121,26 +1142,6 @@ void drawHud(int fps) {
 
 // bottom-right overlay: the held item plus the current placement size (blocks)
 // or radius (spheres) — the size is what Shift+wheel adjusts
-void drawHeldItemInfo() {
-    const Item* sel = uiSelectedItem();
-    if (!sel) return;
-    char line2[80];
-    if (sel->shape == SHAPE_SPHERE)
-        snprintf(line2, sizeof(line2), "R %.2f   [Shift+wheel]", g_sphereRadius);
-    else
-        snprintf(line2, sizeof(line2), "%s   [Shift+wheel]",
-                 blockSizeName(g_blockSize));
-    const char* line1 = uiSelectedLabel();
-    const int lineH = uiHudLineH();
-    int w1 = uiHudTextW(line1, 1.f), w2 = uiHudTextW(line2, 1.f);
-    int maxW = w1 > w2 ? w1 : w2;
-    float boxW = (float)maxW + 16.f, boxH = (float)(2 * lineH) + 10.f;
-    float x0 = WIN_W - boxW - 8.f, y0 = 8.f; // y is up from the bottom edge
-    uiHudRect(x0 - 6.f, y0, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
-    uiHudText(x0 + 3.f, y0 + lineH + 5.f, 1.f, line1);
-    uiHudText(x0 + 3.f, y0 + 4.f, 1.f, line2);
-}
-
 // ------------------------------------------------- adaptive resolution
 // The frame budget of the adaptive resolution, in ms. There is one clock:
 // the frame cap in force (MAX FPS), or - when it is UNLIMITED - the display
@@ -1509,6 +1510,12 @@ inline int blockSpan(int size) {
     return size == BSIZE_LARGE ? SUB_SCALE : (size == BSIZE_MEDIUM ? 4 : 1);
 }
 
+void brushTick();
+void handPress(bool lmb);
+void toolTick(float dt);
+void drawToolOverlay(const CamParams& cam);   // selection box + brush ghost
+void drawToolHud();                          // tool name + shortcuts (screen)
+
 // floor-to-multiple-of-4 (arithmetic shift: correct for negative coords)
 inline int align4(int v) { return (v >> 2) << 2; }
 
@@ -1805,6 +1812,103 @@ void doPlace() {
     if (changed) worldEdited();
 }
 
+// ------------------------------------------------------------------ tools
+// one brush step: called on press and every frame while a button is held.
+// LMB paints with the selected material, RMB erases. Dabs pace at 12 Hz so
+// a drag lays a continuous stroke instead of one blob per press.
+void brushTick() {
+    const Item* item = uiSelectedItem();
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    Pick pk;
+    if (!worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST + 3.f, pk))
+        return;
+    uint8_t mat = g_paintHeld == 2 ? MAT_EMPTY
+                : (item && item->shape != SHAPE_SPHERE ? item->mat : MAT_EMPTY);
+    if (mat == MAT_EMPTY && g_paintHeld == 1) return; // no block item held
+    if (brushDab(g_world, pk, mat)) worldEdited();
+}
+
+// hand tool: down=true LMB (grab / shove), down=false RMB (physicalize the
+// selection). Also receives the LMB release (down=false) to drop a grab.
+void handPress(bool lmb) {
+    if (lmb) {
+        if (g_grabBody >= 0) {          // release
+            entitySetGrab(g_grabBody, false);
+            g_grabBody = -1;
+            return;
+        }
+        float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+        float3 fwd = playerForward(g_player);
+        Pick pk;
+        if (!worldRaycast(g_world, eye, fwd, PICK_DIST + 3.f, pk)) return;
+        // grab the body under the crosshair, or tap it: an impulse along
+        // the view ray at the hit point (momentum-conserving: dv = J/m and
+        // the offset torque spins it)
+        int idx = entityAtCell(
+            g_world.originBlockX() * SUB_SCALE + (int)(pk.px * SUB_SCALE),
+            g_world.originBlockY() * SUB_SCALE + (int)(pk.py * SUB_SCALE),
+            g_world.originBlockZ() * SUB_SCALE + (int)(pk.pz * SUB_SCALE));
+        if (idx >= 0) {
+            g_grabBody = idx;
+            entitySetGrab(idx, true);
+            return;
+        }
+        int tap = entityAtPoint(
+            g_world.originX() + (double)pk.px,
+            g_world.originY() + (double)pk.py,
+            g_world.originZ() + (double)pk.pz);
+        if (tap >= 0) entityImpulse(tap, g_world.originX() + pk.px,
+                                    g_world.originY() + pk.py,
+                                    g_world.originZ() + pk.pz,
+                                    fwd * SHOVE_J);
+    } else {
+        // RMB: physicalize the current selection
+        int idx = entityPhysicalize(g_world, g_sel);
+        if (idx >= 0) { g_grabBody = -1; g_sel.active = false; }
+    }
+}
+
+// ---- precipitation: rain / snow spawned around the player through the
+// break-particle pool. Drops only spawn in air (a cave roof stops them).
+void weatherPrecip(float dt) {
+    if (!g_weather.precip || g_weather.precipRate <= 0.f) return;
+    float acc = g_weather.precipRate * dt + g_precipCarry;
+    int n = (int)acc;
+    g_precipCarry = acc - (float)n;
+    if (n <= 0) return;
+    bool snow = g_weather.precip == 2;
+    float3 pc = g_player.pos;
+    float windX = 2.2f * g_weather.windMul, windZ = 0.8f * g_weather.windMul;
+    for (int i = 0; i < n; ++i) {
+        float a = (float)(rand() & 1023) * (6.2831853f / 1024.f);
+        float r = sqrtf((float)(rand() & 1023) / 1024.f) * 16.f;
+        float x = pc.x + cosf(a) * r, z = pc.z + sinf(a) * r;
+        float y = pc.y + 8.f + (float)(rand() & 63) * 0.08f;
+        int sx = (int)floorf(x * SUB_SCALE), sy = (int)floorf(y * SUB_SCALE),
+            sz = (int)floorf(z * SUB_SCALE);
+        if (g_world.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) continue; // indoors
+        if (snow)
+            g_particles.spawn(f3(x, y, z),
+                              f3(windX * 0.4f + ((rand() & 7) - 3) * 0.12f,
+                                 -1.6f, windZ * 0.4f + ((rand() & 7) - 3) * 0.12f),
+                              f3(0.92f, 0.94f, 0.98f), 0.09f, 7.f, false);
+        else
+            g_particles.spawn(f3(x, y, z),
+                              f3(windX, -17.f, windZ),
+                              f3(0.45f, 0.55f, 0.72f), 0.045f, 1.1f, false);
+    }
+}
+
+// per-frame: continuous paint + the hand tool's grab/shove tap semantics
+void toolTick(float dt) {
+    if (g_tool != TOOL_BRUSH || !g_paintHeld) return;
+    g_brushTimer -= dt;
+    if (g_brushTimer <= 0.f) {
+        g_brushTimer = 1.f / 12.f;
+        brushTick();
+    }
+}
+
 // ------------------------------------------------------------------ input
 bool keyDown(KeySym ks) { return ks < (KeySym)g_keys.size() && g_keys[ks]; }
 
@@ -1841,6 +1945,54 @@ void handleKey(KeySym ks, bool down) {
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
+
+    // ---- tools (game keys)
+    if (ks == (KeySym)g_cfg.bind[ACT_TOOL]) {
+        g_tool = (g_tool + 1) % TOOL_COUNT;
+        return;
+    }
+    if (g_tool == TOOL_BRUSH && (ks == XK_b || ks == XK_B)) {
+        g_brushKind = 1 - g_brushKind;
+        return;
+    }
+    if (g_tool == TOOL_DEFINE && (ks == XK_b || ks == XK_B)) {
+        g_defineKind = 1 - g_defineKind;
+        return;
+    }
+    if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR && g_sel.active) {
+        // the transform chords, mirroring the Python SDK's ops. Single keys
+        // act immediately; an axis key right after R/M applies to that axis.
+        if (g_selChord == 'r' || g_selChord == 'm') {
+            int axis = ks == XK_x ? 0 : ks == XK_y ? 1 : ks == XK_z ? 2 : -1;
+            if (axis >= 0) {
+                if (g_selChord == 'r') selectionTransform(g_world, SEL_ROTATE, axis, 1);
+                else                   selectionTransform(g_world, SEL_MIRROR, axis);
+                g_selChord = 0;
+                return;
+            }
+            g_selChord = 0; // any other key cancels the chord
+        }
+        if (ks == XK_r || ks == XK_R) { g_selChord = 'r'; return; }
+        if (ks == XK_m || ks == XK_M) { g_selChord = 'm'; return; }
+        if (ks == XK_g || ks == XK_G) { // nudge one cell towards the crosshair
+            Pick pk;
+            float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+            if (worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST, pk)) {
+                float3 n = f3(pk.nx, pk.ny, pk.nz);
+                selectionTransform(g_world, SEL_TRANSLATE,
+                                   (int)roundf(n.x), (int)roundf(n.y),
+                                   (int)roundf(n.z));
+            }
+            return;
+        }
+        if (ks == XK_s || ks == XK_S) { selectionTransform(g_world, SEL_SCALE, 0,0,0, 2); return; }
+        if (ks == XK_p || ks == XK_P) { selectionTransform(g_world, SEL_STAMP); return; }
+        if (ks == XK_Delete || ks == XK_BackSpace) {
+            selectionTransform(g_world, SEL_FILL, 0,0,0, MAT_EMPTY);
+            return;
+        }
+        if (ks == XK_Escape) { g_sel.active = false; return; }
+    }
 
     // double-tap JUMP (Space by default) toggles fly mode
     if (ks == (KeySym)g_cfg.bind[ACT_JUMP]) {
@@ -1923,12 +2075,36 @@ void processEvents() {
                     break;
                 }
                 if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
-                if (ev.xbutton.button == Button1) doBreak();
-                else if (ev.xbutton.button == Button3) doPlace();
+                if (ev.xbutton.button == Button1) {
+                    if (gameKeys && g_app == APP_GAME) {
+                        if (g_tool == TOOL_BRUSH)  { g_paintHeld = 1; brushTick(); }
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR)
+                            g_selDragging = true;
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                            handPress(true);
+                        else doBreak();
+                    } else doBreak();
+                }
+                else if (ev.xbutton.button == Button3) {
+                    if (gameKeys && g_app == APP_GAME) {
+                        if (g_tool == TOOL_BRUSH) { g_paintHeld = 2; brushTick(); }
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                            handPress(false);
+                        else doPlace();
+                    } else doPlace();
+                }
                 break;
             }
             case ButtonRelease:
-                if (ev.xbutton.button == Button1) uiMouseUp();
+                if (ev.xbutton.button == Button1) {
+                    uiMouseUp();
+                    g_selDragging = false;
+                    if (g_paintHeld == 1) g_paintHeld = 0;
+                }
+                if (ev.xbutton.button == Button3 && g_paintHeld == 2) g_paintHeld = 0;
+                if (ev.xbutton.button == Button1 && g_tool == TOOL_DEFINE &&
+                    g_defineKind == DEFINE_HAND)
+                    handPress(false);
                 break;
             case MotionNotify:
                 uiSetMouse(ev.xmotion.x, ev.xmotion.y);
@@ -2392,6 +2568,20 @@ void drawCrosshair() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
+    // the define-cursor replaces the cross with the modern pointer: a solid
+    // arrow head without a tail (a selection cursor, not an aim reticle)
+    if (g_app == APP_GAME && g_tool == TOOL_DEFINE &&
+        g_defineKind == DEFINE_CURSOR) {
+        float s = g_cfg.crosshairSize * 0.55f;
+        glColor4f(g_cfg.crosshairBrightness, g_cfg.crosshairBrightness,
+                  g_cfg.crosshairBrightness, g_cfg.crosshairOpacity);
+        glBegin(GL_TRIANGLES);
+        glVertex2f(cx - s * 0.45f, cy + s * 0.5f);
+        glVertex2f(cx - s * 0.45f, cy - s * 0.5f);
+        glVertex2f(cx + s * 0.62f, cy);
+        glEnd();
+        return;
+    }
     float half = g_cfg.crosshairSize * 0.5f;
     float th = fmaxf(1.f, g_cfg.crosshairSize / 7.f);
     float b = g_cfg.crosshairBrightness;
@@ -2402,6 +2592,159 @@ void drawCrosshair() {
     glVertex2f(cx - th, cy - half); glVertex2f(cx + th, cy - half);
     glVertex2f(cx + th, cy + half); glVertex2f(cx - th, cy + half);
     glEnd();
+}
+
+// ---- tool world overlays: the brush ghost + the define-tool selection
+// box. Same matrix/frame contract as the voxel outline: overlayCamMatrices
+// + window-local block coordinates + depth-tested lines.
+static void toolWireBox(float minx, float miny, float minz,
+                        float maxx, float maxy, float maxz,
+                        float r, float g, float b, float a, float w,
+                        bool fill) {
+    glLineWidth(w);
+    if (fill) { // translucent faces so the footprint reads as a volume
+        glColor4f(r, g, b, a * 0.25f);
+        glBegin(GL_QUADS);
+        glVertex3f(maxx, miny, minz); glVertex3f(maxx, miny, maxz);
+        glVertex3f(maxx, maxy, maxz); glVertex3f(maxx, maxy, minz);
+        glVertex3f(minx, miny, maxz); glVertex3f(minx, miny, minz);
+        glVertex3f(minx, maxy, minz); glVertex3f(minx, maxy, maxz);
+        glVertex3f(minx, maxy, minz); glVertex3f(maxx, maxy, minz);
+        glVertex3f(maxx, maxy, maxz); glVertex3f(minx, maxy, maxz);
+        glVertex3f(minx, miny, maxz); glVertex3f(maxx, miny, maxz);
+        glVertex3f(maxx, miny, minz); glVertex3f(minx, miny, minz);
+        glEnd();
+    }
+    glColor4f(r, g, b, a);
+    glBegin(GL_LINES);
+    glVertex3f(minx,miny,minz); glVertex3f(maxx,miny,minz);
+    glVertex3f(minx,miny,maxz); glVertex3f(maxx,miny,maxz);
+    glVertex3f(minx,maxy,minz); glVertex3f(maxx,maxy,minz);
+    glVertex3f(minx,maxy,maxz); glVertex3f(maxx,maxy,maxz);
+    glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz);
+    glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz);
+    glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz);
+    glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz);
+    glVertex3f(minx,miny,minz); glVertex3f(minx,maxy,minz);
+    glVertex3f(maxx,miny,minz); glVertex3f(maxx,maxy,minz);
+    glVertex3f(minx,miny,maxz); glVertex3f(minx,maxy,maxz);
+    glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz);
+    glEnd();
+}
+
+void drawToolOverlay(const CamParams& cam) {
+    if (g_app != APP_GAME || uiAnyOverlayOpen()) return;
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    float3 fwd = playerForward(g_player);
+
+    // the brush ghost needs a live pick; the selection box does not
+    Pick pk;
+    bool havePick = worldRaycast(g_world, eye, fwd, PICK_DIST + 3.f, pk);
+    bool brushBox = g_tool == TOOL_BRUSH && havePick && pk.hit;
+    bool selBox = g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
+                  g_sel.active;
+    if (!brushBox && !selBox) return;
+
+    float m[16], pr[16];
+    overlayCamMatrices(cam, m, pr);
+    glMatrixMode(GL_PROJECTION); glLoadMatrixf(pr);
+    glMatrixMode(GL_MODELVIEW);  glLoadMatrixf(m);
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    if (brushBox) {
+        int cx, cy, cz;
+        pickLargeCell(g_world, pk, cx, cy, cz);
+        const int lo = -(g_brushSize / 2);
+        float x0 = (float)(cx + lo), y0 = (float)(cy + lo), z0 = (float)(cz + lo);
+        float s = (float)g_brushSize;
+        // erase reads red, paint reads cyan-white
+        float er = g_paintHeld == 2 ? 1.f : 0.45f;
+        float eg = g_paintHeld == 2 ? 0.35f : 0.85f;
+        float eb = g_paintHeld == 2 ? 0.30f : 0.95f;
+        const float e = 0.01f;
+        toolWireBox(x0 - e, y0 - e, z0 - e, x0 + s + e, y0 + s + e, z0 + s + e,
+                    er, eg, eb, 0.85f, 1.5f, true);
+    }
+    if (selBox) {
+        const float e = 0.01f;
+        toolWireBox((float)g_sel.x0 - e, (float)g_sel.y0 - e, (float)g_sel.z0 - e,
+                    (float)(g_sel.x1 + 1) + e, (float)(g_sel.y1 + 1) + e,
+                    (float)(g_sel.z1 + 1) + e,
+                    0.98f, 0.85f, 0.20f, 0.95f, 2.f, true);
+    }
+    glLineWidth(1.f);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_DEPTH_TEST);
+}
+
+// ---- the bottom-right status panel: one box, always visible in the game,
+// holding (bottom to top) the selected item + its placement size, the
+// active tool, and the current weather. It replaces the old held-item box,
+// which used to paint over the tool text.
+void drawToolHud() {
+    if (g_app != APP_GAME) return;
+    glMatrixMode(GL_PROJECTION); glLoadIdentity();
+    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+
+    const Item* item = uiSelectedItem();
+    char l0[64], l1[64], l2[64], l3[64];
+    int n = 0;
+    if (item && (item->mat || item->shape == SHAPE_SPHERE)) {
+        const char* label = uiSelectedLabel();
+        snprintf(l0, sizeof(l0), "%s", label);
+        if (item->shape == SHAPE_SPHERE)
+            snprintf(l1, sizeof(l1), "SPHERE r=%.2f", g_sphereRadius);
+        else
+            snprintf(l1, sizeof(l1), "SIZE %s",
+                     g_blockSize == BSIZE_LARGE ? "LARGE" :
+                     g_blockSize == BSIZE_MEDIUM ? "MEDIUM" : "SMALL");
+        n = 2;
+    }
+    if (g_tool == TOOL_SINGLE)
+        snprintf(l2, sizeof(l2), "TOOL SINGLE");
+    else if (g_tool == TOOL_BRUSH)
+        snprintf(l2, sizeof(l2), "TOOL BRUSH %s x%d",
+                 brushKindName(g_brushKind), g_brushSize);
+    else if (g_defineKind == DEFINE_CURSOR)
+        snprintf(l2, sizeof(l2), "TOOL DEFINE CURSOR");
+    else
+        snprintf(l2, sizeof(l2), "TOOL DEFINE HAND");
+    snprintf(l3, sizeof(l3), "WEATHER %s", g_weather.name());
+    n += 2;
+
+    const int lineH = uiHudLineH();
+    float boxH = (float)(n * lineH) + 10.f;
+    int wMax = (int)uiHudTextW(l3, 1.f);
+    if (n >= 3) wMax = std::max(wMax, (int)uiHudTextW(l2, 1.f));
+    if (n == 4) {
+        wMax = std::max(wMax, (int)uiHudTextW(l0, 1.f));
+        wMax = std::max(wMax, (int)uiHudTextW(l1, 1.f));
+    }
+    float boxW = (float)wMax + 16.f;
+    float x0 = (float)WIN_W - boxW - 8.f, y0 = 8.f;
+    uiHudRect(x0 - 6.f, y0, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
+    float ty = y0 + 4.f;
+    if (n == 4) {
+        glColor4f(0.95f, 0.95f, 0.98f, 1.f);
+        uiHudText(x0 + 3.f, ty, 1.f, l0);
+        ty += lineH;
+        glColor4f(0.85f, 0.88f, 0.70f, 1.f);
+        uiHudText(x0 + 3.f, ty, 1.f, l1);
+        ty += lineH;
+    }
+    glColor4f(0.92f, 0.94f, 0.98f, 1.f);
+    uiHudText(x0 + 3.f, ty, 1.f, l2);
+    ty += lineH;
+    glColor4f(0.65f, 0.80f, 0.95f, 1.f);
+    uiHudText(x0 + 3.f, ty, 1.f, l3);
 }
 
 // menu background: static camera over the demo world, time flowing
@@ -2557,6 +2900,16 @@ int VOXELRT_MAIN() {
         if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))
             for (int i = 0; i < atoi(sc); ++i) uiOptionsScroll(-1);
     }
+    if (const char* wpin = std::getenv("VOXELRT_WEATHER")) {
+        int w = atoi(wpin);
+        if (w >= 0 && w < W_COUNT) {
+            g_weather.cur = w;
+            g_weather.next = w;
+            g_weather.blend = 1.f;
+            g_weather.hold = 1e9f; // never re-roll
+            fprintf(stderr, "weather: pinned %s\n", weatherName(w));
+        }
+    }
     if(std::getenv("VOXELRT_SMOKE_GAME")){
         // VOXELRT_SMOKE_SCENE=<name> loads that scene instead of the "_smoke"
         // scratch world (used to reproduce a player's own world headlessly)
@@ -2575,7 +2928,7 @@ int VOXELRT_MAIN() {
     const char* gameSmoke=std::getenv("VOXELRT_SMOKE_GAME_FRAMES");
     const int gameFrameLimit=gameSmoke?std::max(1,atoi(gameSmoke)):0;
     int gameFrameCount=0;
-    float smokeAvgMs = 0.f; int smokeFramesDone = 0;
+    float smokeAvgMs = 0.f; float smokeMaxMs = 0.f; int smokeFramesDone = 0;
     int rt3StatTick = 0;
     auto prevFrameStart = std::chrono::steady_clock::now();
     while (g_running) {
@@ -2594,7 +2947,12 @@ int VOXELRT_MAIN() {
         // does not make the adaptive resolution think the frame is slow.
         g_frameWorkMs = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - prevFrameStart).count() * 1000.f;
-        paceFrame(prevFrameStart, g_cfg.maxFps);
+        // A fullscreen overlay (pause / options) stops the renderer (see the
+        // game frame), so the loop would spin as fast as it can and burn the
+        // CPU on an empty frame. The UI is paced to 60 Hz instead: smooth
+        // enough for a menu, and quiet on the machine.
+        const bool uiBlocking = uiPauseOpen() || uiOptionsOpen();
+        paceFrame(prevFrameStart, uiBlocking ? 60 : g_cfg.maxFps);
         const auto frameStart = std::chrono::steady_clock::now();
         auto tNow = frameStart;
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
@@ -2612,11 +2970,12 @@ int VOXELRT_MAIN() {
         // distorted by the forced simulation step
         if (smokeLimit || gameFrameLimit) {
             smokeAvgMs += frameDt * 1000.f; ++smokeFramesDone;
+            if (frameDt * 1000.f > smokeMaxMs) smokeMaxMs = frameDt * 1000.f;
             if (smokeFramesDone == 30 || smokeFramesDone == 60 || smokeFramesDone == 120) {
                 char infoBuf[160] = "";
-                fprintf(stderr, "smoke: %d frames, avg %.1f ms/frame (%.1f fps)  "
+                fprintf(stderr, "smoke: %d frames, avg %.1f ms/frame (max %.1f) (%.1f fps)  "
                                 "res %dx%d (scale %.2f, adaptive %.2f)%s\n",
-                        smokeFramesDone, smokeAvgMs / smokeFramesDone,
+                        smokeFramesDone, smokeAvgMs / smokeFramesDone, smokeMaxMs,
                         1000.f / (smokeAvgMs / smokeFramesDone),
                         rt_width(), rt_height(), g_appliedScale, g_adaptiveScale,
                         std::getenv("VOXELRT_SMOKE_INFO")
@@ -2625,7 +2984,7 @@ int VOXELRT_MAIN() {
                                        g_frozen ? 1 : 0,
                                        g_costModel.a, g_costModel.b,
                                        fmaxf(0.f, 0.f), adaptiveBudgetMs()), infoBuf : "");
-                smokeAvgMs = 0.f; smokeFramesDone = 0;
+                smokeAvgMs = 0.f; smokeFramesDone = 0; smokeMaxMs = 0.f;
             }
         }
         // the RT3 backend reports what its structures cost (and how much of
@@ -2775,6 +3134,19 @@ int VOXELRT_MAIN() {
         // ============================== game frame
         bool suspended = uiPauseOpen() || uiOptionsOpen();
 
+        // A fullscreen overlay (pause / options) stops the world: the camera
+        // cannot move and nothing can be edited, so the path tracer has no
+        // new picture to deliver. The last frame stays on screen and the UI
+        // runs at the frame cap instead of behind a path trace - dragging a
+        // slider in the options stays smooth even at the heaviest preset.
+        // The frame is replaced when the overlay closes, so the world that
+        // moved on behind the menu is shown correctly.
+        {
+            static bool wasBlocked = false;
+            if (wasBlocked && !suspended) g_needReset = true;
+            wasBlocked = suspended;
+        }
+
         // zoom (hold the bound key, V by default): smooth telescope effect;
         // wheel while zooming adjusts zoom depth
         bool zoomHeld = !uiAnyOverlayOpen() && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
@@ -2837,11 +3209,49 @@ int VOXELRT_MAIN() {
             // the fluid simulation: a bounded tick, so a big spill cannot
             // stall the frame
             if (g_fluid.tick(g_world, dt, g_player.pos) > 0) worldEdited();
+            // the tool layer: continuous brush strokes, define-tool box
+            // selection, and the rigid bodies
+            toolTick(dt);
+            if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
+                g_selDragging) {
+                Pick pk;
+                float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+                if (worldRaycast(g_world, eye, playerForward(g_player),
+                                 PICK_DIST + 3.f, pk)) {
+                    int cx, cy, cz;
+                    if (pickLargeCell(g_world, pk, cx, cy, cz)) {
+                        if (!g_sel.active) g_sel.set(cx, cy, cz, cx, cy, cz);
+                        else g_sel.set(g_sel.x0, g_sel.y0, g_sel.z0, cx, cy, cz);
+                    }
+                }
+            }
+            entitiesTick(g_world, g_player, dt,
+                         g_player.pos + f3(0, Player::EYE, 0),
+                         playerForward(g_player));
+            // ---- weather: re-sample the biome twice a second, tick the
+            // state machine every frame, rain/snow through the particles
+            double wnow = nowSeconds();
+            if (wnow - g_weatherBiomeAt >= 0.5) {
+                g_weatherBiomeAt = wnow;
+                int64_t abx = g_world.originBlockX() +
+                              (int64_t)floorf(g_player.pos.x);
+                int64_t abz = g_world.originBlockZ() +
+                              (int64_t)floorf(g_player.pos.z);
+                g_weatherBiome = biomeAtColumn(abx, abz);
+            }
+            g_weather.update(g_weatherBiome, dt);
+            weatherPrecip(dt);
         }
 
         // smoke runs can walk the player, to measure the moving-view cost
         static const bool smokeWalk = std::getenv("VOXELRT_SMOKE_MOVE") != nullptr;
-        if (smokeWalk) g_player.pos += playerForward(g_player) * (5.f * dt);
+        // VOXELRT_SMOKE_MOVE_SPEED (blocks/s) stresses window slides; the
+        // default walk (5) rarely re-centers, flight speeds do constantly
+        static const float smokeWalkSpeed = [] {
+            const char* s = std::getenv("VOXELRT_SMOKE_MOVE_SPEED");
+            return s ? fmaxf(1.f, atof(s)) : 5.f;
+        }();
+        if (smokeWalk) g_player.pos += playerForward(g_player) * (smokeWalkSpeed * dt);
         // stream the render window along with the player (all three axes)
         maybeRecenter();
 
@@ -2859,7 +3269,7 @@ int VOXELRT_MAIN() {
             static uint64_t version=0;
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
             g_world.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
-            g_world.syncGPU();
+            g_world.syncGPU(true); // slides stream in, a frame slice at a time
             if(version!=g_world.renderVersion()){version=g_world.renderVersion();g_needReset=true;}
         }
 
@@ -3012,17 +3422,21 @@ int VOXELRT_MAIN() {
         cam.gi = g_cfg.giEnabled;
         cam.ao = g_cfg.aoEnabled;
         cam.cloudQuality = g_cfg.cloudQuality;
-        cam.cloudDensity = g_cfg.cloudDensity;
-        cam.windSpeed = g_cfg.windSpeed;
+        cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
+        cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+        cam.cloudTowers = g_weather.cloudTowers;
+        cam.overcast = g_weather.overcast;
+        cam.fogDensity = g_weather.fog;
         cam.tonemapCurve = g_cfg.tonemapCurve;
         cam.denoiseStrength = g_cfg.denoiseStrength;
         cam.denoiseRadius = g_cfg.denoiseRadius;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
-        const bool rendering = !g_frozen || g_forceRender;
+        // the overlay stops the renderer as well (see above)
+        const bool rendering = (!g_frozen || g_forceRender) && !suspended;
         if(rendering){rt_render(cam);g_forceRender=false;}
-        else if(postChanged)rt_postprocess(cam);
+        else if(postChanged && !suspended)rt_postprocess(cam);
 
         // ============================== adaptive resolution
         // Runs after the frame: the work time just measured (g_frameWorkMs is
@@ -3056,9 +3470,10 @@ int VOXELRT_MAIN() {
                 drawVoxelOutline(cam, pk);
                 drawPlacementPreview(cam, pk);
             }
+            drawToolOverlay(cam);
             drawCrosshair();
         }
-        drawHeldItemInfo();
+        drawToolHud();
         if (g_showHud) drawHud(fpsShown);
         uiDraw();
         if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();

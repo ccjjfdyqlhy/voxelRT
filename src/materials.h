@@ -56,6 +56,13 @@ bool matIsNatural(uint8_t id);
 bool matIsMetal(uint8_t id);
 bool matIsDielectric(uint8_t id);
 bool matIsEmissive(uint8_t id);
+// ---- physics (rigid bodies, player ground control)
+// friction 0..1: 0 = ice slick, 1 = full grip (mud). Unknown/texture
+// materials fall back to a plain 0.5.
+float matFriction(uint8_t id);
+// linear air drag per second (leafy bodies drift, stone drops). Liquids
+// return 0 (drag is the fluid sim's business).
+float matDrag(uint8_t id);
 // flat colour used by the UI icons and the break debris
 void matIconColor(uint8_t id, float& r, float& g, float& b);
 

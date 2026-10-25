@@ -328,12 +328,17 @@ __device__ inline bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,
 }
 
 // ------------------------------------------------------------- scene trace
-__device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist,
-                        int medium) {
-    const auto& f=w.far;if(!f.cells||!f.size||f.maxY<f.minY)return false;
-    float a,b;float extent=(float)f.size*CHUNK;
-    float3 lo=f.origin+f3(0,(float)f.minY*CHUNK,0);
-    float3 hi=f.origin+f3(extent,(float)(f.maxY+1)*CHUNK,extent);
+// one LOD band: a cubic uint8 grid of `cell`-block voxels anchored at
+// `origin` (window-local blocks). The fine window box is skipped with one
+// jump (or per-cell through the cellReady bitmap while the window streams
+// in after a slide); medium tracking follows the fine DDA's rules.
+__device__ bool traceFarBand(const WorldGPU& w,const uint8_t* cells,int gsize,float cell,
+                             const float3& origin,int minCellY,int maxCellY,
+                             const Ray& ray,Hit& hit,float maxDist,int& medium) {
+    if(!cells||!gsize||maxCellY<minCellY)return false;
+    float a,b;float extent=(float)gsize*cell;
+    float3 lo=origin+f3(0,(float)minCellY*cell,0);
+    float3 hi=origin+f3(extent,(float)(maxCellY+1)*cell,extent);
     if(!rayBox(ray,lo,hi,a,b))return false;
     a=fmaxf(a,0.f);b=fminf(b,fminf(maxDist,hit.t));if(a>b)return false;
     float nearA,nearB;
@@ -347,17 +352,17 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
     const float3 winBlocks=f3((float)(w.cX*CHUNK),(float)(w.cY*CHUNK),(float)(w.cZ*CHUNK));
     bool inNear=rayBox(ray,fineMin,fineMin+winBlocks,nearA,nearB);
     int axis=-1;float t=a;
-    for(int i=0;i<f.size*3+6 && t<=b;++i) {
+    for(int i=0;i<gsize*3+6&&t<=b;++i) {
         // With no streaming cells (cellReady == null, the settled case) the
-        // whole fine window is skipped with one jump. While RT3 cells are
-        // still building, the per-cell readiness check below decides.
+        // whole fine window is skipped with one jump. While cells are still
+        // building, the per-cell readiness check below decides.
         if(!w.cellReady && inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
         float3 p=ray.o+ray.d*(t+1e-4f);
-        float3 local=(p-f.origin)/(float)CHUNK;
+        float3 local=(p-origin)/cell;
         int x=(int)floorf(local.x),y=(int)floorf(local.y),z=(int)floorf(local.z);
-        if((unsigned)x>=(unsigned)f.size||(unsigned)y>=(unsigned)f.size||(unsigned)z>=(unsigned)f.size)return false;
-        uint8_t m=f.cells[((size_t)z*f.size+y)*f.size+x];
-        float3 base=f.origin+f3(x*CHUNK,y*CHUNK,z*CHUNK);
+        if((unsigned)x>=(unsigned)gsize||(unsigned)y>=(unsigned)gsize||(unsigned)z>=(unsigned)gsize)return false;
+        uint8_t m=cells[((size_t)z*gsize+y)*gsize+x];
+        float3 base=origin+f3(x*cell,y*cell,z*cell);
         // Streaming fill: a coarse cell inside the fine window whose fine
         // cell has not been built yet is RENDERED instead of skipped, so the
         // world streams in through the far proxies without holes.
@@ -368,7 +373,7 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
                 int rx=(w.cellReadyMod[0]+(int)(wl.x/CHUNK))/w.cellReadySpan;
                 int ry=(w.cellReadyMod[1]+(int)(wl.y/CHUNK))/w.cellReadySpan;
                 int rz=(w.cellReadyMod[2]+(int)(wl.z/CHUNK))/w.cellReadySpan;
-                size_t bit=((size_t)rz*w.cellReadyDim[1]+(size_t)ry)*w.cellReadyDim[0]+(size_t)rx;
+                size_t bit=((size_t)rz*w.cellReadyDim[1]+size_t(ry))*w.cellReadyDim[0]+size_t(rx);
                 skipReady=(w.cellReady[bit>>6]>>(bit&63))&1ull;
             }
         }
@@ -377,23 +382,37 @@ __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist
         if(!skipReady && medium!=MAT_EMPTY) {
             if(m==MAT_EMPTY) {
                 hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
-                hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
-                hit.uv=faceUV(hit.pos,base,(float)CHUNK,hit.n);return true;
+                hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,cell,0,0,0);
+                hit.uv=faceUV(hit.pos,base,cell,hit.n);return true;
             }
             if(m==medium) m=MAT_EMPTY;
         }
         if(m&&!skipReady) {
             hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=m;
-            hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,(float)CHUNK,0,0,0);
-            hit.uv=faceUV(hit.pos,base,(float)CHUNK,hit.n);return true;
+            hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,cell,0,0,0);
+            hit.uv=faceUV(hit.pos,base,cell,hit.n);return true;
         }
-        float tx=(base.x+(ray.d.x>0?CHUNK:0)-ray.o.x)/ray.d.x;
-        float ty=(base.y+(ray.d.y>0?CHUNK:0)-ray.o.y)/ray.d.y;
-        float tz=(base.z+(ray.d.z>0?CHUNK:0)-ray.o.z)/ray.d.z;
+        float tx=(base.x+(ray.d.x>0?cell:0)-ray.o.x)/ray.d.x;
+        float ty=(base.y+(ray.d.y>0?cell:0)-ray.o.y)/ray.d.y;
+        float tz=(base.z+(ray.d.z>0?cell:0)-ray.o.z)/ray.d.z;
         axis=tx<=ty&&tx<=tz?0:ty<=tz?1:2;
         t=fminf(tx,fminf(ty,tz));
     }
     return false;
+}
+// The LOD terrain: the near band (half-chunk cells, the ring just outside
+// the render window) walks first, then the coarse band (one cell per chunk
+// -- the coarsest level, one colour block per chunk) covers the rest. The
+// coarse walk still runs behind a near hit: saved proxies inside the near
+// ring render above and in front of the procedural near surface, and its
+// traversal is bounded by the near hit's distance anyway.
+__device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist,
+                        int medium) {
+    bool any=traceFarBand(w,w.farNear.cells,w.farNear.size,4.f,w.farNear.origin,
+                          w.farNear.minY,w.farNear.maxY,ray,hit,maxDist,medium);
+    if(traceFarBand(w,w.far.cells,w.far.size,8.f,w.far.origin,
+                    w.far.minY,w.far.maxY,ray,hit,maxDist,medium))any=true;
+    return any;
 }
 #ifdef VOXELRT_OPTIX_DEVICE
 __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDistance=-1.f,
@@ -422,11 +441,14 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
     // this the hardware path walks the whole 192^3 far grid for EVERY ray,
     // which costs more than the ray tracing itself (and it grew as the far
     // grid was uploaded in the background).
+    // The LOD grids have NO render radius: only an explicit caller cap
+    // (shadow rays to a light) limits them, so distant terrain is visible
+    // whatever the fine-path ray budget (traceDist) is.
     float3 fineMin=w.windowOrigin;
     float3 fineLimit=fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=fineMin.x&&ray.o.y>=fineMin.y&&ray.o.z>=fineMin.z&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist,medium))any=true;
+    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
     return any;
 }
 #else
@@ -437,10 +459,12 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
     bool any=traceVoxels(w,ray,hit,maxDist,medium);
     // Far proxies cannot be in front of a fine voxel for rays launched
     // inside the fine window. Skip the coarse traversal entirely on a hit.
+    // The LOD grids have no render radius: only an explicit caller cap
+    // (shadow rays) limits them.
     float3 fineLimit=f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=0&&ray.o.y>=0&&ray.o.z>=0&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDist,medium))any=true;
+    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
     if(w.sphereBvh && !w.reference) {
         int node=0;
         while(node<w.sphereNodeCount) {
@@ -529,7 +553,15 @@ struct SkyParams {
                              // and the cloud layer altitude are evaluated in
                              // absolute space so the sky does not jump when
                              // the render window re-centers
+    float  overcast = 0.f;     // weather: sky desaturation 0..1
 };
+
+// weather over the sun: overcast eats the direct light and greys its colour
+__device__ inline void weatherSky(SkyParams& s, float overcast) {
+    s.overcast = overcast;
+    s.sunI *= 1.f - 0.82f * overcast;
+    s.sunCol = lerp3(s.sunCol, f3(0.62f, 0.66f, 0.72f), overcast * 0.7f);
+}
 
 __device__ SkyParams makeSky(float t) {
     const float DAY_LEN = 600.f; // seconds per full day at speed 1
@@ -554,10 +586,20 @@ __device__ float3 skyGradient(const SkyParams& s, float3 d) {
                  clampf(1.f - fabsf(s.sunDir.y) * 4.f, 0.f, 1.f);
     hor = lerp3(hor, f3(1.0f, 0.42f, 0.16f), band * 0.7f);
     float3 col = lerp3(hor, zen, t);
+    // overcast: the blue is beaten out of the sky and a flat grey sheet
+    // takes over (stars and sun glow fade with it via the same blend)
+    if (s.overcast > 0.f) {
+        float lum = dot3(col, f3(0.299f, 0.587f, 0.114f));
+        col = lerp3(col, f3(lum, lum, lum) * f3(0.82f, 0.85f, 0.92f) +
+                        s.sunCol * (s.daylight * 0.10f),
+                    s.overcast * 0.85f);
+    }
     // sun disk + glow
     float sdv = dot3(d, s.sunDir);
-    if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight;
-    if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight;
+    if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight *
+                                (1.f - s.overcast * 0.9f);
+    if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight *
+                                (1.f - s.overcast * 0.95f);
     // moon (opposite the sun) + faint halo
     float mv = dot3(d, -s.sunDir);
     if (mv > 0.f)       col += f3(0.85f, 0.90f, 1.0f) * powf(mv, 256.f) * 0.10f;
@@ -582,18 +624,46 @@ struct CloudProps {
     float altitude, thickness, coverage, density;
     float sunlighting, skylighting;
     float noiseScale;
+    float towers;        // 0..1: cumulonimbus vertical development
+    float top;           // march bound: altitude + thickness*(1+5*towers)
 };
 
-__device__ CloudProps cloudProps(float density) {  // clear-weather row
+__device__ CloudProps cloudProps(float density, float towers) {
     CloudProps cp;
-    cp.altitude    = 38.f;
-    cp.thickness   = 14.f;
+    // the slab sits above every overworld summit (peaks reach ~96) so it
+    // is always overhead; the sky islands at 1024+ still fly above it
+    cp.altitude    = 128.f;
+    cp.thickness   = 22.f;
     cp.coverage    = 1.0f;
     cp.density     = density;
     cp.sunlighting = 1.0f;
     cp.skylighting = 1.0f;
     cp.noiseScale  = 0.055f;          // their 4e-4 is planetary-scale
+    cp.towers      = clampf(towers, 0.f, 1.f);
+    cp.top         = cp.altitude + cp.thickness * (1.f + 5.f * cp.towers);
     return cp;
+}
+
+// cumulonimbus mask: a very low-frequency field picks the columns that grow
+// towers; inside one, the local slab top rises with a soft dome profile.
+// towers == 0 keeps the mask empty everywhere (the classic slab).
+__device__ float cloudTowerField(const CloudProps& cp, float3 pos, float3 wind,
+                                 float& localTop) {
+    localTop = cp.altitude + cp.thickness;
+    if (cp.towers <= 1e-4f) return 0.f;
+    float2 tpos = f2(pos.x * 0.0085f - wind.x * 0.4f,
+                     pos.z * 0.0085f - wind.z * 0.4f);
+    float tm = vnoise2(tpos) * 0.7f +
+               vnoise2(f2(tpos.x * 2.3f + 11.7f, tpos.y * 2.3f + 5.1f)) * 0.3f;
+    // towers grow where the mask exceeds (1 - towers); soft edge
+    float u = clampf((tm - (1.f - cp.towers - 0.08f)) / 0.16f, 0.f, 1.f);
+    float t = u * u * (3.f - 2.f * u);
+    if (t <= 0.f) return 0.f;
+    // dome profile: full height across the core, tapering at the rim; the
+    // anvil spreads the top out a little (real cumulonimbus behaviour)
+    localTop = cp.altitude + cp.thickness +
+               t * (cp.top - cp.altitude - cp.thickness);
+    return t;
 }
 
 __device__ float3 cloudWind(float t, float speed) {
@@ -626,6 +696,13 @@ __device__ float cloudNoiseDetail(float3 dir, float3 wind) {
 // their CloudVolumeDensity (octScale 3.0, octWeight 0.5)
 __device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
                               int steps, float noiseDetail) {
+    // tower mask first: outside a tower column the local top is the plain
+    // slab top, and cells above it drop out immediately (the march bound is
+    // the tower ceiling, so this early-out is what keeps towers cheap)
+    float localTop;
+    float tower = cloudTowerField(cp, pos, wind, localTop);
+    if (pos.y > localTop) return 0.f;
+
     float3 p = pos * cp.noiseScale - wind;
     float density = noiseDetail * 0.03f;
     float weight = 0.5f;
@@ -637,12 +714,13 @@ __device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
     density += 0.5f / 3.f / (float)steps;
     if (density < 1e-6f) return 0.f;
 
-    float nh = clampf((pos.y - cp.altitude) / cp.thickness, 0.f, 1.f);
+    float nh = clampf((pos.y - cp.altitude) / (localTop - cp.altitude), 0.f, 1.f);
     float heightAtt = clampf(nh * 6.6f, 0.f, 1.f) *
                       clampf((1.f - nh) * 2.f, 0.f, 1.f);
     // coverage == 1: remap ternary skipped (as in the source)
     density *= heightAtt * 1.9f;
     density -= heightAtt * 0.9f + nh * 0.5f + 0.1f;
+    density *= 1.f + tower * 1.6f;   // convective towers are dense
     return clampf(density * 3.f * cp.density, 0.f, 1.f);
 }
 
@@ -684,32 +762,44 @@ __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
 
 // volumetric march through the slab (cloud altitude is ABSOLUTE: ro.y is
 // converted with the window Y origin)
-__device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
-                            float3 base, uint32_t& seed, float density,
-                            float windSpeed,float* transmittance=nullptr) {
-    if(transmittance)*transmittance=1.f;
-    float tA, tB;
-    CloudProps cp = cloudProps(density);
-    float hi = cp.altitude + cp.thickness;
+// march the cloud slab over [0, tMax] along the ray: returns the
+// in-scattered light and the transmittance of whatever the segment holds.
+// Used for the sky (tMax = the distance cap) AND for primary rays that hit
+// geometry behind/through the slab - flying above the deck, the terrain hit
+// must still be composited under the clouds it is seen through.
+// march the cloud slab over [0, tMax] along the ray: returns the
+// in-scattered light and the transmittance of the crossed segment. Used
+// for the sky (tMax = the distance cap) AND for primary rays that hit
+// geometry behind/through the slab - flying above the deck, the terrain
+// hit must still be composited under the clouds it is seen through.
+__device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
+                             float tMax, uint32_t& seed, float density,
+                             float windSpeed, float towers,
+                             float3& Lout, float& Tout) {
+    Lout = f3(0, 0, 0);
+    Tout = 1.f;
+    CloudProps cp = cloudProps(density, towers);
     float roy = ro.y + s.originY; // absolute ray height
+    float tA, tB;
     if (fabsf(rd.y) < 1e-4f) {
-        if (roy < cp.altitude || roy > hi) return base;
-        tA = 0.f; tB = 350.f;
+        if (roy < cp.altitude || roy > cp.top) return;
+        tA = 0.f; tB = tMax;
     } else {
         tA = (cp.altitude - roy) / rd.y;
-        tB = (hi - roy) / rd.y;
+        tB = (cp.top - roy) / rd.y;
         if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
         tA = fmaxf(tA, 0.f);
-        tB = fminf(tB, 350.f);
-        if (tA >= tB) return base;
+        tB = fminf(tB, tMax);
+        if (tA >= tB) return;
     }
     float3 wind = cloudWind(s.time, windSpeed);
-    const int STEPS = 16;
+    // tower slabs are up to 6x taller: spend proportionally more steps so
+    // the convective shapes keep their detail
+    const int STEPS = 16 + (int)(cp.towers * 16.f);
     float stepLen = (tB - tA) / STEPS;
     float jitter = rnd(seed);
     float lightNoise = rnd(seed);
     float detail = cloudNoiseDetail(rd, wind);
-    // forward g = 0.6, backward g = -0.4 (weight 0.25)
     float phase = csPhase(dot3(rd, s.sunDir), 0.6f) +
                   0.25f * csPhase(dot3(rd, s.sunDir), -0.4f);
     float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
@@ -718,7 +808,6 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
     float3 L = f3(0, 0, 0);
     for (int i = 0; i < STEPS; ++i) {
         float3 pos = ro + rd * (tA + ((float)i + jitter) * stepLen);
-        // density is sampled in ABSOLUTE world coords (window origin added)
         pos.x += s.originX; pos.y += s.originY; pos.z += s.originZ;
         float den = cloudVolDens(cp, pos, wind, 4, detail);
         if (den <= 1e-4f) continue;
@@ -728,6 +817,15 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
         float skyE = expf(-skyOD * 0.15f) + 0.2f * expf(-skyOD * 0.03f);
         float3 lighting = s.sunCol * (s.sunI * 0.55f * cp.sunlighting * sunE) +
                           amb * (0.6f * cp.skylighting * skyE);
+        // dark bases: depth inside the layer darkens the cloud; scales with
+        // density so storm decks go charcoal, fair-weather stays white
+        float nhShade = clampf((pos.y - cp.altitude) / (cp.top - cp.altitude),
+                               0.f, 1.f);
+        float3 baseDark = lerp3(f3(1.f, 1.f, 1.f),
+                                f3(0.30f, 0.32f, 0.38f),
+                                (1.f - nhShade) *
+                                clampf((cp.density - 0.8f) * 0.85f, 0.f, 1.f));
+        lighting = lighting * baseDark;
         float powder = (1.f - expf(-den * 2.4f)) * 0.7f;
         powder /= (1.f - powder);
         float sigmaT = den * stepLen * 1.8f;
@@ -735,7 +833,17 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
         T *= expf(-sigmaT);
         if (T < 0.05f) break;   // minTransmittance
     }
-    if(transmittance)*transmittance=T;
+    Lout = L;
+    Tout = T;
+}
+
+__device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
+                            float3 base, uint32_t& seed, float density,
+                            float windSpeed, float* transmittance=nullptr,
+                            float towers=0.f) {
+    float3 L; float T;
+    cloudSegment(s, ro, rd, 350.f, seed, density, windSpeed, towers, L, T);
+    if (transmittance) *transmittance = T;
     return base * T + L;
 }
 
@@ -743,7 +851,7 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
 __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
                              float3 base, float windSpeed) {
     if (fabsf(d.y) < 0.015f) return base;
-    float t = (56.f - (ro.y + s.originY)) / d.y;
+    float t = (190.f - (ro.y + s.originY)) / d.y;
     if (t < 0.f || t > 800.f) return base;
     // sample the noise in ABSOLUTE world xz (window origin added back)
     float2 wp = f2(ro.x + d.x * t + s.originX, ro.z + d.z * t + s.originZ);
@@ -809,13 +917,14 @@ __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
         lerpf(lerpf(a.w,b.w,tx),lerpf(c.w,e.w,tx),ty));
 }
 __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
-                           int quality,float density,float windSpeed,const WorldGPU* world=nullptr) {
+                           int quality,float density,float windSpeed,const WorldGPU* world=nullptr,
+                           float towers=0.f) {
     float3 col=skyGradient(s,d);
     if(quality>=1)col=flatClouds(s,ro,d,col,windSpeed);
     if(quality>=2) {
         if(world && world->cloudMap && dot3(ro-world->cloudCenter,ro-world->cloudCenter)<64.f) {
             float4 cached=cloudLookup(*world,d);col=col*cached.w+f3(cached.x,cached.y,cached.z);
-        } else col=volClouds(s,ro,d,col,seed,density,windSpeed);
+        } else col=volClouds(s,ro,d,col,seed,density,windSpeed,nullptr,towers);
     }
     return col;
 }
@@ -995,6 +1104,8 @@ struct RenderOpts {
     int   ao;           // 0/1 contact occlusion sampling
     int   cloudQuality; // 0/1/2 (CQ_*)
     float cloudDensity, windSpeed;
+    float cloudTowers;  // cumulonimbus development 0..1 (weather)
+    float fogDensity;   // aerial fog extinction (weather)
     int   underwater;   // 1 = the eye is below the water surface
     // the camera and the size of one pixel at unit distance: the wave field
     // fades out the waves that are too short to be resolved
@@ -1007,6 +1118,11 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const WaterParams& wp,
                             float3& oAlbedo, float3& oNormal, float& oPrimaryT) {
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
+    // clouds in FRONT of the primary hit: when the camera is above/inside
+    // the slab and the ray hits geometry beyond it, the crossed cloud
+    // segment is composited over the whole path at the end
+    float3 preCloud = f3(0, 0, 0);
+    float preCloudT = 1.f;
     oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
     bool first = true, bouncedDiffuse=false;
     // stable-light attribution: a fresh diffuse hit tags its probe; when the
@@ -1052,17 +1168,36 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             // volumetric clouds only for the first rays (cost control)
             int cq = (b <= 1) ? opts.cloudQuality : 0;
             float3 env = skyColor(sky, ray.o, ray.d, seed, cq,
-                                  opts.cloudDensity, opts.windSpeed,&w);
+                                  opts.cloudDensity, opts.windSpeed,&w,
+                                  opts.cloudTowers);
             if (inWater) {
                 // escaped while still submerged: the water column cuts off
                 // everything beyond the trace limit
                 float d = waterDist + fmaxf(0.f, pathLimit - waterEnterT);
                 env = waterTransmittance(d) * env + waterInScatter(d) * sky.sunI;
             }
+            // aerial fog on the primary ray: distance to where the ray
+            // leaves the budget (= how far the sky sample is)
+            if (first && opts.fogDensity > 1e-5f && !inWater) {
+                float dist = fmaxf(pathLimit, 1.f);
+                float f = 1.f - expf(-dist * opts.fogDensity);
+                float day = sky.daylight;
+                float3 fogCol = lerp3(f3(0.06f, 0.08f, 0.13f),
+                                      f3(0.74f, 0.79f, 0.86f), day) *
+                                (1.f - sky.overcast * 0.35f) +
+                                sky.sunCol * (sky.sunI * 0.05f);
+                env = lerp3(env, fogCol, f);
+            }
             L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             flushProbe();
             break;
+        }
+        if (b == 0 && opts.cloudQuality >= 2 && !opts.underwater &&
+            hit.t > 1.f) {
+            cloudSegment(sky, ray.o, ray.d, hit.t, seed, opts.cloudDensity,
+                         opts.windSpeed, opts.cloudTowers, preCloud,
+                         preCloudT);
         }
         uint8_t m = hit.mat;
         const MaterialGPU md = matOf(w, m);
@@ -1087,6 +1222,21 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             first = false;
             oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
             oAlbedo = albedoFor(w, m, hit.uv);
+            // aerial fog: blend the primary hit into the horizon colour by
+            // distance (bounces keep their T; fog is a view effect)
+            if (opts.fogDensity > 1e-5f && !inWater &&
+                !(b == 0 && kind == MK_DIELECTRIC && m == MAT_WATER)) {
+                float f = 1.f - expf(-hit.t * opts.fogDensity);
+                float day = sky.daylight;
+                float3 fogCol = lerp3(f3(0.06f, 0.08f, 0.13f),
+                                      f3(0.74f, 0.79f, 0.86f), day) *
+                                (1.f - sky.overcast * 0.35f) +
+                                sky.sunCol * (sky.sunI * 0.05f);
+                // attenuate everything the surface contributes and add the
+                // fog in-scatter: L = surface*(1-f) + fogCol*f
+                L += fogCol * f;
+                T = T * (1.f - f);
+            }
         }
         if (kind == MK_EMISSIVE) {
             L += T * f3(md.emission.x, md.emission.y, md.emission.z) *
@@ -1307,7 +1457,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             T = T * (1.f / p);
         }
     }
-    return L;
+    return preCloud + preCloudT * L;
 }
 
 // RRT + ODT fit applied per component (shared by ACES and AgX)
@@ -1372,6 +1522,7 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     sky.originX = cam.originX;
     sky.originY = cam.originY;
     sky.originZ = cam.originZ;
+    weatherSky(sky, cam.overcast);
 
     RenderOpts opts;
     opts.bounces      = cam.bounces;
@@ -1381,6 +1532,8 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.cloudQuality = cam.cloudQuality;
     opts.cloudDensity = cam.cloudDensity;
     opts.windSpeed    = cam.windSpeed;
+    opts.cloudTowers  = cam.cloudTowers;
+    opts.fogDensity   = cam.fogDensity;
     opts.underwater   = cam.underwater;
     opts.camPos       = cam.pos;
     opts.pixAngle     = 2.f * cam.tanHalfFov / (float)max(cam.height, 1);

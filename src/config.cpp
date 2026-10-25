@@ -32,6 +32,7 @@ const char* ACTION_NAMES[ACT_COUNT] = {
     "MOVE FORWARD", "MOVE BACK", "MOVE LEFT", "MOVE RIGHT",
     "JUMP", "SPRINT", "FLY UP", "FLY DOWN",
     "TOGGLE FLY", "ITEM CATALOG", "CLEAR SLOT", "ZOOM (HOLD)",
+    "SWITCH TOOL",
 };
 
 // config file keys for bindings (same order as Action)
@@ -39,6 +40,7 @@ const char* BIND_KEYS[ACT_COUNT] = {
     "bind_forward", "bind_back", "bind_left", "bind_right",
     "bind_jump", "bind_sprint", "bind_flyup", "bind_flydown",
     "bind_fly", "bind_catalog", "bind_clearslot", "bind_zoom",
+    "bind_tool",
 };
 
 // render quality presets (RP_LOW..RP_ULTRA): spp, denoise, temporal, burst, freeze
@@ -112,6 +114,7 @@ void setDefaults() {
     g_cfg.bind[ACT_CATALOG]   = XK_e;
     g_cfg.bind[ACT_CLEARSLOT] = XK_x;
     g_cfg.bind[ACT_ZOOM]      = XK_v;
+    g_cfg.bind[ACT_TOOL]      = XK_Tab;
 }
 
 void applyPair(const char* k, double v) {
@@ -222,7 +225,10 @@ void config_load() {
     if(g_cfg.maxFps<0)g_cfg.maxFps=0;
     g_cfg.vsync = g_cfg.vsync ? 1 : 0;
     if(g_cfg.maxFps>300)g_cfg.maxFps=300;
-    if(g_cfg.renderBackend<0||g_cfg.renderBackend>2)g_cfg.renderBackend=0;
+    // RT3 left the options UI (it crashed for players and OptiX covers the
+    // hardware path); it stays reachable for development through
+    // VOXELRT_BACKEND=rt3. Migrate stale selections to the DDA.
+    if(g_cfg.renderBackend<0||g_cfg.renderBackend>1)g_cfg.renderBackend=0;
     g_cfg.adaptiveRes = g_cfg.adaptiveRes ? 1 : 0;
 }
 
