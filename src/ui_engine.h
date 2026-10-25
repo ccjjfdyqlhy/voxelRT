@@ -94,6 +94,7 @@ void uiGameInit();
 void uiGameAnimStep();
 void uiGameDraw();
 void uiGameClick(int x, int y);
+void uiGameMouseUp(int x, int y);   // resolves an item drag
 bool uiGameCatalogOpen();        // the item catalog (E) is showing
 void uiGameReset();              // leaving the game for the menu
 // ui_main.cpp - the main menu and the startup title sequence

@@ -59,11 +59,14 @@ def write_meta(path, meta):
 
 # -------------------------------------------------------------- state.bin
 # Mirrors "struct WorldState" in src/savegame.h.  The C++ struct is written
-# raw, so the exact byte layout (including the trailing 2 pad bytes that
+# raw, so the exact byte layout (including the trailing pad bytes that
 # align the struct to 8) matters.
 # NOTE: struct.unpack expands "9B" into nine values, so every field
-# below maps to exactly one value.  The two hotbar arrays are regrouped in
-# read_state().
+# below maps to exactly one value.  The hotbar and backpack arrays are
+# regrouped in read_state().
+#
+# 'VWS5' appends the 36-slot backpack (invMat/invShape) to the 'VWS4'
+# layout.  VWS4 files still read, with the backpack defaulted to empty.
 _STATE_FIELDS = [
     ("playSeconds", "d"), ("dayTime", "d"),
     ("winCX", "q"), ("winCY", "q"), ("winCZ", "q"),
@@ -76,10 +79,18 @@ _STATE_FIELDS = [
     ("slotShape%d" % i, "B") for i in range(9)
 ] + [
     ("blockSize", "B"),
+] + [("invMat%d" % i, "B") for i in range(36)] + [
+    ("invShape%d" % i, "B") for i in range(36)
 ]
 _STATE_FMT = "<" + "".join(f for _, f in _STATE_FIELDS)
-STATE_STRUCT_SIZE = struct.calcsize(_STATE_FMT)          # 102
-STATE_SIZE = 4 + 104                                     # magic + padded struct
+STATE_STRUCT_SIZE = struct.calcsize(_STATE_FMT)          # 174
+STATE_SIZE = 4 + 176                                     # magic + padded struct
+
+# the 'VWS4' head: every field except the backpack
+_STATE4_FIELDS = _STATE_FIELDS[:-72]
+_STATE4_FMT = "<" + "".join(f for _, f in _STATE4_FIELDS)
+STATE4_STRUCT_SIZE = struct.calcsize(_STATE4_FMT)        # 102
+STATE4_SIZE = 4 + 104
 
 
 def read_state(path):
@@ -89,17 +100,27 @@ def read_state(path):
             data = f.read(STATE_SIZE)
     except OSError:
         return None
-    if len(data) < 4 + STATE_STRUCT_SIZE:
+    if len(data) < 4:
         return None
     magic = struct.unpack_from("<I", data, 0)[0]
-    if magic != C.STATE_MAGIC:
+    if magic == C.STATE_MAGIC:
+        fields, fmt = _STATE_FIELDS, _STATE_FMT
+    elif magic == C.STATE_MAGIC_LEGACY and len(data) >= STATE4_SIZE:
+        fields, fmt = _STATE4_FIELDS, _STATE4_FMT
+    else:
         return None
-    values = struct.unpack_from(_STATE_FMT, data, 4)
+    values = struct.unpack_from(fmt, data, 4)
     out = {}
-    for (name, _), value in zip(_STATE_FIELDS, values):
+    for (name, _), value in zip(fields, values):
         out[name] = value
     out["slotMat"] = [out.pop("slotMat%d" % i) for i in range(9)]
     out["slotShape"] = [out.pop("slotShape%d" % i) for i in range(9)]
+    if "invMat0" in out:
+        out["invMat"] = [out.pop("invMat%d" % i) for i in range(36)]
+        out["invShape"] = [out.pop("invShape%d" % i) for i in range(36)]
+    else:
+        out["invMat"] = [0] * 36    # a VWS4 save: the backpack is empty
+        out["invShape"] = [0] * 36
     return out
 
 
@@ -115,6 +136,14 @@ def write_state(path, state):
             idx = int(name[len("slotShape"):])
             shapes = list(state.get("slotShape") or [])
             value = shapes[idx] if idx < len(shapes) else 0
+        elif name.startswith("invMat"):
+            idx = int(name[len("invMat"):])
+            inv = list(state.get("invMat") or [])
+            value = inv[idx] if idx < len(inv) else 0
+        elif name.startswith("invShape"):
+            idx = int(name[len("invShape"):])
+            inv = list(state.get("invShape") or [])
+            value = inv[idx] if idx < len(inv) else 0
         else:
             value = state.get(name, 0)
         values.append(value)

@@ -126,6 +126,8 @@ def test_state_roundtrip():
             "slotMat": [1, 2, 3, 0, 0, 0, 0, 0, 0],
             "slotShape": [0, 0, 2, 0, 0, 0, 0, 0, 0],
             "blockSize": 2,
+            "invMat": [4] * 36,
+            "invShape": [2, 0] * 18,
         }
         codec.write_state(path, state)
         size = os.path.getsize(path)
@@ -136,7 +138,23 @@ def test_state_roundtrip():
         ok = ok and back["slotMat"] == [1, 2, 3, 0, 0, 0, 0, 0, 0]
         ok = ok and back["slotShape"] == [0, 0, 2, 0, 0, 0, 0, 0, 0]
         ok = ok and back["blockSize"] == 2 and back["selected"] == 4
+        ok = ok and back["invMat"] == [4] * 36
+        ok = ok and back["invShape"] == [2, 0] * 18
         check("codec: state.bin round-trip (size %d)" % size, ok)
+
+        # a legacy 'VWS4' file (the VWS5 head without the backpack) still
+        # reads: same hotbar, backpack defaulted to empty
+        with open(path, "rb") as f:
+            full = f.read()
+        legacy = (codec.struct.pack("<I", C.STATE_MAGIC_LEGACY) +
+                  full[4:4 + codec.STATE4_STRUCT_SIZE] + b"\x00" * 2)
+        with open(path, "wb") as f:
+            f.write(legacy)
+        back = codec.read_state(path)
+        ok = (back is not None and back["slotMat"] == [1, 2, 3, 0, 0, 0, 0, 0, 0]
+              and back["invMat"] == [0] * 36 and back["invShape"] == [0] * 36
+              and back["blockSize"] == 2)
+        check("codec: legacy VWS4 state reads with an empty backpack", ok)
 
 
 def test_merged_view(root, scene_name, exe):
