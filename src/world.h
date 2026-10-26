@@ -263,6 +263,9 @@ public:
     void windowChunkCoords(int slot, int& wx, int& wy, int& wz) const;
     int windowCellIndex(int x, int y, int z) const;
     const std::vector<int>& pendingMeshChunks() const { return m_pendingMesh; }
+    // Slots whose mesh inputs changed independently of their voxel upload state
+    // (e.g. a neighboring chunk face or a pool/LOD transition).
+    const std::vector<int>& forcedMeshChunks() const { return m_forcedMesh; }
     // one band rebuild, queued for the background builder
     struct FarJob {
         int index = 0;                 // which band
@@ -302,6 +305,7 @@ public:
         m_pendingChunks.clear();
         m_pendingSlots.clear();
         m_pendingMesh.clear();
+        m_forcedMesh.clear();
         m_spheresDirty = false;
     }
 
@@ -322,6 +326,7 @@ private:
     std::unordered_set<I64Key, I64Hash> m_loadedSets; // set files read already
     std::vector<int> m_dirtyChunks;
     std::vector<int> m_pendingMesh;
+    std::vector<int> m_forcedMesh;
     int      m_poolSlots = 0;         // host mirror size (slots)
     // per window slot: 1 = the fine sub-grids live in the pool (LOD0 ring),
     // 0 = the chunk renders from its meta proxies only

@@ -105,12 +105,19 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
     // stays valid when the render window slides: only the TLAS instance
     // transform (chunk abs position - window origin) needs to change.
     const int bx0 = wx * CHUNK, by0 = wy * CHUNK, bz0 = wz * CHUNK; // window-local
+    const uint8_t* chunkCells = &w.winLarge[(size_t)w.windowChunkIndex(wx,wy,wz)*CHUNK_CELLS];
+    auto materialAt = [&](int x, int y, int z) -> uint8_t {
+        const int lx=x-bx0,ly=y-by0,lz=z-bz0;
+        if ((unsigned)lx<CHUNK && (unsigned)ly<CHUNK && (unsigned)lz<CHUNK)
+            return chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
+        return largeAt(w,x,y,z);
+    };
 
     for (int lz = 0; lz < CHUNK; ++lz)
     for (int ly = 0; ly < CHUNK; ++ly)
     for (int lx = 0; lx < CHUNK; ++lx) {
         const int x = bx0 + lx, y = by0 + ly, z = bz0 + lz; // window-local
-        const uint8_t m = largeAt(w, x, y, z);
+        const uint8_t m = chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
         if (m == MAT_SUBDIV) {
             const int ci = w.windowCellIndex(x,y,z);
             const int slot = w.winSubdiv[ci];
@@ -123,7 +130,7 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
                 const int axis = f >> 1;
                 const int sign = (f & 1) ? 1 : -1;
                 const int nx = x + DIR[f][0], ny = y + DIR[f][1], nz = z + DIR[f][2];
-                const uint8_t nm = largeAt(w, nx, ny, nz);
+                const uint8_t nm = materialAt(nx, ny, nz);
                 if (nm == MAT_SUBDIV) {
                     // Subdivide this face into 8x8 patches so the interface
                     // with the neighbouring small blocks is watertight.
@@ -306,16 +313,68 @@ void meshBuildChunk(const World& w,int slot,ChunkMesh& out) {
     out.clear();if(!w.winMeta[slot].nonempty)return;
     int wx,wy,wz;w.windowChunkCoords(slot,wx,wy,wz);
     int bx=wx*CHUNK,by=wy*CHUNK,bz=wz*CHUNK;
+    const uint8_t* chunkCells=&w.winLarge[(size_t)slot*CHUNK_CELLS];
     int level=w.chunkLODLevel(slot),step=1<<level,n=CHUNK/step;
-    if(!level)meshBuildChunkDetailed(w,slot,out);
+    auto materialAt=[&](int x,int y,int z)->uint8_t {
+        if(level)return lodMaterial(w,x,y,z);
+        const int lx=x-bx,ly=y-by,lz=z-bz;
+        if((unsigned)lx<CHUNK&&(unsigned)ly<CHUNK&&(unsigned)lz<CHUNK)
+            return chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
+        return largeAt(w,x,y,z);
+    };
+    if(!level) {
+        // Procedural terrain contains many completely filled underground
+        // chunks. Once metadata proves a single material fills the chunk,
+        // avoid the 6*512-cell greedy scan: only the six boundary faces can
+        // be visible. MAT_SUBDIV is excluded because its fine contents and
+        // watertight interfaces require the detailed path.
+        const uint8_t uniform = w.winMeta[slot].uniform;
+        bool hasSubdiv = false;
+        if (uniform) {
+            for (int i = 0; i < CHUNK_CELLS; ++i)
+                if (chunkCells[i] == MAT_SUBDIV) { hasSubdiv = true; break; }
+        }
+        if (uniform && !hasSubdiv) {
+            // A neighbouring fine cell needs the detailed 8x8 patch path; a
+            // full quad here would cover that interface and change the
+            // watertight large/small-block boundary semantics.
+            bool subdivBoundary = false;
+            for (int axis = 0; axis < 3 && !subdivBoundary; ++axis)
+                for (int sign : {-1, 1}) {
+                    for (int v = 0; v < CHUNK && !subdivBoundary; ++v)
+                        for (int u = 0; u < CHUNK; ++u) {
+                            int x = bx, y = by, z = bz;
+                            if (axis == 0) { x += sign > 0 ? CHUNK : -1; y += v; z += u; }
+                            else if (axis == 1) { x += u; y += sign > 0 ? CHUNK : -1; z += v; }
+                            else { x += u; y += v; z += sign > 0 ? CHUNK : -1; }
+                            if (materialAt(x, y, z) == MAT_SUBDIV) {
+                                subdivBoundary = true; break;
+                            }
+                        }
+                }
+            if (!subdivBoundary) {
+                for (int axis = 0; axis < 3; ++axis)
+                    for (int sign : {-1, 1}) {
+                        const int nx = bx + (axis == 0 ? (sign > 0 ? CHUNK : -1) : 0);
+                        const int ny = by + (axis == 1 ? (sign > 0 ? CHUNK : -1) : 0);
+                        const int nz = bz + (axis == 2 ? (sign > 0 ? CHUNK : -1) : 0);
+                        if (visibleFace(uniform, materialAt(nx, ny, nz)))
+                            emitRectangle(out, axis, sign, sign > 0 ? CHUNK : 0,
+                                          0, 0, CHUNK, CHUNK, uniform);
+                    }
+                return;
+            }
+        }
+        meshBuildChunkDetailed(w,slot,out);
+    }
     for(int axis=0;axis<3;++axis)for(int sign:{-1,1})for(int slice=0;slice<n;++slice) {
         uint8_t mask[64]{};
         for(int v=0;v<n;++v)for(int u=0;u<n;++u) {
             int x=axis==0?slice:u,y=axis==1?slice:v,z=axis==0?u:axis==1?v:slice;
             x=x*step+bx;y=y*step+by;z=z*step+bz;
-            uint8_t m=level?lodMaterial(w,x,y,z):largeAt(w,x,y,z);
+            uint8_t m=materialAt(x,y,z);
             int nx=x+(axis==0?sign*step:0),ny=y+(axis==1?sign*step:0),nz=z+(axis==2?sign*step:0);
-            uint8_t neighbor=level?lodMaterial(w,nx,ny,nz):largeAt(w,nx,ny,nz);
+            uint8_t neighbor=materialAt(nx,ny,nz);
             if(!level && (m==MAT_SUBDIV||neighbor==MAT_SUBDIV))continue;
             // Keep complete coarse faces at a resolution transition. They may
             // overlap a finer surface but cannot expose a crack in the shell.

@@ -29,13 +29,13 @@ static float floorBelow(World& w, const float3& p) {
 }
 
 void ParticleSystem::spawn(float3 pos, float3 vel, float3 color, float size,
-                           float life, bool emissive) {
+                           float life, bool emissive, bool rainStreak) {
     int slot = -1;
     for (int i = 0; i < MAX_PARTICLES; ++i) {
         if (!m_p[i].active) { slot = i; break; }
     }
     if (slot < 0) return; // pool saturated: drop the particle
-    m_p[slot] = Particle{ pos, vel, color, size, life, 0.f, emissive, true };
+    m_p[slot] = Particle{ pos, vel, color, size, life, 0.f, emissive, rainStreak, true };
     if (slot >= m_used) m_used = slot + 1;
 }
 
@@ -56,7 +56,10 @@ void ParticleSystem::update(World& w, float dt) {
 
         // floor under the particle's CURRENT position (re-queried every frame
         // so a fragment rolling off a ledge keeps falling into the hole below)
-        float floorY = floorBelow(w, p.pos);
+        // Precipitation is visual-only and falls in open space; avoiding a
+        // full downward world raycast for every raindrop is both correct and
+        // substantially cheaper. Spawn logic already suppresses indoor rain.
+        float floorY = p.rainStreak ? -1e30f : floorBelow(w, p.pos);
 
         // substepped integration: fast debris must not tunnel through thin
         // blocks between one frame and the next

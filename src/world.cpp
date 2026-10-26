@@ -10,6 +10,13 @@
 // ------------------------------------------------------------------ helpers
 namespace {
 
+struct PrepareBreakdown {
+    bool enabled = false;
+    double ensureMs = 0.0, saveLoadMs = 0.0, generateMs = 0.0, buildMetaMs = 0.0;
+    uint64_t cacheHits = 0, cacheMisses = 0, saveLoads = 0, generated = 0, metaBuilds = 0;
+};
+static PrepareBreakdown g_prepareBreakdown;
+
 inline int64_t floorDiv(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
 }
@@ -98,7 +105,7 @@ void World::init() {
     m_preparedChunks.store(0,std::memory_order_relaxed);
     m_pendingGpuShift=f3(0,0,0);
     ringX = ringY = ringZ = 0;
-    m_dirtyChunks.clear(); m_pendingMesh.clear();
+    m_dirtyChunks.clear(); m_pendingMesh.clear(); m_forcedMesh.clear();
     // host GPU-mirror buffers are sized for the CURRENT window (they grow
     // with the render distance; the 128-chunk max is not pre-allocated)
     size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
@@ -149,7 +156,7 @@ void World::setWindowChunks(int c) {
     m_preparedChunks.store(0,std::memory_order_relaxed);
     m_pendingGpuShift=f3(0,0,0);
     ringX = ringY = ringZ = 0;
-    m_dirtyChunks.clear(); m_pendingMesh.clear();
+    m_dirtyChunks.clear(); m_pendingMesh.clear(); m_forcedMesh.clear();
 }
 
 // Resize the host side of the sub-grid pool (the device side reallocates
@@ -182,21 +189,44 @@ void World::insertChunk(int64_t cx, int64_t cy, int64_t cz,
 }
 
 Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
-    if (Chunk* c = findChunk(cx, cy, cz)) return c;
+    const auto begin = g_prepareBreakdown.enabled ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
+    if (Chunk* c = findChunk(cx, cy, cz)) {
+        if (g_prepareBreakdown.enabled) {
+            ++g_prepareBreakdown.cacheHits;
+            g_prepareBreakdown.ensureMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+        }
+        return c;
+    }
+    if (g_prepareBreakdown.enabled) ++g_prepareBreakdown.cacheMisses;
     int64_t sx = floorDiv(cx, SET_CHUNKS), sy = floorDiv(cy, SET_CHUNKS),
             sz = floorDiv(cz, SET_CHUNKS);
     I64Key set{sx, sy, sz};
     if (!m_loadedSets.count(set)) {
         // first access to this set: pull its save file into the cache (if any)
         m_loadedSets.insert(set);
+        const auto loadBegin = std::chrono::steady_clock::now();
         save_set_load_into(*this, sx, sy, sz);
-        if (Chunk* c = findChunk(cx, cy, cz)) return c;
+        if (g_prepareBreakdown.enabled) {
+            ++g_prepareBreakdown.saveLoads;
+            g_prepareBreakdown.saveLoadMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-loadBegin).count();
+        }
+        if (Chunk* c = findChunk(cx, cy, cz)) {
+            if (g_prepareBreakdown.enabled) g_prepareBreakdown.ensureMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
+            return c;
+        }
     }
     auto ch = std::make_unique<Chunk>();
+    const auto genBegin = std::chrono::steady_clock::now();
     terrainGenerateChunk(cx, cy, cz, *ch);
+    if (g_prepareBreakdown.enabled) {
+        ++g_prepareBreakdown.generated;
+        g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-genBegin).count();
+    }
     Chunk* p = ch.get();
     m_cache.emplace(I64Key{cx, cy, cz}, std::move(ch));
     touchedSets.insert(set); // explored -> persist on flush (linear growth)
+    if (g_prepareBreakdown.enabled) g_prepareBreakdown.ensureMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     return p;
 }
 
@@ -422,6 +452,7 @@ static void uniqueIndices(std::vector<int>& v) {
 void World::markDirty(int slot) {
     m_dirtyChunks.push_back(slot);
     m_pendingMesh.push_back(slot);
+    m_forcedMesh.push_back(slot);
     // the edit invalidates the chunk's cached stable light
     if ((size_t)slot * 8 + 8 <= winProbes.size()) {
         float4* p = &winProbes[(size_t)slot * 8];
@@ -435,8 +466,11 @@ void World::markDirty(int slot) {
     const int dirs[6][3]={{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
     for (auto& d:dirs) {
         int nx=x+d[0], ny=y+d[1], nz=z+d[2];
-        if ((unsigned)nx<(unsigned)winChunksX && (unsigned)ny<(unsigned)winChunksY && (unsigned)nz<(unsigned)winChunksZ)
-            m_pendingMesh.push_back(windowChunkIndex(nx,ny,nz));
+        if ((unsigned)nx<(unsigned)winChunksX && (unsigned)ny<(unsigned)winChunksY && (unsigned)nz<(unsigned)winChunksZ) {
+            const int neighbor = windowChunkIndex(nx,ny,nz);
+            m_pendingMesh.push_back(neighbor);
+            m_forcedMesh.push_back(neighbor);
+        }
     }
 }
 // Majority among occupied cells; small emissive/user details stay visible.
@@ -473,6 +507,8 @@ static uint8_t mediumMask(const uint8_t* sub) {
 // chunks, pool exhaustion) still need their proxy materials, read straight
 // from the cache instead of the window mirror
 void World::buildMeta(int slot, const Chunk* c) {
+    const auto metaBegin = g_prepareBreakdown.enabled ? std::chrono::steady_clock::now()
+                                                       : std::chrono::steady_clock::time_point{};
     ChunkMeta meta{}; const auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
     uint8_t materials[CHUNK_CELLS],occupied[CHUNK_CELLS];
     for(int i=0;i<CHUNK_CELLS;++i) {
@@ -488,7 +524,11 @@ void World::buildMeta(int slot, const Chunk* c) {
         }
         meta.nonempty |= occupied[i];
     }
-    if(!meta.nonempty){winMeta[slot]=meta;return;}
+    if(!meta.nonempty){
+        winMeta[slot]=meta;
+        if (g_prepareBreakdown.enabled) { ++g_prepareBreakdown.metaBuilds; g_prepareBreakdown.buildMetaMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-metaBegin).count(); }
+        return;
+    }
     meta.uniform=materials[0];
     for(int i=1;i<CHUNK_CELLS;++i) if(materials[i]!=meta.uniform) {meta.uniform=0;break;}
     meta.lod8=dominant(materials,CHUNK_CELLS); // the 8-unit LOD level
@@ -508,6 +548,7 @@ void World::buildMeta(int slot, const Chunk* c) {
         meta.lod4[(z*2+y)*2+x]=dominant(samples,64);
     }
     winMeta[slot]=meta;
+    if (g_prepareBreakdown.enabled) { ++g_prepareBreakdown.metaBuilds; g_prepareBreakdown.buildMetaMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-metaBegin).count(); }
 }
 // fine sub-grids of this chunk live in the pool? Chunks the renderer draws
 // from meta proxies only (beyond the LOD0 ring, widened by one chunk so no
@@ -547,6 +588,7 @@ void World::refreshLODPools() {
         }
         else freeSlotPool(slot);          // meta proxies stay valid (cache)
         m_pendingMesh.push_back(slot);
+        m_forcedMesh.push_back(slot);
     }
 }
 void World::rebuildWindowChunk(int slot) {
@@ -633,7 +675,7 @@ void World::rebuildWindow() {
     } else {
         ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
         std::fill(winSubdiv.begin(),winSubdiv.end(),-1);
-        m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();
+        m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();m_forcedMesh.clear();
         m_streamQueue.clear(); // a full rebuild fills everything synchronously
         for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
             rebuildWindowChunk(i);m_pendingMesh.push_back(i);
@@ -1003,21 +1045,34 @@ void World::resetProbes() {
     }
 }
 void World::syncGPU(bool stream) {
+    const bool reportSyncStats = std::getenv("VOXELRT_WORLD_SYNC_STATS") != nullptr;
+    auto syncClock = std::chrono::steady_clock::now();
+    double prepareMs=0, lodMs=0, streamMs=0, backendMs=0;
+    g_prepareBreakdown = PrepareBreakdown{};
+    g_prepareBreakdown.enabled = reportSyncStats;
+    auto markPhase = [](auto start) { return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(); };
     static World* active=nullptr;
     bool switched=active!=this;
-    if(switched){m_fullUpload=true;active=this;}
+    if(switched){m_fullUpload=true;m_spheresDirty=true;active=this;}
     if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() || m_spheresDirty || m_fullUpload || switched || (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
+    auto phaseStart=std::chrono::steady_clock::now();
     prepareWindow();
+    if(reportSyncStats)prepareMs=markPhase(phaseStart);
+    phaseStart=std::chrono::steady_clock::now();
     refreshLODPools(); // after the (re)pack: ring layout matches m_viewPosition
+    if(reportSyncStats)lodMs=markPhase(phaseStart);
     // slides stream in: entering chunks rebuild a frame slice at a time in
     // the game (stream), or all at once for tests/offline renderers
+    phaseStart=std::chrono::steady_clock::now();
     streamWindow(stream ? 10.f : 1e9f);
+    if(reportSyncStats)streamMs=markPhase(phaseStart);
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
                   m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
                   m_pendingGpuShift.x,m_pendingGpuShift.y,m_pendingGpuShift.z);
     m_pendingGpuShift=f3(0,0,0);
+    phaseStart=std::chrono::steady_clock::now();
     if(rt_backend()==RT_BACKEND_OPTIX) {
-        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);uniqueIndices(m_pendingMesh);}
+        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i){m_pendingMesh.push_back(i);m_forcedMesh.push_back(i);}uniqueIndices(m_pendingMesh);uniqueIndices(m_forcedMesh);}
         if(!rt_optix_sync(*this))return;
     } else {
         if(m_fullUpload) {
@@ -1031,9 +1086,10 @@ void World::syncGPU(bool stream) {
     if(rt_backend()==RT_BACKEND_RT3) {
         // the RT3 backend reads the voxel mirror on the device, so the plan
         // is made after the upload
-        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);uniqueIndices(m_pendingMesh);}
+        if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i){m_pendingMesh.push_back(i);m_forcedMesh.push_back(i);}uniqueIndices(m_pendingMesh);uniqueIndices(m_forcedMesh);}
         rt3_sync_world(*this);
     }
+    if(reportSyncStats)backendMs=markPhase(phaseStart);
     if(m_spheresDirty||m_fullUpload) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
     }
@@ -1071,6 +1127,11 @@ void World::syncGPU(bool stream) {
         } else rt_upload_far(nullptr,0,0.f);
     }
     updateFarLOD();
+    if(reportSyncStats)fprintf(stderr,"world_sync_stats prepare_ms=%.3f ensure_ms=%.3f save_load_ms=%.3f generate_ms=%.3f build_meta_ms=%.3f cache_hit=%llu cache_miss=%llu save_loads=%llu generated=%llu meta_builds=%llu lod_ms=%.3f stream_ms=%.3f backend_ms=%.3f total_ms=%.3f cache_chunks=%zu\n",
+        prepareMs,g_prepareBreakdown.ensureMs,g_prepareBreakdown.saveLoadMs,g_prepareBreakdown.generateMs,g_prepareBreakdown.buildMetaMs,
+        (unsigned long long)g_prepareBreakdown.cacheHits,(unsigned long long)g_prepareBreakdown.cacheMisses,
+        (unsigned long long)g_prepareBreakdown.saveLoads,(unsigned long long)g_prepareBreakdown.generated,
+        (unsigned long long)g_prepareBreakdown.metaBuilds,lodMs,streamMs,backendMs,markPhase(syncClock),m_cache.size());
 }
 
 namespace {

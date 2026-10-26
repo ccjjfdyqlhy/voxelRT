@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <vector>
 
 // ------------------------------------------------------------------ helpers
@@ -201,11 +202,39 @@ float terrainHeight(int64_t bx, int64_t bz) {
 // Shape blended by the flat-zone mask (the per-column unit used by the
 // chunk generator: one shape evaluation per column, reused for the slope).
 Shape blendedShape(int64_t bx, int64_t bz) {
+    // A window contains many vertical chunks for each X/Z column. Their
+    // heightfield shape is identical, but without memoization the costly
+    // fractal-noise stack was recomputed for every Y chunk. Keep a small,
+    // thread-local set-associative cache: bounded memory, no locking, and
+    // exact-coordinate tags make hash collisions correctness-neutral.
+    struct Entry { int64_t x=0, z=0; Shape shape{}; bool valid=false; };
+    constexpr size_t kWays = 4, kBuckets = 1u << 16;
+    // Keep the multi-megabyte memo table off the worker thread's static TLS
+    // image: terrain generation runs inside std::async workers whose stack/TLS
+    // mapping is bounded by the platform's default thread-stack allocation.
+    thread_local std::unique_ptr<Entry[]> cache;
+    if (!cache) cache = std::make_unique<Entry[]>(kWays * kBuckets);
+    const uint64_t h = ihash2(bx, bz);
+    Entry* bucket = &cache[(size_t)(h & (kBuckets - 1)) * kWays];
+    for (size_t way=0; way<kWays; ++way) {
+        Entry& e=bucket[way];
+        if (e.valid && e.x==bx && e.z==bz) return e.shape;
+    }
     float flat = flatMask(bx, bz);
-    Shape s = terrainShape(bx, bz);
-    if (flat >= 1.f) { s.h = 1.f; s.river = 0.f; return s; }
-    s.h = 1.f + (s.h - 1.f) * (1.f - flat);
-    s.river *= (1.f - flat);
+    // Inside the fully flattened spawn area, terrainShape()'s noise stack
+    // cannot affect height or river output. Preserve the same effective
+    // Shape values while avoiding that expensive evaluation.
+    Shape s;
+    if (flat >= 1.f) s = Shape{1.f, 0.f, 0.f};
+    else {
+        s = terrainShape(bx, bz);
+        s.h = 1.f + (s.h - 1.f) * (1.f - flat);
+        s.river *= (1.f - flat);
+    }
+    // Deterministic replacement among the four ways; collisions only cost a
+    // recomputation and cannot return another column's shape.
+    Entry& victim=bucket[(h >> 32) & (kWays - 1)];
+    victim.x=bx; victim.z=bz; victim.shape=s; victim.valid=true;
     return s;
 }
 
@@ -811,8 +840,23 @@ struct SkyCol {
     int treeH;
 };
 
-// 2D column profile of the sky layer (about one overworld column's cost)
+// 2D column profile of the sky layer (about one overworld column's cost).
+// A window contains many vertical chunks over the same X/Z footprint; cache
+// these deterministic profiles across those chunks rather than repeating
+// the full warped multi-octave noise evaluation for every Y slice.
 SkyCol skyProfile(int64_t bx, int64_t bz) {
+    struct Entry { int64_t x=0, z=0; SkyCol profile{}; bool valid=false; };
+    constexpr size_t kWays = 4, kBuckets = 1u << 16;
+    // Keep the multi-megabyte cache off worker-thread TLS/stack storage.
+    thread_local std::unique_ptr<Entry[]> cache;
+    if (!cache) cache = std::make_unique<Entry[]>(kWays * kBuckets);
+    const uint64_t h = ihash2(bx, bz);
+    Entry* bucket = &cache[(size_t)(h & (kBuckets - 1)) * kWays];
+    for (size_t way=0; way<kWays; ++way) {
+        const Entry& e = bucket[way];
+        if (e.valid && e.x == bx && e.z == bz) return e.profile;
+    }
+
     SkyCol sc{};
     sc.a.top = sc.a.bot = sc.b.top = sc.b.bot = sc.c.top = sc.c.bot = 0;
     sc.slabTop = 0.f;
@@ -868,6 +912,8 @@ SkyCol skyProfile(int64_t bx, int64_t bz) {
     sc.tree = roll < 0.020f;
     sc.treeB = roll > 0.985f;
     sc.treeH = 4 + (int)(hashf2(bx * 5 + 3, bz * 9 + 1) * 2.99f);
+    Entry& victim = bucket[(h >> 32) & (kWays - 1)];
+    victim.x = bx; victim.z = bz; victim.profile = sc; victim.valid = true;
     return sc;
 }
 
@@ -997,14 +1043,39 @@ void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
 void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     if (cy >= SKY_CHUNK) { generateSkyChunk(cx, cy, cz, ch); return; }
     const int64_t c0x = cx * CHUNK, c0y = cy * CHUNK, c0z = cz * CHUNK;
+    // The natural heightfield is clamped to h <= 120, so topSolid <= 119.
+    // The tallest tree plan has an 11-block trunk and its canopy is bounded
+    // by the generator's +2-block tree envelope (see the y1 reach test below),
+    // making Y >= 134 empty. Chunk 17 starts at Y=136. At the bottom, chunks
+    // ending at GEN_MIN_Y are also empty because generated Y is inclusive.
+    // Avoid evaluating the full 2D/3D terrain noise for these guaranteed-empty
+    // vertical bands; sky chunks are handled by the separate path above.
+    if (cy <= -17 || (cy >= 17 && cy < SKY_CHUNK)) return;
 
-    // shape ring: the 8x8 columns plus a 1-wide border (one shape evaluation
-    // per column, reused for the slope), blended by the flat-zone mask
+    // Keep the hot surface pass on a compact direct-index ring. Tree anchors
+    // need samples out to +/-5 columns; cache those lazily so surviving tree
+    // candidates reuse overlapping heightfield evaluations instead of
+    // recomputing center + four slope probes independently.
+    constexpr int TREE_MARGIN = 3;
+    constexpr int SHAPE_ORIGIN = TREE_MARGIN + 2;
+    constexpr int SHAPE_SIDE = CHUNK + 2 * SHAPE_ORIGIN;
     constexpr int R = CHUNK + 2;
     Shape rs[R][R];
     for (int ix = 0; ix < R; ++ix)
         for (int iz = 0; iz < R; ++iz)
             rs[ix][iz] = blendedShape(c0x + ix - 1, c0z + iz - 1);
+    Shape treeShapeCache[SHAPE_SIDE][SHAPE_SIDE];
+    bool treeShapeReady[SHAPE_SIDE][SHAPE_SIDE]{};
+    auto treeShapeAt = [&](int lx, int lz) -> const Shape& {
+        if (lx >= -1 && lx <= CHUNK && lz >= -1 && lz <= CHUNK)
+            return rs[lx + 1][lz + 1];
+        const int ix = lx + SHAPE_ORIGIN, iz = lz + SHAPE_ORIGIN;
+        if (!treeShapeReady[ix][iz]) {
+            treeShapeCache[ix][iz] = blendedShape(c0x + lx, c0z + lz);
+            treeShapeReady[ix][iz] = true;
+        }
+        return treeShapeCache[ix][iz];
+    };
 
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
@@ -1148,7 +1219,6 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     // anchors in a margin around itself and stamps only the blocks that
     // land inside it. Trees root up to MAX_TREE_H below the chunk's top and
     // can reach into it from the neighbouring chunks.
-    constexpr int TREE_MARGIN = 3;
     constexpr int MAX_TREE_H = 11;
     for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
         for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz) {
@@ -1158,7 +1228,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
             // cheap pre-filter: no biome's cumulative tree density exceeds it
             if (roll >= 0.12f) continue;
 
-            Shape s = blendedShape(ax, az);
+            const Shape& s = treeShapeAt(lx, lz);
             int topSolid = (int)floorf(s.h) - 1;
             if ((int)floorf(s.h) <= SEA_LEVEL) continue;   // dry land only
             Climate c = climateAt(ax, az, s.h);
@@ -1167,10 +1237,10 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
             if (t.species == TREE_NONE) continue;
 
             // no trees on cliffs: the roots would dangle
-            float hN = blendedShape(ax + 2, az).h;
-            float hS = blendedShape(ax - 2, az).h;
-            float hE = blendedShape(ax, az + 2).h;
-            float hW = blendedShape(ax, az - 2).h;
+            float hN = treeShapeAt(lx + 2, lz).h;
+            float hS = treeShapeAt(lx - 2, lz).h;
+            float hE = treeShapeAt(lx, lz + 2).h;
+            float hW = treeShapeAt(lx, lz - 2).h;
             float slope = fmaxf(fmaxf(fabsf(s.h - hN), fabsf(s.h - hS)),
                                 fmaxf(fabsf(s.h - hE), fabsf(s.h - hW)));
             if (slope > 1.2f) continue;

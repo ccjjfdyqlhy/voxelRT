@@ -65,6 +65,56 @@ static void renderComparison(CamParams c) {
     printf("image reference comparison: mean_abs=%.6f max=%d\n",error/ref.size(),maxError);
     require(error/ref.size()<.35,"accelerated image regression");
 }
+static double imageDifference(CamParams a,CamParams b) {
+    a.reference=0;b.reference=0;a.reproject=b.reproject=0;
+    a.denoise=b.denoise=0;a.blend=b.blend=1;
+    a.resetHistory=b.resetHistory=1;
+    rt_render(a);std::vector<unsigned char> first(rt_pixels(),rt_pixels()+a.width*a.height*4);
+    rt_render(b);double sum=0;
+    for(size_t i=0;i<first.size();++i)sum+=abs((int)first[i]-(int)rt_pixels()[i]);
+    return sum/first.size();
+}
+static void atmosphereRegression() {
+    auto clear=camera();
+    clear.pos=f3(32,60,50);clear.fwd=f3(0,1,0);clear.right=f3(1,0,0);clear.up=f3(0,0,-1);
+    clear.tanHalfFov=.45f;clear.gi=0;clear.cloudQuality=0;clear.fogDensity=0;
+    auto cloudy=clear;cloudy.cloudQuality=2;
+    const double cloudDelta=imageDifference(clear,cloudy);
+    printf("atmosphere cloud image delta mean_abs=%.4f\n",cloudDelta);
+    require(cloudDelta>0.5,"volumetric clouds must visibly affect sky pixels");
+    auto horizon=clear;horizon.fwd=norm3(f3(1.f,0.16f,0.f));
+    horizon.right=norm3(cross3(horizon.fwd,f3(0,1,0)));
+    horizon.up=norm3(cross3(horizon.right,horizon.fwd));
+    auto horizonCloudy=horizon;horizonCloudy.cloudQuality=2;
+    const double horizonCloudDelta=imageDifference(horizon,horizonCloudy);
+    printf("horizon cloud image delta mean_abs=%.4f\n",horizonCloudDelta);
+    require(horizonCloudDelta>0.5,"volumetric clouds must remain visible on shallow sky rays");
+    // A weather transition must invalidate the cached cloud map, not leave the
+    // previous weather visible. Compare two cached weather states directly.
+    auto cached=clear;cached.cloudQuality=2;cached.cloudCache=1;cached.cloudTowers=0;
+    cached.resetHistory=1;rt_render(cached);
+    std::vector<unsigned char> firstWeather(rt_pixels(),rt_pixels()+cached.width*cached.height*4);
+    cached.cloudTowers=1;cached.resetHistory=1;rt_render(cached);
+    double cacheWeatherDelta=0;
+    for(size_t i=0;i<firstWeather.size();++i)
+        cacheWeatherDelta+=abs((int)firstWeather[i]-(int)rt_pixels()[i]);
+    cacheWeatherDelta/=firstWeather.size();
+    printf("cloud cache weather delta mean_abs=%.4f\n",cacheWeatherDelta);
+    require(cacheWeatherDelta>0.5,"cloud cache must refresh when cloud tower weather changes");
+    auto foggy=clear;foggy.fogDensity=.01f;
+    const double fogDelta=imageDifference(clear,foggy);
+    printf("atmosphere fog image delta mean_abs=%.4f\n",fogDelta);
+    require(fogDelta>0.5,"aerial fog must visibly affect primary-ray pixels");
+    // The in-scattered sun term must respond to the sun direction/intensity,
+    // not merely tint every fogged ray with a fixed horizon colour. Looking
+    // through the same fog toward the sky at day and night makes this a
+    // deterministic regression for the volumetric-light contribution.
+    auto fogDay=foggy; fogDay.dayTime=210.f;
+    auto fogNight=foggy; fogNight.dayTime=510.f;
+    const double fogLightDelta=imageDifference(fogDay,fogNight);
+    printf("volumetric light day-night image delta mean_abs=%.4f\n",fogLightDelta);
+    require(fogLightDelta>0.5,"volumetric fog light must respond to daylight");
+}
 static double benchmark(CamParams c,int frames) {
     for(int i=0;i<12;++i){++c.frame;rt_render(c);}std::vector<double> t;
     for(int i=0;i<frames;++i){++c.frame;auto start=std::chrono::steady_clock::now();rt_render(c);t.push_back(std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());}
@@ -104,21 +154,70 @@ int main(int argc,char** argv) {
         }
         rt_set_trace_dist(128);World w;emptyWorld(w);scene(w);w.syncGPU();
         require(w.lastUploadedChunks()==512 || optix,"initial upload size");
+        auto checkOptixCounts=[&](unsigned expectedSlots) {
+            unsigned initialized=0, nonEmpty=0, instances=0; unsigned long long triangles=0;
+            require(rt_optix_debug_counts(&initialized,&nonEmpty,&triangles,&instances),"OptiX debug counts");
+            require(initialized==expectedSlots,"every window slot has an OptiX mesh state");
+            if(instances!=nonEmpty+(w.winSpheres.empty()?0u:1u))fprintf(stderr,"OptiX counts initialized=%u chunks=%u instances=%u spheres=%zu\n",initialized,nonEmpty,instances,w.winSpheres.size());
+            require(instances==nonEmpty+(w.winSpheres.empty()?0u:1u),"TLAS instance count matches non-empty chunk/sphere GASes");
+            return triangles;
+        };
+        unsigned long long initialOptixTriangles=0;
+        if(optix) initialOptixTriangles=checkOptixCounts((unsigned)(w.winChunksX*w.winChunksY*w.winChunksZ));
         int slot=w.windowChunkIndex(20/8,12/8,34/8);
         int cell=(((34&7)>>1)*4+((12&7)>>1))*4+((20&7)>>1);
         require(w.winMeta[slot].lod2[cell]==MAT_EMPTY && (w.winMeta[slot].occupied2&(uint64_t(1)<<cell)),
                 "sparse plants are culled only by coarse LOD, never fine occupancy");
         if(!optix){compareRays(w);renderComparison(camera());}
-        else {rt_render(camera());require(rt_pixels()[3]==255,"OptiX full path render");}
+        else {
+            auto switchCam=camera(); switchCam.resetHistory=1; switchCam.spp=8;
+            auto meanImageError=[](const std::vector<unsigned char>& a,const unsigned char* b) {
+                double e=0; for(size_t p=0;p<a.size();++p)e+=abs((int)a[p]-(int)b[p]);
+                return e/a.size();
+            };
+            rt_render(switchCam); require(rt_pixels()[3]==255,"OptiX full path render");
+            std::vector<unsigned char> firstScene(rt_pixels(),rt_pixels()+160*90*4);
+            // A full mirror/world switch must remove every old BLAS, including
+            // chunks whose replacement is empty, and switching back must
+            // restore the original OptiX image exactly.
+            World emptyScene; emptyWorld(emptyScene); emptyScene.syncGPU();
+            rt_render(switchCam);
+            require(meanImageError(firstScene,rt_pixels())>1.0,
+                    "OptiX world switch must remove the previous scene geometry");
+            w.syncGPU(); rt_render(switchCam);
+            require(meanImageError(firstScene,rt_pixels())<2.5,
+                    "OptiX world switch back must restore the scene image");
+        }
+        atmosphereRegression();
         for(int z=0;z<4;++z)for(int y=0;y<4;++y)for(int x=0;x<4;++x)
             w.setSmallAbs(40*8+x,22*8+y,32*8+z,MAT_LIGHT);
         w.prepareWindow();require(w.pendingChunks().size()==1,"64 edits must repack one chunk");w.syncGPU();
         if(!optix)require(w.lastUploadedChunks()==1,"edit uploads must be deduplicated");
+        if(optix)require(checkOptixCounts((unsigned)(w.winChunksX*w.winChunksY*w.winChunksZ))>initialOptixTriangles,
+                         "edited voxel rebuilds its OptiX BLAS and updates TLAS");
+        std::vector<unsigned char> beforeSlide;
+        CamParams slideCam=camera(); slideCam.spp=8; slideCam.resetHistory=1;
+        if(optix) {
+            rt_render(slideCam);
+            beforeSlide.assign(rt_pixels(),rt_pixels()+slideCam.width*slideCam.height*4);
+        }
         w.winCX+=1;w.windowDirty=true;w.syncGPU();
         // the stream slide uploads the entering slab twice: once cleared (so
         // the stale mirror never renders at the new position), once rebuilt
         if(!optix){require(w.lastUploadedChunks()==128,"one-chunk slide must only touch the entering slab (cleared + rebuilt)");compareRays(w);}
         w.winCY-=1;w.winCZ-=2;w.windowDirty=true;w.syncGPU();
+        if(optix) {
+            checkOptixCounts((unsigned)(w.winChunksX*w.winChunksY*w.winChunksZ));
+            // Keep the camera at the same absolute world position while the
+            // local window origin moves by (+1,-1,-2) chunks.
+            slideCam.pos=slideCam.pos+f3(-8,8,16); slideCam.resetHistory=1;
+            rt_render(slideCam);
+            double slideError=0;
+            for(size_t p=0;p<beforeSlide.size();++p)
+                slideError+=abs((int)beforeSlide[p]-(int)rt_pixels()[p]);
+            slideError/=beforeSlide.size();
+            require(slideError<2.5,"OptiX render remains equivalent at the same absolute camera after a multi-axis window slide");
+        }
         if(!optix)compareRays(w);
         rt_render(camera());
         // Dirty spheres must reach OptiX as well as the DDA BVH.

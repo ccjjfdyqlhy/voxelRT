@@ -997,8 +997,10 @@ void updateCloudCache(DevCtx& d,const CamParams& c) {
         d.cloudMapW=width;d.cloudMapH=height;d.cloudValid=false;
     }
     bool changed=!d.cloudValid||c.resetHistory||len3(c.pos-d.cloudCam.pos)>.05f||
-        c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||c.rngSeed!=d.cloudCam.rngSeed||
-        fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||c.frame%4==0;
+        c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||
+        c.cloudTowers!=d.cloudCam.cloudTowers||c.overcast!=d.cloudCam.overcast||
+        c.rngSeed!=d.cloudCam.rngSeed||fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||
+        c.frame%4==0;
     if(changed){dim3 block(16,8),grid((width+15)/16,(height+7)/8);
         cloudCacheKernel<<<grid,block,0,d.stream>>>(c,d.cloudMap,width,height);d.cloudCam=c;d.cloudValid=true;}
 }

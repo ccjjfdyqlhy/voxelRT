@@ -1984,7 +1984,7 @@ void weatherPrecip(float dt) {
         else
             g_particles.spawn(f3(x, y, z),
                               f3(windX, -17.f, windZ),
-                              f3(0.45f, 0.55f, 0.72f), 0.045f, 1.1f, false);
+                              f3(0.88f, 0.92f, 0.97f), 0.045f, 1.1f, false, true);
     }
 }
 
@@ -2638,7 +2638,7 @@ static void drawParticles(const CamParams& cam) {
     // SRC_ALPHA/ONE_MINUS_SRC_ALPHA). Leaving our temporary additive/disabled
     // state behind made overlays opaque-black and fonts render as white blocks.
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT |
-                 GL_CURRENT_BIT);
+                 GL_CURRENT_BIT | GL_LINE_BIT);
     glDisable(GL_TEXTURE_2D);
     // the scene depth was already blitted by blitSceneDepth this frame
     glEnable(GL_DEPTH_TEST);
@@ -2648,11 +2648,26 @@ static void drawParticles(const CamParams& cam) {
     glDepthFunc(GL_LESS);
 
     const ParticleLight L = particleLight(g_dayTime);
-    // opaque pass (per-particle sun shadow: raycast toward the sun)
+    // Rain is rendered as pale, fine, alpha-blended streaks rather than
+    // opaque cubes. Motion determines the short silk-like tail.
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glLineWidth(1.15f);
+    glBegin(GL_LINES);
+    for (int k = 0; k < cnt; ++k) {
+        const Particle& pt = p[idx[k]];
+        if (!pt.rainStreak) continue;
+        float3 tail = pt.pos - pt.vel * 0.022f;
+        glColor4f(pt.color.x, pt.color.y, pt.color.z, 0.62f);
+        glVertex3f(pt.pos.x, pt.pos.y, pt.pos.z);
+        glVertex3f(tail.x, tail.y, tail.z);
+    }
+    glEnd();
+    // opaque debris pass (per-particle sun shadow: raycast toward the sun)
     glDisable(GL_BLEND);
     for (int k = 0; k < cnt; ++k) {
         const Particle& pt = p[idx[k]];
-        if (pt.emissive) continue;
+        if (pt.emissive || pt.rainStreak) continue;
         float shadow = 1.f;
         if (L.sunI > 0.02f) {
             Pick pk;
@@ -2666,7 +2681,7 @@ static void drawParticles(const CamParams& cam) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     for (int k = 0; k < cnt; ++k) {
         const Particle& pt = p[idx[k]];
-        if (!pt.emissive) continue;
+        if (!pt.emissive || pt.rainStreak) continue;
         drawParticleCube(pt, fmin3(pt.color * 1.35f, f3(1, 1, 1)), L, 1.f, false);
     }
     glPopAttrib(); // restores blend enable/func + depth/texture/current state
