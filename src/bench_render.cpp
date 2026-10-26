@@ -21,9 +21,9 @@ static void ppm(const char* path,const unsigned char* p,int w,int h) {
 }
 int main(int argc,char** argv) {
     int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0,farRadius=96;
-    const char* workload="demo";const char* image=nullptr;float dayTime=210.f;
+    const char* workload="demo";const char* image=nullptr;float dayTime=210.f,fog=0.f;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm --far-radius CHUNKS");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm --fog DENSITY --far-radius CHUNKS");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
@@ -32,7 +32,7 @@ int main(int argc,char** argv) {
         else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
         else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--rt3"))rt3=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
         else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
-        else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--far-radius"))farRadius=atoi(v);else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
+        else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--far-radius"))farRadius=atoi(v);else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else if(!strcmp(key,"--fog"))fog=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
     }
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
     materials_load();   // keep the benchmark on the game's table
@@ -41,7 +41,7 @@ int main(int argc,char** argv) {
     World w;w.init();w.setWindowChunks(!strcmp(workload,"far")?16:48);
     CamParams c{};c.pos=f3(64,9,88);float3 target=f3(52,1,40);
     c.width=width;c.height=height;c.aspect=float(width)/height;c.tanHalfFov=tanf(.61086524f);
-    c.exposure=1.15f;c.contrast=1.2f;c.dayTime=dayTime;c.blend=1;c.frame=1;c.rngSeed=123;
+    c.exposure=1.15f;c.contrast=1.2f;c.dayTime=dayTime;c.blend=1;c.frame=1;c.rngSeed=123;c.fogDensity=fog;
     c.spp=spp;c.bounces=6;c.gi=gi;c.cloudQuality=2;c.cloudCache=cache;c.reproject=history;c.reference=reference;
     if(!strcmp(workload,"demo")||!strcmp(workload,"sky")) {
         w.buildDemo();if(!strcmp(workload,"sky"))target=f3(64,70,87);
@@ -162,7 +162,7 @@ int main(int argc,char** argv) {
     for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
     for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
     std::sort(times.begin(),times.end());double sum=0;for(auto ms:times)sum+=ms;
-    printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d cache=%d history=%d lod=%d reference=%d median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":(rt_backend()==RT_BACKEND_RT3?"rt3":"dda"),rt_gpu_mode(),width,height,spp,gi,cache,history,lod,reference,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
+    printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d cache=%d history=%d lod=%d reference=%d fog=%.5f median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":(rt_backend()==RT_BACKEND_RT3?"rt3":"dda"),rt_gpu_mode(),width,height,spp,gi,cache,history,lod,reference,fog,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
     if(rt_backend()==RT_BACKEND_RT3) {
         const Rt3Stats& st=rt3_stats();
         printf("rt3_cells=%d rt3_clusters=%d rt3_tris=%d rt3_verts=%d rt3_rebuilt=%d "

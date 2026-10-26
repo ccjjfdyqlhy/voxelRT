@@ -834,6 +834,10 @@ __device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
                                 (1.f - nhShade) *
                                 clampf((cp.density - 0.8f) * 0.85f, 0.f, 1.f));
         lighting = lighting * baseDark;
+        // Wet/overcast decks have much weaker ambient and direct illumination
+        // in the reference atmosphere model; without this weather attenuation
+        // the thicker rain clouds tone-map to nearly white even in storms.
+        lighting = lighting * (1.f - 0.85f * s.overcast);
         float powder = (1.f - expf(-den * 2.4f)) * 0.7f;
         powder /= (1.f - powder);
         float sigmaT = den * stepLen * 1.8f;
@@ -850,7 +854,12 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
                             float windSpeed, float* transmittance=nullptr,
                             float towers=0.f) {
     float3 L; float T;
-    cloudSegment(s, ro, rd, 350.f, seed, density, windSpeed, towers, L, T);
+    // The game camera commonly looks close to the horizon. A short 350-unit
+    // sky march made the absolute-altitude cloud deck disappear for shallow
+    // rays (the intersection was simply beyond the cap), even though the
+    // same clouds were visible when looking straight up. Keep the fixed
+    // sample count but extend the cap so the deck is present across the sky.
+    cloudSegment(s, ro, rd, 1200.f, seed, density, windSpeed, towers, L, T);
     if (transmittance) *transmittance = T;
     return base * T + L;
 }
@@ -1121,6 +1130,60 @@ struct RenderOpts {
     float  pixAngle;
 };
 
+// Integrate weather haze along the primary camera ray. Height falloff keeps
+// fog local to the inhabited atmosphere; a few sun-visibility samples provide
+// directional in-scattering (visible light shafts) without tracing a full
+// secondary volume at every pixel.
+__device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
+                                   const Ray& ray, float distance,
+                                   float density, uint32_t& seed,
+                                   float3& scatter, float& transmittance) {
+    scatter = f3(0, 0, 0);
+    transmittance = 1.f;
+    if (density <= 1e-5f || distance <= 0.f) return;
+    const int steps = 4;
+    const float dt = distance / (float)steps;
+    const float jitter = rnd(seed);
+    const float cosTheta = clampf(dot3(ray.d, sky.sunDir), -1.f, 1.f);
+    const float g = 0.62f;
+    const float denom = fmaxf(1.f + g*g - 2.f*g*cosTheta, 0.04f);
+    // Forward Mie scattering is the visible volumetric-light/shaft term.
+    // Keep a small floor so shaded fog remains readable under an overcast sky.
+    const float phase = 0.16f * (1.f - g*g) / (denom * sqrtf(denom));
+    const float3 ambient = lerp3(f3(0.10f, 0.13f, 0.19f),
+                                 f3(0.52f, 0.60f, 0.70f), sky.daylight) *
+                           (1.f - sky.overcast * 0.25f);
+    bool sunVisible = true;
+    // One representative sun-visibility query per primary ray. Repeating a
+    // voxel/OptiX traversal at multiple fog samples doubled the dense-weather
+    // render cost while the low-resolution path sample was noisy anyway.
+    // Reuse this coherent visibility for all four short integration steps;
+    // temporal accumulation smooths the small depth approximation.
+    if (density > 0.001f) {
+        float3 samplePos = ray.o + ray.d * ((1.5f + jitter) * dt);
+        float3 shadowOrigin = samplePos + sky.sunDir * 0.08f;
+        Hit sunHit;
+        sunVisible = !traceScene(w, Ray{shadowOrigin, sky.sunDir}, sunHit, 96.f);
+    }
+    for (int i = 0; i < steps; ++i) {
+        float t = ((float)i + jitter) * dt;
+        float3 p = ray.o + ray.d * t;
+        float altitude = fmaxf(0.f, p.y + sky.originY);
+        float heightFalloff = expf(-altitude * (1.f / 180.f));
+        float sigma = density * heightFalloff;
+        float segmentT = expf(-sigma * dt);
+        float3 lighting = ambient;
+        if (density > 0.001f && sunVisible) {
+            const float shaft = sky.sunI * phase *
+                                (0.62f + 0.28f * (1.f - sky.overcast));
+            lighting += sky.sunCol * shaft;
+        }
+        scatter += transmittance * lighting * (1.f - segmentT);
+        transmittance *= segmentT;
+        if (transmittance < 0.05f) break;
+    }
+}
+
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const SkyParams& sky, const RenderOpts& opts,
                             const WaterParams& wp,
@@ -1186,15 +1249,11 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             }
             // aerial fog on the primary ray: distance to where the ray
             // leaves the budget (= how far the sky sample is)
-            if (first && opts.fogDensity > 1e-5f && !inWater) {
-                float dist = fmaxf(pathLimit, 1.f);
-                float f = 1.f - expf(-dist * opts.fogDensity);
-                float day = sky.daylight;
-                float3 fogCol = lerp3(f3(0.06f, 0.08f, 0.13f),
-                                      f3(0.74f, 0.79f, 0.86f), day) *
-                                (1.f - sky.overcast * 0.35f) +
-                                sky.sunCol * (sky.sunI * 0.05f);
-                env = lerp3(env, fogCol, f);
+            if (first && !inWater) {
+                float3 fogScatter; float fogT;
+                integrateAerialFog(w, sky, ray, fmaxf(pathLimit, 1.f),
+                                   opts.fogDensity, seed, fogScatter, fogT);
+                env = env * fogT + fogScatter;
             }
             L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
@@ -1232,18 +1291,13 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             oAlbedo = albedoFor(w, m, hit.uv);
             // aerial fog: blend the primary hit into the horizon colour by
             // distance (bounces keep their T; fog is a view effect)
-            if (opts.fogDensity > 1e-5f && !inWater &&
-                !(b == 0 && kind == MK_DIELECTRIC && m == MAT_WATER)) {
-                float f = 1.f - expf(-hit.t * opts.fogDensity);
-                float day = sky.daylight;
-                float3 fogCol = lerp3(f3(0.06f, 0.08f, 0.13f),
-                                      f3(0.74f, 0.79f, 0.86f), day) *
-                                (1.f - sky.overcast * 0.35f) +
-                                sky.sunCol * (sky.sunI * 0.05f);
-                // attenuate everything the surface contributes and add the
-                // fog in-scatter: L = surface*(1-f) + fogCol*f
-                L += fogCol * f;
-                T = T * (1.f - f);
+            if (b == 0 && !inWater &&
+                !(kind == MK_DIELECTRIC && m == MAT_WATER)) {
+                float3 fogScatter; float fogT;
+                integrateAerialFog(w, sky, ray, hit.t, opts.fogDensity,
+                                   seed, fogScatter, fogT);
+                L += T * fogScatter;
+                T *= fogT;
             }
         }
         if (kind == MK_EMISSIVE) {

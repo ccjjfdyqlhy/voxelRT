@@ -28,6 +28,7 @@
 #include <vector>
 #include <unistd.h>
 #include <limits.h>
+#include <chrono>
 
 namespace {
 
@@ -47,6 +48,7 @@ namespace {
 
 // ------------------------------------------------------------------ state
 bool                g_ok = false;
+cudaEvent_t         g_buildReady = nullptr; // default-stream AS/SBT/TLAS completion for render streams
 OptixDeviceContext  g_ctx = nullptr;
 OptixModule         g_module = nullptr;
 OptixPipeline       g_pipeline = nullptr;
@@ -91,6 +93,7 @@ using VoxelSbtRecord = SbtRecord<VoxelRecord>;
 struct ChunkAS {
     OptixTraversableHandle gas = {};
     CUdeviceptr storage = 0;
+    CUdeviceptr dataStorage = 0; // packed mesh arrays, uploaded/freed as one allocation
     CUdeviceptr verts = 0, uv = 0, idx = 0, mat = 0, normal = 0;
     unsigned triCount = 0, vertCount = 0;
     bool valid = false;
@@ -122,6 +125,38 @@ unsigned    g_hitRecordCount = 0;
 // AS build scratch
 CUdeviceptr g_dTemp = 0;
 size_t      g_tempCap = 0;
+cudaStream_t g_meshCopyStream = nullptr;
+struct MeshStagingSlot { void* host=nullptr; size_t capacity=0; cudaEvent_t done=nullptr; };
+MeshStagingSlot g_meshStaging[2];
+unsigned g_meshStagingIndex = 0;
+CUdeviceptr g_compactSizeTable = 0;
+size_t g_compactSizeTableCap = 0;
+struct PendingCompaction { ChunkAS* chunk; CUdeviceptr original; size_t originalBytes; size_t sizeIndex; };
+std::vector<PendingCompaction> g_pendingCompactions;
+
+bool ensureMeshStaging(MeshStagingSlot& slot, size_t bytes) {
+    if (!slot.done) CUDA_CHECK(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming));
+    if (bytes <= slot.capacity && slot.host) return true;
+    if (slot.host) {
+        CUDA_CHECK(cudaEventSynchronize(slot.done));
+        CUDA_CHECK(cudaFreeHost(slot.host));
+        slot.host=nullptr; slot.capacity=0;
+    }
+    CUDA_CHECK(cudaHostAlloc(&slot.host, bytes, cudaHostAllocDefault));
+    slot.capacity=bytes;
+    return true;
+}
+
+struct OptixSyncStats {
+    double meshMs=0, uploadMs=0, allocMs=0, packMs=0, copyMs=0, blasHostMs=0, sbtMs=0, tlasMs=0;
+    unsigned rebuilt=0, emptySkipped=0, blas=0, compacted=0;
+    unsigned long long uploadedBytes=0, triangles=0;
+};
+OptixSyncStats g_syncStats;
+bool g_statsEnabled() { static const bool enabled = std::getenv("VOXELRT_OPTIX_STATS") != nullptr; return enabled; }
+double elapsedMs(std::chrono::steady_clock::time_point start) {
+    return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+}
 
 // ------------------------------------------------------------------ helpers
 std::string findPtx() {
@@ -155,38 +190,70 @@ bool allocTemp(size_t bytes) {
 }
 
 void releaseChunkAS(ChunkAS& c) {
-    if (c.verts)  cudaFree((void*)c.verts);
-    if (c.uv)     cudaFree((void*)c.uv);
-    if (c.idx)    cudaFree((void*)c.idx);
-    if (c.mat)    cudaFree((void*)c.mat);
-    if (c.normal) cudaFree((void*)c.normal);
+    if (c.dataStorage) cudaFree((void*)c.dataStorage);
     if (c.storage) cudaFree((void*)c.storage); // accel struct memory
     c = ChunkAS{};
 }
+
+bool finalizeCompactions();
 
 bool buildChunkAS(const ChunkMesh& mesh, ChunkAS& out) {
     releaseChunkAS(out);
     if (mesh.idx.empty()) { out.valid = false; return true; } // empty chunk
     const unsigned nv = (unsigned)mesh.verts.size();
     const unsigned nt = (unsigned)mesh.idx.size() / 3;
-    CUDA_CHECK(cudaMalloc((void**)&out.verts,  (size_t)nv * sizeof(float3)));
-    CUDA_CHECK(cudaMalloc((void**)&out.uv,     (size_t)nv * sizeof(float2)));
-    CUDA_CHECK(cudaMalloc((void**)&out.idx,    (size_t)nt * 3 * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc((void**)&out.mat,    (size_t)nt));
-    CUDA_CHECK(cudaMalloc((void**)&out.normal, (size_t)nt * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemcpy((void*)out.verts, mesh.verts.data(),
-                          (size_t)nv * sizeof(float3), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)out.uv, mesh.uv.data(),
-                          (size_t)nv * sizeof(float2), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)out.idx, mesh.idx.data(),
-                          (size_t)nt * 3 * sizeof(uint32_t), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)out.mat, mesh.mat.data(),
-                          (size_t)nt, cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)out.normal, mesh.normal.data(),
-                          (size_t)nt * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    // Keep each array aligned, but place all mesh payloads in one allocation.
+    // This replaces five cudaMallocs/five synchronous copies per chunk with
+    // one of each; SBT still receives the same typed device pointers.
+    const size_t vertsBytes = (size_t)nv * sizeof(float3);
+    const size_t uvBytes = (size_t)nv * sizeof(float2);
+    const size_t idxBytes = (size_t)nt * 3 * sizeof(uint32_t);
+    const size_t matBytes = (size_t)nt;
+    const size_t normalBytes = (size_t)nt * sizeof(uint32_t);
+    auto alignUp = [](size_t n) { return (n + 15u) & ~size_t(15u); };
+    const size_t vertsOffset = 0;
+    const size_t uvOffset = alignUp(vertsOffset + vertsBytes);
+    const size_t idxOffset = alignUp(uvOffset + uvBytes);
+    const size_t matOffset = alignUp(idxOffset + idxBytes);
+    const size_t normalOffset = alignUp(matOffset + matBytes);
+    const size_t totalBytes = normalOffset + normalBytes;
+    auto uploadStart = std::chrono::steady_clock::now();
+    auto allocStart = uploadStart;
+    CUDA_CHECK(cudaMalloc((void**)&out.dataStorage, totalBytes));
+    const double allocMs = elapsedMs(allocStart);
+    out.verts = out.dataStorage + vertsOffset;
+    out.uv = out.dataStorage + uvOffset;
+    out.idx = out.dataStorage + idxOffset;
+    out.mat = out.dataStorage + matOffset;
+    out.normal = out.dataStorage + normalOffset;
+    MeshStagingSlot& staging = g_meshStaging[g_meshStagingIndex++ & 1u];
+    ensureMeshStaging(staging, totalBytes);
+    // A slot is recycled every second chunk; wait only for that slot's prior
+    // DMA, allowing the other pinned buffer and CPU mesh generation to run on.
+    CUDA_CHECK(cudaEventSynchronize(staging.done));
+    auto* stagingBytes=static_cast<unsigned char*>(staging.host);
+    auto packStart = std::chrono::steady_clock::now();
+    memcpy(stagingBytes + vertsOffset, mesh.verts.data(), vertsBytes);
+    memcpy(stagingBytes + uvOffset, mesh.uv.data(), uvBytes);
+    memcpy(stagingBytes + idxOffset, mesh.idx.data(), idxBytes);
+    memcpy(stagingBytes + matOffset, mesh.mat.data(), matBytes);
+    memcpy(stagingBytes + normalOffset, mesh.normal.data(), normalBytes);
+    const double packMs = elapsedMs(packStart);
+    auto copyStart = std::chrono::steady_clock::now();
+    if (!g_meshCopyStream) CUDA_CHECK(cudaStreamCreateWithFlags(&g_meshCopyStream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaMemcpyAsync((void*)out.dataStorage, stagingBytes, totalBytes,
+                               cudaMemcpyHostToDevice, g_meshCopyStream));
+    CUDA_CHECK(cudaEventRecord(staging.done, g_meshCopyStream));
+    CUDA_CHECK(cudaStreamWaitEvent(0, staging.done, 0));
+    if (g_statsEnabled()) {
+        g_syncStats.uploadMs += elapsedMs(uploadStart);
+        g_syncStats.allocMs += allocMs; g_syncStats.packMs += packMs;
+        g_syncStats.copyMs += elapsedMs(copyStart); g_syncStats.uploadedBytes += totalBytes;
+    }
     out.vertCount = nv;
     out.triCount = nt;
 
+    auto blasStart = std::chrono::steady_clock::now();
     OptixBuildInput bi = {};
     bi.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
     bi.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
@@ -210,20 +277,24 @@ bool buildChunkAS(const ChunkMesh& mesh, ChunkAS& out) {
     if (!allocTemp(sizes.tempSizeInBytes)) return false;
     CUdeviceptr dAcc = 0;
     CUDA_CHECK(cudaMalloc((void**)&dAcc, sizes.outputSizeInBytes));
-    CUdeviceptr compactSize=0;OptixAccelEmitDesc emitted{};
-    bool compact=nt>=256;
-    if(compact){CUDA_CHECK(cudaMalloc((void**)&compactSize,sizeof(uint64_t)));emitted.type=OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;emitted.result=compactSize;}
-    OPTIX_CHECK(optixAccelBuild(g_ctx,0,&ao,&bi,1,g_dTemp,sizes.tempSizeInBytes,dAcc,sizes.outputSizeInBytes,&out.gas,compact?&emitted:nullptr,compact?1:0));
-    if(compact) {
-        uint64_t bytes=0;CUDA_CHECK(cudaMemcpy(&bytes,(void*)compactSize,sizeof(bytes),cudaMemcpyDeviceToHost));cudaFree((void*)compactSize);
-        if(bytes && bytes<sizes.outputSizeInBytes*9/10) {
-            CUdeviceptr replacement=0;CUDA_CHECK(cudaMalloc((void**)&replacement,(size_t)bytes));
-            OPTIX_CHECK(optixAccelCompact(g_ctx,0,out.gas,replacement,(size_t)bytes,&out.gas));
-            CUDA_CHECK(cudaStreamSynchronize(0));cudaFree((void*)dAcc);dAcc=replacement;
-        }
+    OptixAccelEmitDesc emitted{};
+    const bool compact=nt>=256;
+    if(compact){
+        const size_t index=g_pendingCompactions.size();
+        emitted.type=OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
+        emitted.result=g_compactSizeTable + index*sizeof(uint64_t);
+        g_pendingCompactions.push_back({&out,dAcc,sizes.outputSizeInBytes,index});
     }
+    OPTIX_CHECK(optixAccelBuild(g_ctx,0,&ao,&bi,1,g_dTemp,sizes.tempSizeInBytes,dAcc,sizes.outputSizeInBytes,&out.gas,compact?&emitted:nullptr,compact?1:0));
     out.storage=dAcc;
+    // Bound the temporary peak: defer compact-size readbacks in small batches,
+    // then reclaim uncompacted GAS buffers before building more chunks.
+    if (g_pendingCompactions.size() >= 64 && !finalizeCompactions()) return false;
     out.valid = true;
+    if (g_statsEnabled()) {
+        g_syncStats.blasHostMs += elapsedMs(blasStart);
+        ++g_syncStats.blas; g_syncStats.triangles += nt;
+    }
     return true;
 }
 
@@ -408,10 +479,54 @@ bool uploadTextures() {
 // one chunk: re-mesh + rebuild its BLAS (and its SBT record is refreshed by
 // uploadSbt on the next sync)
 bool rebuildChunk(const World& w, int wci) {
-    ChunkMesh mesh;
-    meshBuildChunk(w, wci, mesh);
-    if (!buildChunkAS(mesh, g_chunks[wci])) return false;
+    // ChunkMeta is rebuilt from the exact window mirror before this backend
+    // sync. An empty chunk cannot produce triangles at any LOD, so avoid
+    // constructing/scanning a temporary ChunkMesh for the overwhelmingly
+    // common empty slots in a large window. Still release old geometry and
+    // stamp the LOD: empty -> non-empty edits will be queued as forced rebuilds.
+    if (!w.winMeta[wci].nonempty) {
+        releaseChunkAS(g_chunks[wci]);
+        g_chunks[wci].lod = w.chunkLODLevel(wci);
+        if (g_statsEnabled()) { ++g_syncStats.rebuilt; ++g_syncStats.emptySkipped; }
+        return true;
+    }
+    // Reuse the host vector capacities across chunks. The old local mesh
+    // destroyed five vectors after every BLAS, forcing allocator churn across
+    // tens of thousands of terrain chunks; buildChunkAS has finished packing
+    // before this scratch mesh is reused for the next chunk.
+    thread_local ChunkMesh scratchMesh;
+    auto meshStart = std::chrono::steady_clock::now();
+    meshBuildChunk(w, wci, scratchMesh);
+    if (g_statsEnabled()) { g_syncStats.meshMs += elapsedMs(meshStart); ++g_syncStats.rebuilt; }
+    if (!buildChunkAS(scratchMesh, g_chunks[wci])) return false;
     g_chunks[wci].lod=w.chunkLODLevel(wci);
+    return true;
+}
+
+bool finalizeCompactions() {
+    if (g_pendingCompactions.empty()) return true;
+    std::vector<uint64_t> sizes(g_pendingCompactions.size());
+    CUDA_CHECK(cudaMemcpy(sizes.data(), (const void*)g_compactSizeTable,
+                          sizes.size()*sizeof(uint64_t), cudaMemcpyDeviceToHost));
+    std::vector<CUdeviceptr> originalsToFree;
+    for (size_t i=0;i<g_pendingCompactions.size();++i) {
+        const auto& pending=g_pendingCompactions[i];
+        const uint64_t bytes=sizes[i];
+        if (bytes && bytes < pending.originalBytes*9/10) {
+            CUdeviceptr replacement=0;
+            CUDA_CHECK(cudaMalloc((void**)&replacement,(size_t)bytes));
+            OptixTraversableHandle compacted{};
+            OPTIX_CHECK(optixAccelCompact(g_ctx,0,pending.chunk->gas,replacement,(size_t)bytes,&compacted));
+            pending.chunk->gas=compacted;
+            pending.chunk->storage=replacement;
+            originalsToFree.push_back(pending.original);
+            if (g_statsEnabled()) ++g_syncStats.compacted;
+        }
+    }
+    // All compact operations are queued on stream 0; wait once, then reclaim sources.
+    CUDA_CHECK(cudaStreamSynchronize(0));
+    for (CUdeviceptr ptr:originalsToFree) CUDA_CHECK(cudaFree((void*)ptr));
+    g_pendingCompactions.clear();
     return true;
 }
 
@@ -422,6 +537,7 @@ bool rt_optix_init(int w, int h) {
     if (g_ok) return true;
     g_w = w; g_h = h;
 
+    CUDA_CHECK(cudaEventCreateWithFlags(&g_buildReady, cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc((void**)&d_params,sizeof(RtParams)));
 
     if (optixInit() != OPTIX_SUCCESS) {
@@ -537,6 +653,17 @@ void rt_optix_shutdown() {
     if (g_dMiss) cudaFree((void*)g_dMiss);
     if (g_dHitgroup) cudaFree((void*)g_dHitgroup);
     if (g_dTemp) cudaFree((void*)g_dTemp);
+    if (g_compactSizeTable) cudaFree((void*)g_compactSizeTable);
+    cudaDeviceSynchronize();
+    for (auto& staging : g_meshStaging) {
+        if (staging.host) cudaFreeHost(staging.host);
+        if (staging.done) cudaEventDestroy(staging.done);
+        staging={};
+    }
+    if (g_meshCopyStream) cudaStreamDestroy(g_meshCopyStream);
+    g_meshCopyStream=nullptr; g_meshStagingIndex=0;
+    if (g_buildReady) cudaEventDestroy(g_buildReady);
+    g_buildReady=nullptr;
     if (d_out) cudaFree((void*)d_out);
     if (d_depth) cudaFree((void*)d_depth);
     if (d_params) cudaFree((void*)d_params);
@@ -558,18 +685,28 @@ void rt_optix_shutdown() {
     g_sphereStorage=0;g_sphereData=0;g_sphereAabb=0;g_sphereGas={};g_sphereCount=0;
     g_tlasStorage=0;g_tlas={};g_tlasCap=g_instancesCap=g_sbtCapacity=0;g_nInstances=0;
     g_dInstances=g_dRaygen=g_dMiss=g_dHitgroup=g_dTemp=d_params=0;g_tempCap=0;
+    g_compactSizeTable=0;g_compactSizeTableCap=0;g_pendingCompactions.clear();
     d_out=nullptr;d_depth=nullptr;g_hostfb=nullptr;g_hostDepth=nullptr;
     d_texData=nullptr;d_texOffset=nullptr;d_texSize=nullptr;
 }
 
 bool rt_optix_sync(World& w) {
     if(!g_ok)return false;
+    const bool reportStats = g_statsEnabled();
+    if (reportStats) g_syncStats = OptixSyncStats{};
+    auto syncStart = std::chrono::steady_clock::now();
     int nc=w.winChunksX*w.winChunksY*w.winChunksZ;
     bool resized=nc!=g_nchunks||w.winChunksX!=g_cX||w.winChunksY!=g_cY||w.winChunksZ!=g_cZ;
     if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged()))return true;
     // The rebuilds below release and re-allocate BLAS buffers that the
     // previous frame's trace may still be traversing on its stream.
     rt_wait();
+    g_pendingCompactions.clear();
+    if (g_compactSizeTableCap < (size_t)nc) {
+        if (g_compactSizeTable) CUDA_CHECK(cudaFree((void*)g_compactSizeTable));
+        CUDA_CHECK(cudaMalloc((void**)&g_compactSizeTable,(size_t)nc*sizeof(uint64_t)));
+        g_compactSizeTableCap=(size_t)nc;
+    }
     std::vector<int> changed=w.pendingMeshChunks();
     if(resized) {
         for(auto& c:g_chunks)releaseChunkAS(c);
@@ -581,11 +718,13 @@ bool rt_optix_sync(World& w) {
         // the mesh + BLAS of all of them was the 500 ms slide hitch: skip the
         // ones whose voxels and LOD level are both unchanged (the LOD loop
         // below still catches the ones that really changed).
-        std::vector<char> voxelChanged(nc, 0);
+        std::vector<char> voxelChanged(nc, 0), forcedMesh(nc, 0);
         for(int i:w.pendingChunks()) if(i>=0&&i<nc) voxelChanged[i]=1;
+        for(int i:w.forcedMeshChunks()) if(i>=0&&i<nc) forcedMesh[i]=1;
         for(int i:w.pendingMeshChunks()) {
             if(i<0||i>=nc) continue;
-            if(!voxelChanged[i] && g_chunks[i].lod==w.chunkLODLevel(i)) continue;
+            if(!voxelChanged[i] && !forcedMesh[i] &&
+               g_chunks[i].lod==w.chunkLODLevel(i)) continue;
             if(!rebuildChunk(w,i))return false;changed.push_back(i);
             // rebuildChunk released and re-allocated the BLAS buffers: the
             // SBT record must be refreshed and the TLAS rebuilt, exactly like
@@ -597,11 +736,25 @@ bool rt_optix_sync(World& w) {
             // Rebuild the small record upload list without repacking voxels.
         }
     }
+    if(!finalizeCompactions())return false;
     if(resized||w.spheresDirty()) {w.refreshWindowSpheres();if(!buildSphereAS(w))return false;}
     // Re-centering changes transforms even when no surviving mesh changed.
     if(resized||!changed.empty()||w.spheresDirty()) {
         std::sort(changed.begin(),changed.end());changed.erase(std::unique(changed.begin(),changed.end()),changed.end());
-        if(!uploadSbt(resized?nullptr:&changed)||!buildTlas(w))return false;
+        auto sbtStart = std::chrono::steady_clock::now();
+        if(!uploadSbt(resized?nullptr:&changed))return false;
+        if (reportStats) g_syncStats.sbtMs += elapsedMs(sbtStart);
+        auto tlasStart = std::chrono::steady_clock::now();
+        if(!buildTlas(w))return false;
+        if (reportStats) g_syncStats.tlasMs += elapsedMs(tlasStart);
+    }
+    if (reportStats) {
+        CUDA_CHECK(cudaDeviceSynchronize()); // include asynchronous OptiX build work in the reported sync time
+        unsigned valid=0; unsigned long long tris=0;
+        for (const ChunkAS& c : g_chunks) if (c.valid) { ++valid; tris += c.triCount; }
+        fprintf(stderr, "optix_sync_stats resized=%d rebuilt=%u empty_skipped=%u nonempty=%u triangles=%llu uploaded_bytes=%llu blas=%u compacted=%u mesh_ms=%.3f upload_host_ms=%.3f alloc_ms=%.3f pack_ms=%.3f copy_enqueue_ms=%.3f blas_host_ms=%.3f sbt_ms=%.3f tlas_ms=%.3f total_ms=%.3f\n",
+                resized?1:0,g_syncStats.rebuilt,g_syncStats.emptySkipped,valid,tris,g_syncStats.uploadedBytes,g_syncStats.blas,g_syncStats.compacted,
+                g_syncStats.meshMs,g_syncStats.uploadMs,g_syncStats.allocMs,g_syncStats.packMs,g_syncStats.copyMs,g_syncStats.blasHostMs,g_syncStats.sbtMs,g_syncStats.tlasMs,elapsedMs(syncStart));
     }
     return true;
 }
@@ -609,6 +762,7 @@ bool rt_optix_sync(World& w) {
 bool rt_optix_launch(const CamParams& cam,const WorldGPU& world,float3* accum,
                      float3* albedo,float3* normal,float* depth,cudaStream_t stream) {
     if(!g_ok||!g_pipeline)return false;
+    if (g_buildReady) CUDA_CHECK(cudaStreamWaitEvent(stream, g_buildReady, 0));
     RtParams p{};p.cam=cam;p.world=world;p.accum=accum;p.albedo=albedo;p.normal=normal;p.depth=depth;
     p.handle=(uint64_t)g_tlas;p.spheres=(const SphereObj*)g_sphereData;p.numSpheres=g_sphereCount;
     p.world.spheres=p.spheres;p.world.numSpheres=(int)g_sphereCount;
@@ -619,3 +773,21 @@ bool rt_optix_launch(const CamParams& cam,const WorldGPU& world,float3* accum,
 void rt_optix_render(const CamParams& cam){rt_render(cam);}
 const unsigned char* rt_optix_pixels(){return rt_pixels();}
 const float* rt_optix_depth(){return rt_depth();}
+
+// Test/debug visibility for the dynamic-geometry regression. Kept read-only so
+// production behavior and acceleration structures are not affected.
+bool rt_optix_debug_counts(unsigned* initialized, unsigned* nonEmpty,
+                           unsigned long long* triangles, unsigned* instances) {
+    if (!g_ok) return false;
+    unsigned init = 0, valid = 0;
+    unsigned long long tris = 0;
+    for (const ChunkAS& c : g_chunks) {
+        if (c.lod >= 0) ++init;
+        if (c.valid) { ++valid; tris += c.triCount; }
+    }
+    if (initialized) *initialized = init;
+    if (nonEmpty) *nonEmpty = valid;
+    if (triangles) *triangles = tris;
+    if (instances) *instances = g_nInstances;
+    return true;
+}

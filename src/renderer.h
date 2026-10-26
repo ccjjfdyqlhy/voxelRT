@@ -322,6 +322,8 @@ bool               rt_init(int w, int h);
 struct TestRay { float3 origin, direction; };
 struct TestHit { float t; float3 normal; int material; };
 int rt_debug_history_reuse();
+// OptiX regression counters: initialized chunk slots, non-empty BLASes, total BLAS triangles, TLAS instances.
+bool rt_optix_debug_counts(unsigned* initialized, unsigned* nonEmpty, unsigned long long* triangles, unsigned* instances);
 bool rt_debug_trace(const TestRay* rays,TestHit* hits,int count,bool reference=false);
 void rt_wait();
 void rt_set_window(int x, int y, int z, int rx, int ry, int rz,
