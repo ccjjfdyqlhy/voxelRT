@@ -63,6 +63,7 @@ struct TitleIntroLayout {
     float glide;              // 0..1 progress of the glide into the menu
     float dim;                // 0..1 dark veil over the title scene
     float chrome;             // 0..1 menu buttons + hint line
+    float blinds;             // 0..1 progress of the louver wipe into the menu
     float bigScale;           // the big font scale used for the words
 };
 TitleIntroLayout titleIntroLayout();

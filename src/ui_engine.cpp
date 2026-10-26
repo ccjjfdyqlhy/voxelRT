@@ -215,6 +215,47 @@ void rect(float x, float y, float w, float h, float r, float g, float b, float a
     glEnd();
 }
 
+// The ramp behind the scrim: black with a quadratic falloff, 64 steps wide.
+// It is built once and reused for every frame.
+static GLuint g_scrimTex = 0;
+static void ensureScrimTex() {
+    if (g_scrimTex) return;
+    glGenTextures(1, &g_scrimTex);
+    glBindTexture(GL_TEXTURE_2D, g_scrimTex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const int N = 64;
+    unsigned char ramp[N * 4];
+    for (int i = 0; i < N; ++i) {
+        const float t = ((float)i + 0.5f) / (float)N;
+        const float a = 0.46f * (1.f - t) * (1.f - t);
+        ramp[i * 4 + 0] = 0;
+        ramp[i * 4 + 1] = 0;
+        ramp[i * 4 + 2] = 0;
+        ramp[i * 4 + 3] = (unsigned char)(a * 255.f + 0.5f);
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, N, 1, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, ramp);
+    glDisable(GL_TEXTURE_2D);
+}
+
+void scrimGradient(float x, float y, float w, float h, float alpha) {
+    if (alpha <= 0.002f) return;
+    ensureScrimTex();
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, g_scrimTex);
+    setCol(1.f, 1.f, 1.f, alpha);
+    glBegin(GL_QUADS);
+    glTexCoord2f(0.f, 0.f); glVertex2f(x, y);
+    glTexCoord2f(1.f, 0.f); glVertex2f(x + w, y);
+    glTexCoord2f(1.f, 1.f); glVertex2f(x + w, y + h);
+    glTexCoord2f(0.f, 1.f); glVertex2f(x, y + h);
+    glEnd();
+    glDisable(GL_TEXTURE_2D);
+}
+
 void borderRect(float x, float y, float w, float h, float t,
                 float r, float g, float b, float a) {
     rect(x, y, w, t, r, g, b, a);

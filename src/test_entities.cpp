@@ -40,12 +40,26 @@ int main() {
     World w;
     w.init();
     w.setWindowChunks(16);
-    // a high-altitude platform (always air up there, whatever the terrain
-    // below is doing) - the body falls onto it and rests
+    // Find a column of guaranteed air: the terrain generator fills the
+    // window, so a fixed altitude is NOT air - scan the column and place the
+    // platform well above whatever the terrain reaches.
+    int surface = 0;
+    for (int z = 54; z < 90; ++z)
+        for (int x = 54; x < 90; ++x)
+            for (int y = 0; y < 120; ++y)
+                if (w.largeAtLocal(x, y, z) != MAT_EMPTY && y > surface)
+                    surface = y;
+    const int top = surface + 6;   // clear of the highest column nearby
+    // clear the air the body falls through: trees and plants live above the
+    // terrain surface, and a stray leaf would catch the body on frame one
+    for (int z = 50; z < 94; ++z)
+        for (int x = 50; x < 94; ++x)
+            for (int y = top + 1; y < top + 40; ++y)
+                w.setLargeLocal(x, y, z, MAT_EMPTY);
     for (int z = 56; z < 88; ++z)
         for (int x = 56; x < 88; ++x)
-            w.setLargeLocal(x, 90, z, MAT_STONE);
-    const int top = 90;
+            w.setLargeLocal(x, top, z, MAT_STONE);
+    printf("  terrain surface at y=%d, platform at y=%d\n", surface, top);
 
     // ---- 1. physicalize a 4x2x4 gold block region hovering above the slab
     BoxSel sel;
@@ -112,7 +126,7 @@ int main() {
     // ---- 4. rest + bake (the settled pose is journalled, body retires)
     printf("  falling: y0=%.3f\n", b->py);
     auto tA = std::chrono::steady_clock::now();
-    for (int i = 0; i < 60 * 30 && entityGet((size_t)idx); ++i) {
+    for (int i = 0; i < 60 * 60 && entityGet((size_t)idx); ++i) {
         entitiesTick(w, p, dt, f3(0, -100.f, 0), f3(0, 1, 0));
         if (i == 600) {
             double ms = std::chrono::duration<double, std::milli>(

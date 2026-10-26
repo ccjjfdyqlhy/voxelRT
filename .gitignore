@@ -30,3 +30,6 @@ dist/
 
 # tooling scratch
 .dsh-tool-vision/
+
+# others
+.zcode/

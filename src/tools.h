@@ -38,10 +38,17 @@ extern int g_brushSize;      // across, in large blocks (1..8); free brush cube
 struct BoxSel {
     bool active = false;
     int x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+    // The drag anchor: the corner the box grows from. It is kept apart from
+    // the bounds, because the bounds are the AABB of anchor + cursor and
+    // would otherwise slide to whichever corner happens to be the smaller
+    // one - the start point of a drag would then wander.
+    int  ax = 0, ay = 0, az = 0;
     int sx() const { return x1 - x0 + 1; }
     int sy() const { return y1 - y0 + 1; }
     int sz() const { return z1 - z0 + 1; }
     void set(int ax, int ay, int az, int bx, int by, int bz);
+    void beginDrag(int x, int y, int z);  // the anchor is the press point
+    void dragTo(int x, int y, int z);     // grow the box from the anchor
 };
 extern BoxSel g_sel;         // the define-tool selection
 extern bool g_selDragging;   // LMB is held, box follows the crosshair

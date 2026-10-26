@@ -20,10 +20,10 @@ static void ppm(const char* path,const unsigned char* p,int w,int h) {
     for(int i=0;i<w*h;++i)fwrite(p+i*4,1,3,f);fclose(f);
 }
 int main(int argc,char** argv) {
-    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0;
+    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0,farRadius=96;
     const char* workload="demo";const char* image=nullptr;float dayTime=210.f;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm --far-radius CHUNKS");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
@@ -32,7 +32,7 @@ int main(int argc,char** argv) {
         else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
         else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--rt3"))rt3=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
         else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
-        else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
+        else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--far-radius"))farRadius=atoi(v);else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
     }
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
     materials_load();   // keep the benchmark on the game's table
@@ -140,12 +140,12 @@ int main(int argc,char** argv) {
         w.winCY=(int64_t)floorf((float)(top+20)/8.f)-w.winChunksY/2;
         c.pos=f3((float)((bx/8)*8+4-w.originBlockX()),(float)(top+5-w.originBlockY()),(float)((bz/8)*8+4-w.originBlockZ()));
         target=c.pos+f3(190,-8,50);c.cloudQuality=2;
-        w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
+        w.setViewPosition(c.pos);w.setLOD(lod!=0,12,farRadius);
     }
     c.fwd=norm3(target-c.pos);c.right=norm3(cross3(c.fwd,f3(0,1,0)));c.up=norm3(cross3(c.right,c.fwd));
     c.originX=(float)w.originX();c.originY=(float)w.originY();c.originZ=(float)w.originZ();
     setWaterParams(c,(double)c.dayTime,w.originX(),w.originZ());
-    w.setViewPosition(c.pos);w.setLOD(lod!=0,12,96);
+    w.setViewPosition(c.pos);w.setLOD(lod!=0,12,farRadius);
     auto t=Clock::now();w.syncGPU();rt_wait();printf("initial_sync_ms=%.3f chunks=%zu\n",elapsed(t),w.cache().size());
     if(!strcmp(workload,"islands")) {
         // the profile spans ignore trees and carving: lift the camera out of
@@ -156,7 +156,9 @@ int main(int argc,char** argv) {
         target=c.pos+f3(300,55,50); // up at the floating ranges
         w.setViewPosition(c.pos);w.syncGPU();rt_wait();
     }
-    if(lod){t=Clock::now();w.waitFarLOD();printf("far_build_wait_ms=%.3f grid=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().cells.size());}
+    if(lod){t=Clock::now();w.waitFarLOD();
+        size_t farBytes=0;for(int i=0;i<w.farLOD().bandCount;++i)farBytes+=w.farLOD().bands[i].cells.size();
+        printf("far_build_wait_ms=%.3f grid=%d bands=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().bandCount,farBytes);}
     for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
     for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
     std::sort(times.begin(),times.end());double sum=0;for(auto ms:times)sum+=ms;

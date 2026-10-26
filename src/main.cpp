@@ -60,6 +60,7 @@
 #include "entities.h"
 #include "weather.h"
 #include "title_intro.h"   // startup title sequence clock
+#include "splash.h"         // studio card while the device initialises
 #include "config.h"
 #include "savegame.h"
 #include "particles.h"
@@ -152,7 +153,14 @@ char     g_selChord = 0;       // pending R/M transform chord
 float    g_brushTimer = 0.f;   // dab pacing while the button is held
 float    g_precipCarry = 0.f;  // fractional raindrop carry between frames
 int      g_grabBody = -1;      // held body index
+bool     g_handHeld = false;   // LMB is down on the hand tool (grip pose)
 constexpr float SHOVE_J = 9.f;   // hand-tool tap impulse (velocity change)
+// the hand tool's tap bookkeeping: how far the mouse travelled since the
+// press (a tap moves less than a few pixels) and where the press hit
+float    g_mouseTravel = 0.f;    // the mouse travel, accumulated per frame
+float    g_handTravel = 0.f;     // the travel at the moment of the press
+double   g_handHitX = 0, g_handHitY = 0, g_handHitZ = 0;
+float3   g_handShove{};
 
 inline int64_t floorDivM(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
@@ -227,7 +235,11 @@ void ensureMenuWorld() {
     g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     g_menuWorld.winCX = 0; g_menuWorld.winCY = 0; g_menuWorld.winCZ = 0;
     g_menuWorld.setViewPosition(f3(24,9,92));
-    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+    // The title scene never uses LOD: the menu is a fixed showcase view over a
+    // small demo world, so the far grid only costs frame time and shows coarse
+    // proxy edges right where the eye sits. Exact voxels only, and the
+    // options' LOD switch applies to the game world only.
+    g_menuWorld.setLOD(false,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
     g_menuWorld.buildDemo();
     g_menuWorld.beginFarLOD();
     g_menuWorld.windowDirty = true;
@@ -298,7 +310,7 @@ bool stepLoading() {
             g_worldReady = true;
             g_world.setWindowChunks((int)g_cfg.renderDistChunks);
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
-            g_world.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+            g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             g_loadNeedDemo = !save_world_exists();
             if (g_loadNeedDemo || !save_journal_begin(g_loadJournal)) {
                 g_loadStage = 2;
@@ -837,7 +849,7 @@ void backToMenu() {
     if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
         g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     else g_menuWorld.markGpuStale();
-    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+    g_menuWorld.setLOD(false,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks); // the title scene: no LOD
     if(g_menuWorld.poolSlots()!=(int)g_cfg.subdivPoolSlots)
         g_menuWorld.setPoolSlots((int)g_cfg.subdivPoolSlots);
     g_menuWorld.syncGPU();
@@ -1524,7 +1536,10 @@ inline int blockSpan(int size) {
 }
 
 void brushTick();
-void handPress(bool lmb);
+void selDragPress();
+void handGrabPress();
+void handGrabRelease();
+void handPhysicalize();
 void toolTick(float dt);
 void drawToolOverlay(const CamParams& cam);   // selection box + brush ghost
 void drawToolHud();                          // tool name + shortcuts (screen)
@@ -1841,43 +1856,104 @@ void brushTick() {
     if (brushDab(g_world, pk, mat)) worldEdited();
 }
 
-// hand tool: down=true LMB (grab / shove), down=false RMB (physicalize the
-// selection). Also receives the LMB release (down=false) to drop a grab.
-void handPress(bool lmb) {
-    if (lmb) {
-        if (g_grabBody >= 0) {          // release
-            entitySetGrab(g_grabBody, false);
-            g_grabBody = -1;
-            return;
-        }
-        float3 eye = g_player.pos + f3(0, Player::EYE, 0);
-        float3 fwd = playerForward(g_player);
-        Pick pk;
-        if (!worldRaycast(g_world, eye, fwd, PICK_DIST + 3.f, pk)) return;
-        // grab the body under the crosshair, or tap it: an impulse along
-        // the view ray at the hit point (momentum-conserving: dv = J/m and
-        // the offset torque spins it)
-        int idx = entityAtCell(
-            g_world.originBlockX() * SUB_SCALE + (int)(pk.px * SUB_SCALE),
-            g_world.originBlockY() * SUB_SCALE + (int)(pk.py * SUB_SCALE),
-            g_world.originBlockZ() * SUB_SCALE + (int)(pk.pz * SUB_SCALE));
-        if (idx >= 0) {
-            g_grabBody = idx;
-            entitySetGrab(idx, true);
-            return;
-        }
-        int tap = entityAtPoint(
-            g_world.originX() + (double)pk.px,
-            g_world.originY() + (double)pk.py,
-            g_world.originZ() + (double)pk.pz);
-        if (tap >= 0) entityImpulse(tap, g_world.originX() + pk.px,
-                                    g_world.originY() + pk.py,
-                                    g_world.originZ() + pk.pz,
-                                    fwd * SHOVE_J);
-    } else {
-        // RMB: physicalize the current selection
-        int idx = entityPhysicalize(g_world, g_sel);
-        if (idx >= 0) { g_grabBody = -1; g_sel.active = false; }
+// ---- the define tool: the cursor (a box selection) and the hand
+// (rigid bodies).
+//
+// The cursor: LMB press anchors the box on the cell under the crosshair
+// right now; the box then grows with the crosshair until the button is
+// released. The anchor never moves, so the start point of the drag is the
+// point the drag started at.
+// The define tools reach further than a hand pick (a region is selected
+// from a distance), and they accept a ray that hits nothing: the box then
+// walks through the air. Requiring a hit within 10 blocks is what made the
+// START point of a drag fail so often that only the end ever landed.
+constexpr float DEFINE_REACH = 64.f;
+
+static bool defineCell(int& cx, int& cy, int& cz) {
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    float3 fwd = playerForward(g_player);
+    Pick pk;
+    if (!worldRaycast(g_world, eye, fwd, DEFINE_REACH, pk)) {
+        pk.hit = false;
+        pk.px = eye.x + fwd.x * DEFINE_REACH;
+        pk.py = eye.y + fwd.y * DEFINE_REACH;
+        pk.pz = eye.z + fwd.z * DEFINE_REACH;
+    }
+    return pickLargeCell(g_world, pk, cx, cy, cz);
+}
+
+void selDragPress() {
+    int cx, cy, cz;
+    if (!defineCell(cx, cy, cz)) return;
+    g_sel.beginDrag(cx, cy, cz);
+    g_selDragging = true;
+}
+
+// The hand tool.
+//   LMB press  : grab the rigid body under the crosshair (it is held in
+//                front of the camera while the button is down)
+//   LMB release: let it go. A press that did not move the mouse is a TAP:
+//                the body is shoved along the view ray instead of carried.
+//   RMB press  : turn the current selection into a new rigid body.
+void handGrabPress() {
+    // the cursor switches to its gripping pose for the length of the press
+    g_handHeld = true;
+    // the tap test measures the travel of THIS press: start from zero so a
+    // long session cannot drift the accumulated counter
+    g_mouseTravel = 0.f;
+    g_handTravel = 0.f;
+    if (g_grabBody >= 0) {          // already holding one: let it go
+        entitySetGrab(g_grabBody, false);
+        g_grabBody = -1;
+        return;
+    }
+    float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+    float3 fwd = playerForward(g_player);
+    Pick pk;
+    if (!worldRaycast(g_world, eye, fwd, PICK_DIST + 3.f, pk)) return;
+    // the press point, for the tap test and for the shove's contact point
+    g_handTravel = g_mouseTravel;
+    g_handHitX = g_world.originX() + (double)pk.px;
+    g_handHitY = g_world.originY() + (double)pk.py;
+    g_handHitZ = g_world.originZ() + (double)pk.pz;
+    g_handShove = fwd;
+    // the body under the crosshair: grab it
+    int idx = entityAtCell(
+        g_world.originBlockX() * SUB_SCALE + (int)(pk.px * SUB_SCALE),
+        g_world.originBlockY() * SUB_SCALE + (int)(pk.py * SUB_SCALE),
+        g_world.originBlockZ() * SUB_SCALE + (int)(pk.pz * SUB_SCALE));
+    if (idx >= 0) {
+        g_grabBody = idx;
+        entitySetGrab(idx, true);
+        return;
+    }
+    // no body on the hit cell, but one inside the hit point: shove it
+    // (momentum-conserving: dv = J/m and the offset torque spins it)
+    int tap = entityAtPoint(g_handHitX, g_handHitY, g_handHitZ);
+    if (tap >= 0) entityImpulse(tap, g_handHitX, g_handHitY, g_handHitZ,
+                                g_handShove * SHOVE_J);
+}
+
+// LMB release: drop the body. A press that barely moved the mouse was a
+// tap, so the body gets the shove impulse as well.
+void handGrabRelease() {
+    g_handHeld = false;
+    if (g_grabBody < 0) return;
+    const bool tap = (g_mouseTravel - g_handTravel) < 6.f;
+    int idx = g_grabBody;
+    entitySetGrab(idx, false);
+    g_grabBody = -1;
+    if (tap) entityImpulse(idx, g_handHitX, g_handHitY, g_handHitZ,
+                           g_handShove * SHOVE_J);
+}
+
+// RMB: physicalize the current selection into a rigid body.
+void handPhysicalize() {
+    if (!g_sel.active) return;                      // nothing to lift
+    int idx = entityPhysicalize(g_world, g_sel);
+    if (idx >= 0) {
+        g_grabBody = -1;
+        g_sel.active = false;
     }
 }
 
@@ -1932,6 +2008,14 @@ double nowSeconds() {
 
 void handleKey(KeySym ks, bool down) {
     if (ks < (KeySym)g_keys.size()) g_keys[ks] = down;
+
+    // Alt (hold) lifts the inventory column above the selected hotbar slot;
+    // the wheel walks the cursor and the release swaps (see ui_game.cpp).
+    // The RELEASE has to be handled here, before the "key up is ignored"
+    // shortcut below: otherwise the column stays open forever and, worse,
+    // the open column keeps swallowing every mouse click in the game.
+    if (ks == XK_Alt_L || ks == XK_Alt_R) { uiAltHold(down); return; }
+
     if (!down) return;
 
     // keybind capture has top priority
@@ -1955,12 +2039,6 @@ void handleKey(KeySym ks, bool down) {
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
     if (ks == XK_F3) { g_showHud = !g_showHud; return; }
-    // Alt (hold) lifts the inventory column above the selected hotbar slot;
-    // the wheel walks the cursor and the release swaps (see ui_game.cpp)
-    if (ks == XK_Alt_L || ks == XK_Alt_R) {
-        uiAltHold(down);
-        return;
-    }
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
@@ -2103,9 +2181,9 @@ void processEvents() {
                     if (gameKeys && g_app == APP_GAME) {
                         if (g_tool == TOOL_BRUSH)  { g_paintHeld = 1; brushTick(); }
                         else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR)
-                            g_selDragging = true;
+                            selDragPress();
                         else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
-                            handPress(true);
+                            handGrabPress();
                         else doBreak();
                     } else doBreak();
                 }
@@ -2113,7 +2191,7 @@ void processEvents() {
                     if (gameKeys && g_app == APP_GAME) {
                         if (g_tool == TOOL_BRUSH) { g_paintHeld = 2; brushTick(); }
                         else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
-                            handPress(false);
+                            handPhysicalize();
                         else doPlace();
                     } else doPlace();
                 }
@@ -2124,15 +2202,27 @@ void processEvents() {
                     uiMouseUp(ev.xbutton.x, ev.xbutton.y);
                     g_selDragging = false;
                     if (g_paintHeld == 1) g_paintHeld = 0;
+                    // the hand tool drops the body it holds (a press that
+                    // did not move the mouse is a tap: it shoves instead)
+                    if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                        handGrabRelease();
                 }
                 if (ev.xbutton.button == Button3 && g_paintHeld == 2) g_paintHeld = 0;
-                if (ev.xbutton.button == Button1 && g_tool == TOOL_DEFINE &&
-                    g_defineKind == DEFINE_HAND)
-                    handPress(false);
                 break;
             case MotionNotify:
                 uiSetMouse(ev.xmotion.x, ev.xmotion.y);
                 break;
+            case FocusOut: {
+                // The window lost the focus: X sends no key release for the
+                // keys that were held, so they are released by hand. Without
+                // this the Alt column would stay open (and keep swallowing
+                // every mouse click) until Alt is pressed again.
+                for (size_t i = 0; i < g_keys.size(); ++i) g_keys[i] = false;
+                uiAltHold(false);
+                g_paintHeld = 0;
+                g_selDragging = false;
+                break;
+            }
             case ClientMessage:
                 if ((Atom)ev.xclient.data.l[0] == g_wmDelete) {
                     if (g_app == APP_GAME) save_flush(g_world, collectState());
@@ -2592,6 +2682,57 @@ void drawCrosshair() {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
+    // ---- the hand tool's cursor: an open hand that closes into a grip
+    // while the button is held, the way a hand reads in VR menus
+    if (g_app == APP_GAME && g_tool == TOOL_DEFINE &&
+        g_defineKind == DEFINE_HAND) {
+        const float s = fmaxf(14.f, g_cfg.crosshairSize * 0.95f);
+        const float b = g_cfg.crosshairBrightness;
+        const float a = g_cfg.crosshairOpacity * 0.92f;
+        // eased 0..1 grip: the eased value keeps the curl smooth even when
+        // the button is tapped for a single frame
+        // (a fixed per-frame ease: this overlay has no access to the UI
+        // engine's frame clock, and the pose only needs to read smoothly)
+        static float grip = 0.f;
+        const float want = g_handHeld ? 1.f : 0.f;
+        grip += (want - grip) * 0.35f;
+        if (fabsf(grip - want) < 0.002f) grip = want;
+        glColor4f(b, b, b, a);
+        // the palm: a rounded block, a touch smaller when gripping
+        const float pw = s * (0.62f - 0.04f * grip);
+        const float ph = s * (0.56f - 0.06f * grip);
+        const float py = cy - s * 0.30f + s * 0.04f * grip;
+        glBegin(GL_QUADS);
+        glVertex2f(cx - pw, py - ph); glVertex2f(cx + pw, py - ph);
+        glVertex2f(cx + pw, py + ph); glVertex2f(cx - pw, py + ph);
+        glEnd();
+        // four fingers standing up out of the palm; the curl shortens them
+        // and bends them slightly back
+        const float fw = pw * 0.34f;
+        const float open = s * 0.62f, closed = s * 0.20f;
+        const float fh = open + (closed - open) * grip;
+        const float spread = pw * 0.72f;
+        for (int i = 0; i < 4; ++i) {
+            const float fx = cx - spread + (float)i * (spread * 2.f / 3.f);
+            const float lean = (float)(i - 2) * 0.06f * grip;   // curl inward
+            glBegin(GL_QUADS);
+            glVertex2f(fx - fw + lean * s, py + ph - 2.f);
+            glVertex2f(fx + fw + lean * s, py + ph - 2.f);
+            glVertex2f(fx + fw * 0.86f + lean * s, py + ph + fh);
+            glVertex2f(fx - fw * 0.86f + lean * s, py + ph + fh);
+            glEnd();
+        }
+        // the thumb, folded against the palm while gripping
+        const float tw = pw * 0.36f;
+        const float tx = cx - pw - tw * 0.4f - s * 0.10f * grip;
+        const float ty0 = py - ph * 0.25f;
+        const float ty1 = ty0 + s * (0.42f - 0.20f * grip);
+        glBegin(GL_QUADS);
+        glVertex2f(tx - tw, ty0); glVertex2f(tx + tw, ty0);
+        glVertex2f(tx + tw, ty1); glVertex2f(tx - tw, ty1);
+        glEnd();
+        return;
+    }
     // the define-cursor replaces the cross with the modern pointer: a solid
     // arrow head without a tail (a selection cursor, not an aim reticle)
     if (g_app == APP_GAME && g_tool == TOOL_DEFINE &&
@@ -2665,8 +2806,10 @@ void drawToolOverlay(const CamParams& cam) {
     Pick pk;
     bool havePick = worldRaycast(g_world, eye, fwd, PICK_DIST + 3.f, pk);
     bool brushBox = g_tool == TOOL_BRUSH && havePick && pk.hit;
-    bool selBox = g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
-                  g_sel.active;
+    // the selection box is drawn in both define modes: in CURSOR it
+    // shows what the drag selects, in HAND it shows the region that the
+    // right button turns into a rigid body
+    bool selBox = g_tool == TOOL_DEFINE && g_sel.active;
     if (!brushBox && !selBox) return;
 
     float m[16], pr[16];
@@ -2696,10 +2839,14 @@ void drawToolOverlay(const CamParams& cam) {
     }
     if (selBox) {
         const float e = 0.01f;
+        // yellow while the cursor selects, cyan while the hand is about to
+        // lift the region
+        const bool hand = g_defineKind == DEFINE_HAND;
         toolWireBox((float)g_sel.x0 - e, (float)g_sel.y0 - e, (float)g_sel.z0 - e,
                     (float)(g_sel.x1 + 1) + e, (float)(g_sel.y1 + 1) + e,
                     (float)(g_sel.z1 + 1) + e,
-                    0.98f, 0.85f, 0.20f, 0.95f, 2.f, true);
+                    hand ? 0.35f : 0.98f, hand ? 0.90f : 0.85f,
+                    hand ? 0.95f : 0.20f, 0.95f, 2.f, true);
     }
     glLineWidth(1.f);
     glDepthMask(GL_TRUE);
@@ -2719,63 +2866,64 @@ void drawToolHud() {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
     const Item* item = uiSelectedItem();
-    char l0[64], l1[64], l2[64], l3[64];
+    char lines[6][96];
     int n = 0;
     if (item && (item->mat || item->shape == SHAPE_SPHERE)) {
-        const char* label = uiSelectedLabel();
-        snprintf(l0, sizeof(l0), "%s", label);
+        snprintf(lines[n++], 96, "%s", uiSelectedLabel());
         if (item->shape == SHAPE_SPHERE)
-            snprintf(l1, sizeof(l1), "SPHERE r=%.2f", g_sphereRadius);
+            snprintf(lines[n++], 96, "SPHERE r=%.2f", g_sphereRadius);
         else
-            snprintf(l1, sizeof(l1), "SIZE %s",
+            snprintf(lines[n++], 96, "SIZE %s",
                      g_blockSize == BSIZE_LARGE ? "LARGE" :
                      g_blockSize == BSIZE_MEDIUM ? "MEDIUM" : "SMALL");
-        n = 2;
     }
+    // the tool line
     if (g_tool == TOOL_SINGLE)
-        snprintf(l2, sizeof(l2), "TOOL SINGLE");
+        snprintf(lines[n++], 96, "TOOL SINGLE");
     else if (g_tool == TOOL_BRUSH)
-        snprintf(l2, sizeof(l2), "TOOL BRUSH %s x%d",
+        snprintf(lines[n++], 96, "TOOL BRUSH %s x%d",
                  brushKindName(g_brushKind), g_brushSize);
     else if (g_defineKind == DEFINE_CURSOR)
-        snprintf(l2, sizeof(l2), "TOOL DEFINE CURSOR");
+        snprintf(lines[n++], 96, "TOOL DEFINE CURSOR");
     else
-        snprintf(l2, sizeof(l2), "TOOL DEFINE HAND");
-    snprintf(l3, sizeof(l3), "WEATHER %s", g_weather.name());
-    n += 2;
+        snprintf(lines[n++], 96, "TOOL DEFINE HAND");
+    // the shortcut line: the define tools need their keys spelled out
+    if (g_tool == TOOL_DEFINE) {
+        if (g_defineKind == DEFINE_CURSOR)
+            snprintf(lines[n++], 96, "LMB drag box  G nudge  R/M rot  S scale");
+        else if (g_sel.active)
+            snprintf(lines[n++], 96, "LMB grab / tap shove  RMB lift box");
+        else
+            snprintf(lines[n++], 96, "LMB grab / tap shove  B: cursor to pick");
+    }
+    snprintf(lines[n++], 96, "WEATHER %s", g_weather.name());
 
     const int lineH = uiHudLineH();
     float boxH = (float)(n * lineH) + 10.f;
-    int wMax = (int)uiHudTextW(l3, 1.f);
-    if (n >= 3) wMax = std::max(wMax, (int)uiHudTextW(l2, 1.f));
-    if (n == 4) {
-        wMax = std::max(wMax, (int)uiHudTextW(l0, 1.f));
-        wMax = std::max(wMax, (int)uiHudTextW(l1, 1.f));
-    }
+    int wMax = 0;
+    for (int i = 0; i < n; ++i)
+        wMax = std::max(wMax, (int)uiHudTextW(lines[i], 1.f));
     float boxW = (float)wMax + 16.f;
     float x0 = (float)WIN_W - boxW - 8.f, y0 = 8.f;
     uiHudRect(x0 - 6.f, y0, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
     float ty = y0 + 4.f;
-    if (n == 4) {
-        glColor4f(0.95f, 0.95f, 0.98f, 1.f);
-        uiHudText(x0 + 3.f, ty, 1.f, l0);
-        ty += lineH;
-        glColor4f(0.85f, 0.88f, 0.70f, 1.f);
-        uiHudText(x0 + 3.f, ty, 1.f, l1);
+    for (int i = 0; i < n; ++i) {
+        if (i == 0)                       glColor4f(0.95f, 0.95f, 0.98f, 1.f);
+        else if (i == 1)                  glColor4f(0.85f, 0.88f, 0.70f, 1.f);
+        else if (i == n - 1)               glColor4f(0.65f, 0.80f, 0.95f, 1.f);
+        else if (i == n - 2 && g_tool == TOOL_DEFINE)
+                                         glColor4f(0.70f, 0.90f, 0.75f, 1.f);
+        else                              glColor4f(0.92f, 0.94f, 0.98f, 1.f);
+        uiHudText(x0 + 3.f, ty, 1.f, lines[i]);
         ty += lineH;
     }
-    glColor4f(0.92f, 0.94f, 0.98f, 1.f);
-    uiHudText(x0 + 3.f, ty, 1.f, l2);
-    ty += lineH;
-    glColor4f(0.65f, 0.80f, 0.95f, 1.f);
-    uiHudText(x0 + 3.f, ty, 1.f, l3);
 }
 
 // menu background: static camera over the demo world, time flowing
 void renderMenuFrame() {
     uint64_t previous=g_menuWorld.renderVersion();
     g_menuWorld.setViewPosition(f3(24,9,92));
-    g_menuWorld.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+    g_menuWorld.setLOD(false,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks); // no LOD on the title scene
     g_menuWorld.syncGPU();
     if(previous!=g_menuWorld.renderVersion())g_menuAccum=1;
     int rd = (int)g_cfg.renderDistChunks;
@@ -2890,14 +3038,68 @@ int VOXELRT_MAIN() {
     int rw = (int)(WIN_W * startScale);
     int rh = (int)(WIN_H * startScale);
     g_appliedScale = startScale;
+    // ---- splash first, before any CUDA allocation
+    // Everything below (device init, texture upload, the demo world) takes a
+    // few seconds, and until now the window sat black for all of it. Draw
+    // the studio card immediately so the very first frame the compositor
+    // sees is the splash, not a blank window.
+    splashInitGL();
+    // Vsync ON while the card is on screen. The card fades in, so two
+    // consecutive frames have different brightness; with vsync off a swap can
+    // land mid-scanout and the screen tears along a horizontal line - the card
+    // then shows as a bright upper half and a darker lower half, split exactly
+    // through the logo. A splash is not worth a torn frame, and 60 Hz is all
+    // it needs. The frame loop restores the configured interval afterwards.
+    glxSwapInterval(1);
+    // The card has to be UP before the device init. rt_init blocks this thread
+    // for seconds and the window keeps whatever it last swapped, so a card
+    // that is still black stays black for the whole wait - which is what the
+    // splash was supposed to fix. Fade it in here, then let the loading work
+    // run behind it.
+    // the card's frame pacing is worth a line in the log: it is the only
+    // thing on screen, so a slow splash reads as "the game is dropping
+    // frames" even though the device is still initialising
+    int    splashFrames = 0;
+    double splashBusyMs = 0.0;      // time spent inside splashDraw
+    auto splashClock = [&](float t, float close) {
+        // only the draw is timed: the swap waits for vsync, and that wait
+        // says nothing about how expensive the card is
+        const auto t0 = std::chrono::steady_clock::now();
+        splashDraw(t, close);
+        splashBusyMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t0).count();
+        glXSwapBuffers(g_dpy, g_win);
+        ++splashFrames;
+    };
+    {
+        const double fadeT0 = nowSeconds();
+        for (;;) {
+            const float t = (float)(nowSeconds() - fadeT0);
+            splashClock(t, 0.f);
+            processEvents();          // so a close click still works
+            if (t >= 0.85f) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        }
+    }
+    if (!g_running) return 1;
+    const double splashT0 = nowSeconds();
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
     fprintf(stderr,"renderer: backend %s, %d GPU(s)\n",
             rt_backend()==RT_BACKEND_OPTIX?"OptiX":(rt_backend()==RT_BACKEND_RT3?"RT3":"CUDA DDA"),
             rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
+    // keep the card on screen through the slow CPU work, with its sweep
+    // running: a frozen splash reads as a hang
+    auto splashPump = [&](float close) {
+        splashClock((float)(nowSeconds() - splashT0), close);
+        processEvents();          // so a close click still works while we load
+    };
+    splashPump(0.f);
     tex_load_all();               // textures -> materials for the catalog
+    splashPump(0.f);
     uiInit(WIN_W, WIN_H);
     tex_upload_gpu();             // upload the texture table to every device
+    splashPump(0.f);
 
     // start in the main menu over the demo background. The startup title
     // sequence plays once here: words -> V2RT -> menu title, and only then
@@ -2905,6 +3107,41 @@ int VOXELRT_MAIN() {
     ensureMenuWorld();
     uiEnterMenu();
     titleIntroStart();
+
+    // ---- the card's contract: at least SPLASH_MIN seconds on screen and a
+    // real dissolve out, however fast the device happened to start up
+    {
+        constexpr double SPLASH_MIN = 4.0;      // minimum time on screen
+        constexpr double FADE_OUT   = 0.75;     // the dissolve itself
+        const double t0 = nowSeconds();
+        while (nowSeconds() - splashT0 < SPLASH_MIN) {
+            splashPump(0.f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(9));
+            processEvents();
+        }
+        const double fadeStart = nowSeconds();
+        (void)t0;
+        for (;;) {
+            const double p = (nowSeconds() - fadeStart) / FADE_OUT;
+            if (p >= 1.0) { splashPump(1.f); break; }
+            splashPump((float)p);
+            std::this_thread::sleep_for(std::chrono::milliseconds(9));
+            processEvents();
+        }
+    }
+    if (splashFrames > 0) {
+        const double avg = splashBusyMs / (double)splashFrames;
+        fprintf(stderr, "splash: %d card frames, %.1f ms of draw each\n",
+                splashFrames, avg);
+        // 16.7 ms is one frame at 60 Hz: anything above it means the card
+        // itself cannot keep up, whatever the device is doing
+        if (avg > 16.7)
+            fprintf(stderr, "splash: WARNING the card is over the 60 Hz "
+                            "budget (%.1f ms/frame)\n", avg);
+    }
+    // hand the display back to the configured pacing
+    g_appliedVsync = g_cfg.vsync;
+    glxSwapInterval(g_cfg.vsync ? 1 : 0);
     // VOXELRT_SMOKE_UI=options|graphics|renderer|... opens that screen right
     // after start, so smoke runs can capture the UI without input.
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
@@ -3209,6 +3446,8 @@ int VOXELRT_MAIN() {
         // mouse look (only when no overlay is open); sensitivity scales with zoom
         float mdx = 0, mdy = 0;
         if (!uiAnyOverlayOpen()) pollMouse(mdx, mdy);
+        // the travel of the pointer, for the hand tool's tap test
+        g_mouseTravel += fabsf(mdx) + fabsf(mdy);
         const float sens = 0.0023f * g_zoom;
         g_player.yaw   += mdx * sens;
         g_player.pitch -= mdy * sens;
@@ -3261,16 +3500,10 @@ int VOXELRT_MAIN() {
             toolTick(dt);
             if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
                 g_selDragging) {
-                Pick pk;
-                float3 eye = g_player.pos + f3(0, Player::EYE, 0);
-                if (worldRaycast(g_world, eye, playerForward(g_player),
-                                 PICK_DIST + 3.f, pk)) {
-                    int cx, cy, cz;
-                    if (pickLargeCell(g_world, pk, cx, cy, cz)) {
-                        if (!g_sel.active) g_sel.set(cx, cy, cz, cx, cy, cz);
-                        else g_sel.set(g_sel.x0, g_sel.y0, g_sel.z0, cx, cy, cz);
-                    }
-                }
+                int cx, cy, cz;
+                // the box grows from the anchor the press set, so the start
+                // point of the drag never wanders
+                if (defineCell(cx, cy, cz)) g_sel.dragTo(cx, cy, cz);
             }
             entitiesTick(g_world, g_player, dt,
                          g_player.pos + f3(0, Player::EYE, 0),
@@ -3315,7 +3548,7 @@ int VOXELRT_MAIN() {
             }
             static uint64_t version=0;
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
-            g_world.setLOD(g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+            g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             g_world.syncGPU(true); // slides stream in, a frame slice at a time
             if(version!=g_world.renderVersion()){version=g_world.renderVersion();g_needReset=true;}
         }

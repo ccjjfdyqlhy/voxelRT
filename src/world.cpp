@@ -721,12 +721,12 @@ void World::updateCellReady(bool forceReplace) {
     m_cellReadyOn=true;
 }
 void World::setLOD(bool enabled,int start,int radius) {
-    start=std::max(2,std::min(128,start));radius=std::max(16,std::min(128,radius));
+    start=std::max(2,std::min(128,start));radius=std::max(16,std::min(1024,radius));
     if(enabled==m_lodEnabled && start==m_lodStart && radius==m_farRadius)return;
     bool levelChanged=enabled!=m_lodEnabled||start!=m_lodStart;
     if(levelChanged && m_packed)for(int i=0;i<(int)winMeta.size();++i)m_pendingMesh.push_back(i);
     m_lodEnabled=enabled;m_lodStart=start;m_farRadius=radius;m_farDirty=true;++m_renderVersion;
-    if(!enabled) {m_far={};rt_upload_far(nullptr,0,f3(0,0,0),0);}
+    if(!enabled) {m_far={};rt_upload_far(nullptr,0,0.f);}
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,enabled?(float)start*CHUNK:0.f);
 }
 void World::setViewPosition(float3 position) {
@@ -741,175 +741,253 @@ int World::chunkLODLevel(int slot) const {
     float distance=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),fabsf((y*CHUNK+4)-m_viewPosition.y),fabsf((z*CHUNK+4)-m_viewPosition.z)});
     return distance>m_lodStart*CHUNK*2?2:distance>m_lodStart*CHUNK?1:0;
 }
-// progress of the running far-grid build, per band (each band sweeps its
-// columns z-major; the loading screen's LOD view sweeps with the same order)
-static std::atomic<int> g_farNearDone{0};
-static std::atomic<int> g_farNearTotal{0};
-static std::atomic<int> g_farCoarseDone{0};
-static std::atomic<int> g_farCoarseTotal{0};
+// progress of the running far-grid build: the bands are built one after
+// the other, each sweeping its columns z-major (the loading screen's LOD
+// view sweeps with the same order)
+static std::atomic<int> g_farColsDone{0};
+static std::atomic<int> g_farColsTotal{0};
 
-static FarLODData generateFar(int64_t cx,int64_t cy,int64_t cz,int size,int nearRadius,
-                              std::string directory) {
-    FarLODData f;f.cx=cx;f.cy=cy;f.cz=cz;f.size=size;
-    f.cells.assign((size_t)size*size*size,0);
-    g_farNearDone.store(0,std::memory_order_relaxed);
-    g_farNearTotal.store(0,std::memory_order_relaxed);
-    g_farCoarseDone.store(0,std::memory_order_relaxed);
-    g_farCoarseTotal.store(size*size,std::memory_order_relaxed);
-    if(cy>=16||cy+size<=GEN_MIN_Y/CHUNK){save_read_far_lod(f,directory);
-        g_farCoarseDone.store(size*size,std::memory_order_relaxed);return f;}
-    // the sky layer overlaps this grid? (band field of floating islands)
-    const int64_t skyCell0 = std::max<int64_t>(0, (int64_t)(SKY_BASE_Y/CHUNK) - cy);
-    const int64_t skyCell1 = std::min<int64_t>(size-1, (int64_t)(SKY_TOP_Y/CHUNK) - cy);
-    const bool skyVisible = skyCell0 <= skyCell1;
-    // ---- near band: half-chunk (4-block) cells over the inner ring. The
-    // finer silhouette reads as terrain instead of chunk blocks right
-    // outside the render window; the coarse band covers everything beyond.
-    if(nearRadius>0) {
-        const int ns=nearRadius*4;             // 4-block cells per axis
-        f.nearSize=ns;
-        f.nearCells.assign((size_t)ns*ns*ns,0);
-        g_farNearTotal.store(ns*ns,std::memory_order_relaxed);
-        const int64_t obx=cx*CHUNK,oby=cy*CHUNK,obz=cz*CHUNK;
-        for(int nz=0;nz<ns;++nz) {
-            for(int nx=0;nx<ns;++nx) {
-                g_farNearDone.store(nz*ns+nx+1,std::memory_order_relaxed);
+// The far terrain is drawn from concentric square bands of cells around the
+// view: the finest band sits just outside the render window (half-chunk
+// cells), the next one uses one cell per chunk, the outermost one half that
+// again. A band that a finer band already covers completely is dropped, so
+// the default radius keeps exactly the two bands the game has always had.
+//
+// The Y axis of a band is a slab: only the rows that carry something are
+// stored. The empty air above the terrain must not be paid for - that is
+// what keeps a 1024 chunk radius inside a sane amount of memory.
+struct BandPlan { int cellBlocks; int half; bool sky; bool cube; };
+
+// the bands of a far radius: the fine ring, the chunk band and the coarse
+// shell. The chunk band always exists: it is the one that carries the saved
+// proxies and the live edits, one cell per chunk. The coarse shell only
+// appears when the radius reaches past the chunk band.
+static int planBands(int radius,int winHalf,BandPlan plans[3]) {
+    const int nearHalf =std::min(radius,std::max(64,winHalf+8));
+    const int chunkHalf=std::min(radius,256);
+    // The coarse shell halves its resolution as it grows: its cell count
+    // stays at 512 per axis, so a 1024 chunk radius does not turn into a
+    // million-cell walk (and the grid stays small enough to stay cached).
+    int shellBlocks=16;
+    while(2*radius*CHUNK/shellBlocks>512) shellBlocks*=2;
+    const int shellAlign=std::max(1,shellBlocks/CHUNK);
+    const int farHalf  =(radius/shellAlign)*shellAlign;
+    int n=0;
+    plans[n++]={4,nearHalf,true,true};
+    plans[n++]={8,chunkHalf,false,false};
+    if(farHalf>chunkHalf) plans[n++]={shellBlocks,farHalf,false,false};
+    return n;
+}
+
+// the band row that holds the world block row y
+static inline int bandRowOf(int64_t y,int64_t oby,int cellBlocks) {
+    return (int)floorDiv(y-oby,cellBlocks);
+}
+
+// One band: the terrain column of every cell, then the slab that holds
+// them. The columns are sampled first, so the slab can be cut down to the
+// rows that really carry something.
+static void buildBand(FarBand& b,bool sky) {
+    const int cb=b.cellBlocks,size=b.size;
+    const int64_t obx=b.ox*CHUNK,oby=b.oy*CHUNK,obz=b.oz*CHUNK;
+    struct Col { int top; uint8_t surf; uint8_t water; };
+    std::vector<Col> cols;
+    int maxTop=INT_MIN,maxSea=INT_MIN;
+    // a band that floats above the terrain carries only the sky islands
+    const bool skipTerrain=b.oy>=16;
+    if(!skipTerrain) {
+        cols.resize((size_t)size*size);
+        for(int z=0;z<size;++z) {
+            for(int x=0;x<size;++x) {
                 int top;uint8_t surface;bool water;
-                terrainLODColumn(obx+nx*4+2,obz+nz*4+2,top,surface,water);
-                int topCell=floorDiv(top-oby,4);
-                if(topCell>=ns)topCell=ns-1;
-                if(topCell>=0) {
-                    for(int c=0;c<=topCell;++c)
-                        f.nearCells[((size_t)nz*ns+c)*ns+nx]=c==topCell?surface:MAT_STONE;
-                    f.includeNearY(0);f.includeNearY(topCell);
-                }
-                if(water) {
-                    int seaTop=floorDiv(-oby,4);   // cell containing sea level 0
-                    if(seaTop>=ns)seaTop=ns-1;
-                    for(int c=topCell+1;c<=seaTop;++c) {
-                        if(c<0||c>=ns)continue;
-                        f.nearCells[((size_t)nz*ns+c)*ns+nx]=MAT_WATER;
-                        f.includeNearY(c);
-                    }
-                }
-                if(skyVisible) {
-                    int64_t spans[6];
-                    int n=skyLODSpans(obx+nx*4+2,obz+nz*4+2,spans);
-                    for(int i=0;i<n;++i) {
-                        int64_t c0=std::max<int64_t>(0,floorDiv(spans[i*2]-oby,4));
-                        int64_t c1=std::min<int64_t>(ns-1,floorDiv(spans[i*2+1]-1-oby,4));
-                        for(int64_t c=c0;c<=c1;++c)
-                            f.nearCells[((size_t)nz*ns+c)*ns+nx]= c==c1?MAT_GRASS:MAT_STONE;
-                        if(c0<=c1){f.includeNearY((int)c0);f.includeNearY((int)c1);}
-                    }
+                terrainLODColumn(obx+(int64_t)x*cb+cb/2,obz+(int64_t)z*cb+cb/2,
+                                 top,surface,water);
+                cols[(size_t)z*size+x]=Col{top,surface,(uint8_t)(water?1:0)};
+                if(top>maxTop)maxTop=top;
+                if(water)maxSea=std::max(maxSea,bandRowOf(0,oby,cb));
+            }
+            g_farColsDone.fetch_add(size,std::memory_order_relaxed);
+        }
+    } else g_farColsDone.fetch_add(size*size,std::memory_order_relaxed);
+    // the rows the band keeps: the world bottom up to the highest terrain
+    int rowLo=0,rowHi=-1;
+    if(!skipTerrain) {
+        rowLo=std::max(0,bandRowOf(GEN_MIN_Y,oby,cb));
+        const int rTop=std::min(size-1,bandRowOf(maxTop,oby,cb));
+        const int rSea=(maxSea==INT_MIN)?-1:std::min(size-1,maxSea);
+        rowHi=std::max(rTop,rSea);
+        if(rowHi<rowLo){rowLo=0;rowHi=-1;}
+    }
+    b.minY=rowLo;b.maxY=rowHi;
+    b.row0=b.cube?0:rowLo;
+    b.rows=b.cube?size:std::max(0,rowHi-rowLo+1);
+    b.cells.assign((size_t)size*size*b.rows,MAT_EMPTY);
+    // the terrain columns: stone up to the surface, water up to the sea
+    if(!skipTerrain) {
+        for(int z=0;z<size;++z)
+            for(int x=0;x<size;++x) {
+                const Col& c=cols[(size_t)z*size+x];
+                const int top=std::min(rowHi,bandRowOf(c.top,oby,cb));
+                for(int r=rowLo;r<=top;++r)
+                    b.set(x,r,z,r==top?c.surf:MAT_STONE);
+                if(c.water) {
+                    const int sea=bandRowOf(0,oby,cb);
+                    for(int r=top+1;r<=std::min(sea,rowHi);++r)
+                        b.set(x,r,z,MAT_WATER);
                 }
             }
-        }
     }
-    // ---- coarse band: one cell per chunk, the coarsest LOD (one colour
-    // block per chunk); saved proxies overlay it at the end
-    for(int z=0;z<size;++z) for(int x=0;x<size;++x) {
-        g_farCoarseDone.store(z*size+x+1,std::memory_order_relaxed);
-        int top;uint8_t surface;bool water;
-        terrainLODColumn((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,top,surface,water);
-        int minY=std::max<int64_t>(0,GEN_MIN_Y/CHUNK-cy),maxY=std::min<int64_t>(size-1,floorDiv(top,CHUNK)-cy);
-        for(int y=minY;y<=maxY;++y) f.cells[((size_t)z*size+y)*size+x]=y==maxY?surface:MAT_STONE;
-        if(minY<=maxY){f.includeY(minY);f.includeY(maxY);}
-        if(water) for(int64_t ay=floorDiv(top,CHUNK)+1;ay<=0;++ay) {
-            int64_t y=ay-cy;if(y>=0&&y<size){f.cells[((size_t)z*size+y)*size+x]=MAT_WATER;f.includeY((int)y);}
-        }
-        if(skyVisible) {
-            int64_t spans[6];
-            int n=skyLODSpans((cx+x)*CHUNK+CHUNK/2,(cz+z)*CHUNK+CHUNK/2,spans);
-            for(int i=0;i<n;++i) {
-                int64_t y0=std::max<int64_t>(skyCell0,floorDiv(spans[i*2],CHUNK)-cy);
-                int64_t y1=std::min<int64_t>(skyCell1,floorDiv(spans[i*2+1]-1,CHUNK)-cy);
-                for(int64_t y=y0;y<=y1;++y)
-                    f.cells[((size_t)z*size+y)*size+x]= y==y1?MAT_GRASS:MAT_STONE;
-                if(y0<=y1){f.includeY((int)y0);f.includeY((int)y1);}
+    // the floating islands: only the fine band carries them (a coarse band
+    // would have to pay for the empty rows between them and the terrain)
+    if(sky) {
+        for(int z=0;z<size;++z)
+            for(int x=0;x<size;++x) {
+                int64_t spans[6];
+                const int n=skyLODSpans(obx+(int64_t)x*cb+cb/2,
+                                        obz+(int64_t)z*cb+cb/2,spans);
+                for(int i=0;i<n;++i) {
+                    const int64_t y0=spans[i*2],y1=spans[i*2+1]-1;
+                    if(y1<oby||y0>=oby+(int64_t)size*cb)continue;  // outside
+                    const int r0=std::max(0,bandRowOf(y0,oby,cb));
+                    const int r1=std::min(size-1,bandRowOf(y1,oby,cb));
+                    for(int r=r0;r<=r1;++r)
+                        b.set(x,r,z,r==r1?MAT_GRASS:MAT_STONE);
+                    if(r0<=r1){b.minY=std::min(b.minY,r0);b.maxY=std::max(b.maxY,r1);}
+                }
             }
-        }
     }
-    save_read_far_lod(f,directory);
-    return f;
+}
+
+// the build of one band: the whole grid is walked column by column
+static FarBand runBandJob(const World::FarJob& j) {
+    FarBand b;
+    b.cellBlocks=j.cellBlocks;b.cube=j.cube;
+    b.ox=j.cx-j.half;b.oy=j.cy-j.half;b.oz=j.cz-j.half;
+    b.size=2*j.half*CHUNK/j.cellBlocks;
+    buildBand(b,j.sky);
+    return b;
 }
 void World::overlayFarEdits() {
-    if(!m_far.size)return;
+    FarBand* b=m_far.chunkBand();
+    if(!b)return;
     for(auto& entry:m_cache) {
         const auto& k=entry.first; const auto& c=*entry.second;
         if(!c.dirty&&!c.snapshot) continue;
-        int64_t x=k.x-m_far.cx,y=k.y-m_far.cy,z=k.z-m_far.cz;
-        if(x<0||y<0||z<0||x>=m_far.size||y>=m_far.size||z>=m_far.size)continue;
+        int x,row,z;
+        if(!b->cellOf(k.x,k.y,k.z,x,row,z))continue;
+        // the edit can sit above the terrain: the slab grows for it
+        if(!b->growTo(row))continue;
         uint8_t mats[CHUNK_CELLS];
         for(int i=0;i<CHUNK_CELLS;++i) mats[i]=c.cells[i]==MAT_SUBDIV?(c.subdiv[i]>=0?lodSubMaterial(&c.sub[(size_t)c.subdiv[i]*SUB_CELLS]):0):c.cells[i];
         uint8_t proxy=dominant(mats,CHUNK_CELLS);
-        m_far.cells[((size_t)z*m_far.size+y)*m_far.size+x]=proxy;
-        if(proxy)m_far.includeY((int)y);
+        b->set(x,row,z,proxy);
+        if(proxy){b->minY=std::min(b->minY,row);b->maxY=std::max(b->maxY,row);}
     }
 }
+// The bands follow the view on their own cadence: the fine ring every few
+// chunks (it sits right outside the render window), the coarse shell only
+// every few hundred (its half width is that big, and rebuilding it costs
+// a million terrain columns).
 void World::beginFarLOD() {
     if(!m_lodEnabled || m_farFuture.valid())return;
-    const int radius=std::max(m_farRadius,std::max({winChunksX,winChunksY,winChunksZ})/2+8);
-    const int size=radius*2;
-    // the near band covers the ring just outside the window (at least the
-    // window's own extent) but never exceeds ~64 chunks: its half-chunk
-    // grid costs 8 bytes per covered chunk
-    const int nearRadius=std::min(radius,
-        std::max(64,std::max({winChunksX,winChunksY,winChunksZ})/2+8));
-    int64_t cx=winCX+(int64_t)floorf(m_viewPosition.x/CHUNK)-radius;
-    int64_t cy=winCY+(int64_t)floorf(m_viewPosition.y/CHUNK)-radius;
-    int64_t cz=winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK)-radius;
-    m_farFuture=std::async(std::launch::async,generateFar,cx,cy,cz,size,nearRadius,m_sceneDirectory);
+    const int winHalf=std::max({winChunksX,winChunksY,winChunksZ})/2;
+    BandPlan plans[3];
+    const int n=planBands(m_farRadius,winHalf,plans);
+    if(m_far.bandCount!=n){m_far=FarLODData{};m_far.bandCount=n;}
+    std::vector<FarJob> jobs;
+    for(int i=0;i<n;++i) {
+        const int align=std::max(1,plans[i].cellBlocks/CHUNK);
+        const int64_t cx=(winCX+(int64_t)floorf(m_viewPosition.x/CHUNK))/align*align;
+        const int64_t cy=(winCY+(int64_t)floorf(m_viewPosition.y/CHUNK))/align*align;
+        const int64_t cz=(winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK))/align*align;
+        const FarBand& b=m_far.bands[i];
+        // the band is still good enough while the view stayed inside its
+        // own slack (a quarter of its half width)
+        const int64_t slack=std::max(4,plans[i].half/8);
+        if(b.size>0 && b.cellBlocks==plans[i].cellBlocks &&
+           std::abs(b.ox+plans[i].half-cx)<slack &&
+           std::abs(b.oy+plans[i].half-cy)<slack &&
+           std::abs(b.oz+plans[i].half-cz)<slack) continue;
+        FarJob j;
+        j.index=i;j.cx=cx;j.cy=cy;j.cz=cz;j.half=plans[i].half;
+        j.cellBlocks=plans[i].cellBlocks;j.sky=plans[i].sky;j.cube=plans[i].cube;
+        jobs.push_back(j);
+    }
+    if(jobs.empty())return;
+    g_farColsDone.store(0,std::memory_order_relaxed);
+    int total=0;
+    for(const auto& j:jobs) {
+        const int cells=2*j.half*CHUNK/j.cellBlocks;
+        total+=cells*cells;
+    }
+    g_farColsTotal.store(total,std::memory_order_relaxed);
+    m_farFuture=std::async(std::launch::async,[jobs,dir=m_sceneDirectory]() {
+        std::vector<std::pair<int,FarBand>> out;
+        out.reserve(jobs.size());
+        for(const auto& j:jobs) {
+            FarBand b=runBandJob(j);
+            // the saved proxies overlay the chunk band
+            if(b.cellBlocks==CHUNK)save_read_far_lod(b,dir);
+            out.emplace_back(j.index,std::move(b));
+        }
+        return out;
+    });
 }
-// upload both LOD bands of a far grid (origin in window-local blocks)
-static void uploadFarGrid(const FarLODData& f,float3 origin,float distance) {
-    const bool nearOn=f.nearSize>0&&!f.nearCells.empty()&&f.nearMaxY>=f.nearMinY;
-    rt_upload_far(f.cells.data(),f.size,origin,distance,f.minY,f.maxY,
-                  nearOn?f.nearCells.data():nullptr,f.nearSize,
-                  nearOn?f.nearMinY:0,nearOn?f.nearMaxY:-1);
+// upload the LOD bands (the origins are window-local blocks)
+static void uploadFarGrid(const FarLODData& f,int64_t winCX,int64_t winCY,int64_t winCZ,
+                          float distance) {
+    FarBandUpload up[3];
+    for(int i=0;i<3;++i) {
+        const FarBand& b=f.bands[i];
+        up[i].cells=b.cells.empty()?nullptr:b.cells.data();
+        up[i].size=b.size;
+        up[i].rows=b.rows;
+        up[i].row0=b.row0;
+        up[i].cellBlocks=b.cellBlocks;
+        up[i].minY=b.minY;
+        up[i].maxY=b.maxY;
+        up[i].origin=f3((float)((b.ox-winCX)*CHUNK),(float)((b.oy-winCY)*CHUNK),
+                        (float)((b.oz-winCZ)*CHUNK));
+    }
+    rt_upload_far(up,f.bandCount,distance);
 }
 void World::updateFarLOD(bool wait) {
     if(!m_lodEnabled)return;
-    const int radius=std::max(m_farRadius,std::max({winChunksX,winChunksY,winChunksZ})/2+8);
-    const int size=radius*2;
-    int64_t cx=winCX+(int64_t)floorf(m_viewPosition.x/CHUNK)-radius,cy=winCY+(int64_t)floorf(m_viewPosition.y/CHUNK)-radius,cz=winCZ+(int64_t)floorf(m_viewPosition.z/CHUNK)-radius;
-    bool moved=!m_far.size||m_far.size!=size||std::abs(cx-m_far.cx)>=8||std::abs(cy-m_far.cy)>=8||std::abs(cz-m_far.cz)>=8;
-    if(m_farFuture.valid() && (wait||m_farFuture.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
-        FarLODData ready=m_farFuture.get();
-        if(ready.size==size && std::abs(cx-ready.cx)<8 && std::abs(cy-ready.cy)<8 && std::abs(cz-ready.cz)<8) {
-            m_far=std::move(ready);overlayFarEdits();
-            uploadFarGrid(m_far,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK);
-            m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
-        }
-        moved=!m_far.size||m_far.size!=size||std::abs(cx-m_far.cx)>=8||std::abs(cy-m_far.cy)>=8||std::abs(cz-m_far.cz)>=8;
-    }
-    if(moved && !m_farFuture.valid()) {
-        beginFarLOD();
-        if(wait){updateFarLOD(true);return;}
-    } else if(m_farDirty && m_far.size && !m_farFuture.valid()) {
-        overlayFarEdits();uploadFarGrid(m_far,f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),(float)radius*CHUNK);
+    if(m_farFuture.valid() &&
+       (wait||m_farFuture.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
+        auto ready=m_farFuture.get();
+        for(auto& r:ready) if(r.first>=0&&r.first<3) m_far.bands[r.first]=std::move(r.second);
+        m_far.size=m_farRadius*2;
+        overlayFarEdits();
+        uploadFarGrid(m_far,winCX,winCY,winCZ,(float)m_farRadius*CHUNK);
         m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
     }
-    if(m_far.size)rt_set_far_origin(f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)));
+    if(!m_farFuture.valid()) {
+        if(m_farDirty && m_far.size) {
+            overlayFarEdits();
+            uploadFarGrid(m_far,winCX,winCY,winCZ,(float)m_farRadius*CHUNK);
+            m_farDirty=false;m_farRefreshOnSlide=false;++m_renderVersion;
+        }
+        beginFarLOD();
+        if(wait&&m_farFuture.valid()){updateFarLOD(true);return;}
+    }
+    // the window slid: the bands move with it (the data stays put)
+    for(int i=0;i<3;++i) {
+        const FarBand& b=m_far.bands[i];
+        if(!b.size)continue;
+        rt_set_far_origin(i,f3((float)((b.ox-winCX)*CHUNK),(float)((b.oy-winCY)*CHUNK),
+                              (float)((b.oz-winCZ)*CHUNK)));
+    }
 }
 void World::waitFarLOD(){updateFarLOD(true);}
 void World::tickFarLOD(){updateFarLOD(false);}
 float World::farBuildProgress() const {
-    int nt=g_farNearTotal.load(std::memory_order_relaxed);
-    int nd=g_farNearDone.load(std::memory_order_relaxed);
-    int ct=g_farCoarseTotal.load(std::memory_order_relaxed);
-    int cd=g_farCoarseDone.load(std::memory_order_relaxed);
-    int total=nt+ct;
+    int total=g_farColsTotal.load(std::memory_order_relaxed);
     if(total<=0)return 1.f;
-    int done=std::min(nd,nt)+std::min(cd,ct);
+    int done=g_farColsDone.load(std::memory_order_relaxed);
     return done>=total?1.f:(float)done/(float)total;
 }
-float World::farCoarseProgress() const {
-    int total=g_farCoarseTotal.load(std::memory_order_relaxed);
-    if(total<=0)return 1.f;
-    int done=g_farCoarseDone.load(std::memory_order_relaxed);
-    return done>=total?1.f:(float)done/(float)total;
-}
+float World::farCoarseProgress() const { return farBuildProgress(); }
 
 // The cached stable light is only valid for the daylight it accumulated
 // under. A significant change (the sun rising, setting or passing a cloud
@@ -988,11 +1066,9 @@ void World::syncGPU(bool stream) {
         // proxies while this world's asynchronous terrain is still building.
         if(m_lodEnabled && m_far.size) {
             overlayFarEdits();
-            uploadFarGrid(m_far,
-                f3((float)((m_far.cx-winCX)*CHUNK),(float)((m_far.cy-winCY)*CHUNK),(float)((m_far.cz-winCZ)*CHUNK)),
-                (float)m_farRadius*CHUNK);
+            uploadFarGrid(m_far,winCX,winCY,winCZ,(float)m_farRadius*CHUNK);
             m_farDirty=false;m_farRefreshOnSlide=false;
-        } else rt_upload_far(nullptr,0,f3(0,0,0),0);
+        } else rt_upload_far(nullptr,0,0.f);
     }
     updateFarLOD();
 }

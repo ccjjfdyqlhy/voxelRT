@@ -109,19 +109,24 @@ DragItem g_drag;
 // line fades when its text changes.
 
 // ---------------------------------------------------------------- layout
-constexpr int SLOT = 52, SGAP = 6;
-int hotbarW() { return 9 * (SLOT + SGAP) - SGAP; }
+// The item screen is ONE window in the middle of the screen holding the
+// catalog and the backpack. While it is open the hotbar shrinks and rides up
+// to dock against the window's bottom edge, so the whole inventory reads as
+// a single object instead of three separate strips.
+constexpr int SLOT = 52, SGAP = 6;        // hotbar slot, at full size
+constexpr int BSLOT = 38, BGAP = 5;       // backpack cells, inside the window
+constexpr int DOCK_GAP = 10;              // gap between window and hotbar
+constexpr float HOT_SCALE = 0.62f;        // the hotbar's size while docked
+
+// 0 = the item window is closed, 1 = fully open. g_catAnim is the existing
+// eased open/close clock, so every docked piece rides the same curve.
+float gearAnim() { return easeOutCubic(clamp01(g_catAnim)); }
+
+int slotPx()  { return (int)lroundf((float)SLOT * (1.f + (HOT_SCALE - 1.f) * gearAnim())); }
+int slotGapPx(){ return (int)lroundf((float)SGAP * (1.f + (HOT_SCALE - 1.f) * gearAnim())); }
+int hotbarW() { return 9 * (slotPx() + slotGapPx()) - slotGapPx(); }
 int hotbarX() { return (g_winW - hotbarW()) / 2; }
-int hotbarY() { return 24; }
-void slotRect(int i, int& x, int& y) { x = hotbarX() + i * (SLOT + SGAP); y = hotbarY(); }
-// the four backpack rows sit directly on the hotbar, sharing its pitch, so
-// the Alt column and the catalog's inventory grid line up with the slots
-void invCellRect(int row, int col, int& x, int& y) {
-    x = hotbarX() + col * (SLOT + SGAP);
-    y = hotbarY() + (row + 1) * (SLOT + SGAP);
-}
-// the bottom band the catalog must leave for the backpack grid + hotbar
-int invReserve() { return hotbarY() + 4 * (SLOT + SGAP) + 14; }
+
 // The catalog is a compact, scrollable grid with category tabs. Entries are
 // filtered by tab; the grid indexes the FILTERED list.
 constexpr int CELL_W = 72, CELL_H = 58, COLS = 9, PAD = 14, HEADER = 36, FOOTER = 26;
@@ -158,25 +163,56 @@ void catRefilter() {
 }
 int catN() { return (int)g_catFiltered.size(); }
 int catRows() { return (catN() + COLS - 1) / COLS; }
+// the backpack block inside the window (4 rows of BSLOT cells)
+int invGridH() { return 4 * (BSLOT + BGAP) - BGAP; }
+// vertical budget for the whole window: the screen minus the docked hotbar
+// (which sits under the window) and a margin at the top and bottom
+int panelBudget() {
+    const int hot = (int)lroundf((float)slotPx() + (float)DOCK_GAP * 2.f +
+                                 (float)DOCK_GAP);
+    return g_winH - hot - 24;
+}
+void invCellRect(int row, int col, int& x, int& y);
 int catVisibleRows() {
     int total = catRows();
-    int maxVisible = (g_winH - invReserve() - PAD * 2 - HEADER - FOOTER - TAB_H) / CELL_H;
+    int maxVisible = (panelBudget() - PAD * 2 - HEADER - FOOTER - TAB_H -
+                      invGridH() - PAD) / CELL_H;
     if (maxVisible < 1) maxVisible = 1;
     return total < maxVisible ? total : maxVisible;
 }
 int catMaxScroll() { int m = catRows() - catVisibleRows(); return m < 0 ? 0 : m; }
 int panelW()  { return PAD * 2 + COLS * CELL_W; }
-int panelH()  { return PAD + HEADER + catVisibleRows() * CELL_H + FOOTER + TAB_H + PAD; }
+int panelH()  {
+    return PAD + HEADER + TAB_H + catVisibleRows() * CELL_H +
+           PAD + invGridH() + FOOTER + PAD;
+}
 int panelX()  { return (g_winW - panelW()) / 2 + (int)g_uiShiftX; }
-// centred in the band above the backpack grid, not behind it
+// truly centred in the screen: the hotbar docks under it and nothing else
+// competes for the space
 int panelY()  {
-    return invReserve() + (g_winH - invReserve() - panelH()) / 2 +
-           (int)g_uiShiftY + g_catShiftY;
+    return (g_winH - panelH()) / 2 + (int)g_uiShiftY + g_catShiftY;
+}
+// the four backpack rows, low in the window's content area
+void invCellRect(int row, int col, int& x, int& y) {
+    const int gw = 9 * (BSLOT + BGAP) - BGAP;
+    x = (g_winW - gw) / 2 + col * (BSLOT + BGAP);
+    y = panelY() + PAD + row * (BSLOT + BGAP);
+}
+// The hotbar rides up to sit against the window's bottom edge while the
+// window is open, shrinking as it goes.
+int hotbarY() {
+    const int rest = 24;
+    const int dock = panelY() - slotPx() - DOCK_GAP;
+    return (int)lroundf((float)rest + ((float)dock - (float)rest) * gearAnim());
+}
+void slotRect(int i, int& x, int& y) {
+    x = hotbarX() + i * (slotPx() + slotGapPx());
+    y = hotbarY();
 }
 int catTabRect(int t, int& x, int& y, int& w) {
     w = (panelW() - PAD * 2 - (CT_COUNT - 1) * 6) / CT_COUNT;
     x = panelX() + PAD + t * (w + 6);
-    y = panelY() + PAD + FOOTER;
+    y = panelY() + PAD + invGridH() + FOOTER + catVisibleRows() * CELL_H;
     return w;
 }
 // returns false when the cell is scrolled out of view (i indexes the
@@ -186,7 +222,8 @@ bool cellRect(int i, int& x, int& y) {
     int vrow = row - g_catScroll;
     if (vrow < 0 || vrow >= catVisibleRows()) return false;
     x = panelX() + PAD + col * CELL_W;
-    y = panelY() + PAD + FOOTER + TAB_H + (catVisibleRows() - 1 - vrow) * CELL_H;
+    y = panelY() + PAD + invGridH() + FOOTER + TAB_H +
+        (catVisibleRows() - 1 - vrow) * CELL_H;
     return true;
 }
 
@@ -238,12 +275,12 @@ static void dragStart(int src, int idx, const Item& it, int x, int y) {
 static int dropTarget(int x, int y, int& kind) {
     for (int i = 0; i < 9; ++i) {
         int sx, sy; slotRect(i, sx, sy);
-        if (inRect(x, y, sx, sy, SLOT, SLOT)) { kind = 0; return i; }
+        if (inRect(x, y, sx, sy, slotPx(), slotPx())) { kind = 0; return i; }
     }
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 9; ++c) {
             int cx, cy; invCellRect(r, c, cx, cy);
-            if (inRect(x, y, cx, cy, SLOT, SLOT)) { kind = 1; return r * 9 + c; }
+            if (inRect(x, y, cx, cy, BSLOT, BSLOT)) { kind = 1; return r * 9 + c; }
         }
     return -1;
 }
@@ -276,8 +313,11 @@ bool uiInvPeek() { return g_invOpen; }
 void uiAltHold(bool down) {
     if (down) {
         if (g_screen != SCR_GAME || uiAnyOverlayOpen()) return;
+        // The cursor is only reset when the column OPENS: the key repeat
+        // sends a press every few dozen milliseconds, and resetting on each
+        // of them would throw away the row the wheel had walked to.
+        if (!g_invOpen) g_invCursor = 0;   // the cursor starts on the hotbar slot
         g_invOpen = true;
-        g_invCursor = 0;              // the cursor starts on the hotbar slot
         return;
     }
     if (!g_invOpen) return;
@@ -327,7 +367,7 @@ void uiGameClick(int x, int y) {
     // slot is also a drag source
     for (int i = 0; i < 9; ++i) {
         int sx, sy; slotRect(i, sx, sy);
-        if (inRect(x, y, sx, sy, SLOT, SLOT)) {
+        if (inRect(x, y, sx, sy, slotPx(), slotPx())) {
             g_sel = i;
             if (g_catalog && g_slots[i].mat != MAT_EMPTY)
                 dragStart(2, i, g_slots[i], x, y);
@@ -359,7 +399,7 @@ void uiGameClick(int x, int y) {
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 9; ++c) {
             int cx, cy; invCellRect(r, c, cx, cy);
-            if (!inRect(x, y, cx, cy, SLOT, SLOT)) continue;
+            if (!inRect(x, y, cx, cy, BSLOT, BSLOT)) continue;
             if (g_inv[r * 9 + c].mat != MAT_EMPTY)
                 dragStart(1, r * 9 + c, g_inv[r * 9 + c], x, y);
             return;
@@ -377,25 +417,25 @@ void uiGameDraw() {
     // changes.
     for (int i = 0; i < 9; ++i) {
         int x, y; slotRect(i, x, y);
-        rect((float)x, (float)y, SLOT, SLOT, 0.02f, 0.02f, 0.03f, 0.55f);
-        borderRect((float)x, (float)y, SLOT, SLOT, 1.5f,
+        rect((float)x, (float)y, slotPx(), slotPx(), 0.02f, 0.02f, 0.03f, 0.55f);
+        borderRect((float)x, (float)y, slotPx(), slotPx(), 1.5f,
                    0.55f, 0.55f, 0.60f, 0.8f);
         char num[2] = { (char)('1' + i), 0 };
         setCol(0.80f, 0.80f, 0.85f, 0.9f);
-        drawText(x + 3.f, y + SLOT - LP_EM - 3.f, 1.0f, num);
+        drawText(x + 3.f, y + slotPx() - LP_EM - 3.f, 1.0f, num);
         if (g_slots[i].mat != MAT_EMPTY) {
             const float pop = (i == g_sel) ? (1.f + 0.18f * g_hotPop) : 1.f;
             drawIcon(g_slots[i].mat, g_slots[i].shape,
-                     x + SLOT * 0.5f, y + SLOT * 0.5f - 2.f, 30.f * pop);
+                     x + slotPx() * 0.5f, y + slotPx() * 0.5f - 2.f, 30.f * pop);
         }
     }
     // the sliding selection frame
     {
         const float fx = (float)lroundf(g_hotSelX);
         const float fy = (float)lroundf(g_hotSelY);
-        borderRect(fx, fy, SLOT, SLOT, 3.f, 1.f, 1.f, 1.f, 0.95f);
+        borderRect(fx, fy, slotPx(), slotPx(), 3.f, 1.f, 1.f, 1.f, 0.95f);
         // a soft glow under the frame
-        rect(fx + 3.f, fy + 3.f, SLOT - 6.f, SLOT - 6.f,
+        rect(fx + 3.f, fy + 3.f, slotPx() - 6.f, slotPx() - 6.f,
              1.f, 1.f, 1.f, 0.05f);
     }
 
@@ -410,19 +450,19 @@ void uiGameDraw() {
             if (p <= 0.015f) break;   // the stagger fills bottom-up
             const float saveFade = g_fade;
             g_fade = saveFade * p;
-            const float cy = (float)(colY + (k + 1) * (SLOT + SGAP))
+            const float cy = (float)(colY + (k + 1) * (slotPx() + SGAP))
                            - (1.f - p) * 30.f;   // rises out of the hotbar
-            rect((float)colX, cy, SLOT, SLOT, 0.03f, 0.03f, 0.05f, 0.80f);
-            borderRect((float)colX, cy, SLOT, SLOT, 1.5f,
+            rect((float)colX, cy, slotPx(), slotPx(), 0.03f, 0.03f, 0.05f, 0.80f);
+            borderRect((float)colX, cy, slotPx(), slotPx(), 1.5f,
                        0.55f, 0.55f, 0.60f, 0.8f);
             const Item& it = g_inv[k * 9 + g_sel];
             if (it.mat != MAT_EMPTY)
                 drawIcon(it.mat, it.shape,
-                         colX + SLOT * 0.5f, cy + SLOT * 0.5f - 2.f, 30.f);
+                         colX + slotPx() * 0.5f, cy + slotPx() * 0.5f - 2.f, 30.f);
             if (g_invCursor == k + 1) {   // the cell under the cursor
-                borderRect((float)colX, cy, SLOT, SLOT, 3.f,
+                borderRect((float)colX, cy, slotPx(), slotPx(), 3.f,
                            0.55f, 0.95f, 1.f, 0.95f);
-                rect((float)colX + 3.f, cy + 3.f, SLOT - 6.f, SLOT - 6.f,
+                rect((float)colX + 3.f, cy + 3.f, slotPx() - 6.f, slotPx() - 6.f,
                      0.55f, 0.95f, 1.f, 0.08f);
             }
             g_fade = saveFade;
@@ -434,10 +474,10 @@ void uiGameDraw() {
         const float la = easeOutCubic(clamp01(g_invAnim * 1.4f - 0.2f));
         if (la > 0.01f && nm[0]) {
             int nw = textW(nm, 0.9f);
-            float nx = (float)colX + SLOT + 10.f;
+            float nx = (float)colX + slotPx() + 10.f;
             if (nx + (float)nw > (float)g_winW - 8.f)   // right edge: flip left
                 nx = (float)colX - 10.f - (float)nw;
-            float ny = (float)(colY + 4 * (SLOT + SGAP)) + 6.f;
+            float ny = (float)(colY + 4 * (slotPx() + SGAP)) + 6.f;
             const float saveFade = g_fade;
             g_fade = saveFade * la;
             rect(nx - 6.f, ny - 4.f, (float)nw + 12.f, (float)(LP_EM + 8),
@@ -511,20 +551,30 @@ void uiGameDraw() {
         rect(gx, gy0 + ty, 4.f, h, 0.62f, 0.68f, 0.78f, 0.95f);
     }
 
-    // ---- the backpack: the four rows above the hotbar, sharing its pitch.
+    // ---- the backpack, inside the same window as the catalog: a labelled
+    // divider separates the two halves of the item screen
+    {
+        const int iw = 9 * (BSLOT + BGAP) - BGAP;
+        const int ix = (g_winW - iw) / 2;
+        const int iy = panelY() + PAD;
+        const int top = iy + 4 * (BSLOT + BGAP) - BGAP;
+        rect((float)ix, (float)top + 8.f, (float)iw, 1.f, 1.f, 1.f, 1.f, 0.10f);
+        setCol(0.62f, 0.66f, 0.74f, 1.f);
+        drawText((float)ix, (float)top + 14.f, 0.8f, "BACKPACK");
+    }
     // Items drag in from the catalog (or move between slots)
     for (int r = 0; r < 4; ++r)
         for (int c = 0; c < 9; ++c) {
             int bx, by; invCellRect(r, c, bx, by);
-            rect((float)bx, (float)by, SLOT, SLOT, 0.02f, 0.02f, 0.03f, 0.55f);
-            if (inRect(g_mx, g_my, bx, by, SLOT, SLOT))
-                rect((float)bx, (float)by, SLOT, SLOT, 1.f, 1.f, 1.f, 0.10f);
-            borderRect((float)bx, (float)by, SLOT, SLOT, 1.5f,
+            rect((float)bx, (float)by, BSLOT, BSLOT, 0.02f, 0.02f, 0.03f, 0.55f);
+            if (inRect(g_mx, g_my, bx, by, BSLOT, BSLOT))
+                rect((float)bx, (float)by, BSLOT, BSLOT, 1.f, 1.f, 1.f, 0.10f);
+            borderRect((float)bx, (float)by, BSLOT, BSLOT, 1.5f,
                        0.55f, 0.55f, 0.60f, 0.8f);
             const Item& it = g_inv[r * 9 + c];
             if (it.mat != MAT_EMPTY)
                 drawIcon(it.mat, it.shape,
-                         bx + SLOT * 0.5f, by + SLOT * 0.5f - 2.f, 30.f);
+                         bx + BSLOT * 0.5f, by + BSLOT * 0.5f - 2.f, 30.f);
         }
     // the drop target glows while an item is held over it
     if (g_drag.active) {
@@ -532,9 +582,10 @@ void uiGameDraw() {
         int idx = dropTarget(g_mx, g_my, kind);
         if (idx >= 0) {
             int dx, dy;
+            const int zz = (kind == 0) ? slotPx() : BSLOT;
             if (kind == 0) slotRect(idx, dx, dy);
             else           invCellRect(idx / 9, idx % 9, dx, dy);
-            borderRect((float)dx, (float)dy, SLOT, SLOT, 3.f,
+            borderRect((float)dx, (float)dy, (float)zz, (float)zz, 3.f,
                        0.55f, 0.95f, 1.f, 0.9f);
         }
     }

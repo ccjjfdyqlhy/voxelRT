@@ -106,4 +106,4 @@ void save_journal_sphere_remove(const SphereD& s); // matched by value
 // Read-only far-LOD snapshots: capture the directory on the main thread, then
 // decode coarse saved chunks in a worker without mutating the world cache.
 std::string save_scene_directory();
-void save_read_far_lod(FarLODData& grid,const std::string& directory);
+void save_read_far_lod(FarBand& band,const std::string& directory);

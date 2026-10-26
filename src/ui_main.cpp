@@ -122,31 +122,43 @@ static void drawTitleSequence() {
     }
 }
 
-// the resting main menu's veil over the title scene: a flat darkening plus
-// the left-docked column scrim, so the buttons stay readable
-static void menuScrimLight() {
-    rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.30f);
+// The louver wipe that hands the title over to the menu: vertical slats of
+// black sweeping from the left edge to the right, each one clearing as the
+// front passes it. The slat alphas ride a sin() envelope, so the wipe fades
+// in and out instead of popping at either end.
+//
+// The slats share their edges exactly. They used to be one pixel wider than
+// their slot, so every neighbour overlapped by a pixel and the overlap was
+// blended twice - a dark seam ran down every slat boundary and the moving
+// shadow behind the title was cut into strips.
+static void drawBlinds(float progress) {
+    if (progress <= 0.001f || progress >= 0.999f) return;
+    const int N = 14;                                 // slats across
+    const float w = (float)g_winW / (float)N;
+    const float env = sinf(progress * 3.14159265f);    // 0 at both ends
+    for (int i = 0; i < N; ++i) {
+        const float front = (float)i / (float)N * 0.55f;  // stagger
+        const float p = clamp01((progress - front) / 0.45f);
+        const float a = (1.f - p) * env * 0.96f;
+        if (a <= 0.003f) continue;
+        // exact edges: the slat ends where the next one starts
+        rect((float)i * w, 0.f, w, (float)g_winH, 0.f, 0.f, 0.f, a);
+    }
 }
 
 // The darkening scrim behind the left-docked menu column, so the buttons and
 // the hint line stay readable over the title scene. It only covers the
-// column's side of the screen and fades out towards the middle. The strips
-// overlap by a pixel so no seams show between them, and they are drawn back
-// to front so the pooled alpha builds the gradient smoothly.
+// column's side of the screen and fades out towards the middle.
+//
+// It is ONE quad with a ramp texture (scrimGradient in the engine). The old
+// version drew 64 translucent strips that overlapped by 1.5 pixels to hide
+// the seams - but an overlap is blended twice, so every strip boundary
+// turned into a dark vertical line, and those lines cut the moving cloud
+// shadow behind the title into stripes.
 static void menuScrim(float alpha) {
     if (alpha <= 0.002f) return;
     const float w = (float)g_winW * 0.62f;   // fades out before the middle
-    const int strips = 64;
-    for (int i = 0; i < strips; ++i) {
-        // t = 0 at the left edge (darkest), 1 at the fade-out end
-        const float t0 = (float)i / (float)strips;
-        const float t1 = (float)(i + 1) / (float)strips;
-        const float a = 0.46f * (1.f - (t0 + t1) * 0.5f) * (1.f - (t0 + t1) * 0.5f);
-        if (a < 0.003f) continue;
-        const float x0 = w * t0;
-        const float x1 = w * t1;
-        rect(x0, 0.f, x1 - x0 + 1.5f, (float)g_winH, 0.f, 0.f, 0.f, a * alpha);
-    }
+    scrimGradient(0.f, 0.f, w, (float)g_winH, alpha);
 }
 
 } // namespace
@@ -188,12 +200,18 @@ void uiMainDraw() {
         setCol(0.55f, 0.55f, 0.60f, chrome * staggerAlpha(3));
         drawText((float)pauseBtnX(), 40.f, 1.0f,
                  "WASD move   double-tap Space fly   E items   F3 HUD");
+        // the louver wipe runs last, on top of the settled menu, so the hand
+        // -over is a wipe and not a cut
+        drawBlinds(L.blinds);
         return;
     }
 
-    // ---- resting main menu (after the intro, or after coming back)
-    // the resting menu keeps the scene a little dimmed behind the column
-    menuScrimLight();
+    // ---- resting main menu (after the intro, or after coming back).
+    // This has to be the intro's final frame exactly: the same veil and the
+    // same scrim. The old code swapped to a flat menuScrimLight() here,
+    // which made the hand-over pop.
+    titleSceneVeil(0.13f);
+    menuScrim(1.f);
     setCol(1.f, 1.f, 1.f, 1.f);
     drawText((float)pauseBtnX(),
              pauseBtnY(0) + PBTN_GAP + 60.f - LP_EM * 2.f,

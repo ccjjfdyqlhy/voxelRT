@@ -653,25 +653,37 @@ void save_journal_sphere_remove(const SphereD& s) {
 }
 
 std::string save_scene_directory(){return std::filesystem::absolute(g_sceneDir).string();}
-void save_read_far_lod(FarLODData& grid,const std::string& directory) {
+// The save's far-LOD proxies overlay the band that carries one cell per
+// chunk: every visited chunk keeps the material its far LOD would show.
+void save_read_far_lod(FarBand& band,const std::string& directory) {
+    if(band.size<=0||band.rows<=0)return;
     DIR* dir=opendir(directory.c_str());if(!dir)return;
+    const int64_t cc=std::max<int64_t>(1,band.cellBlocks/CHUNK);
+    const int64_t x1=band.ox+(int64_t)band.size*cc;
+    // the Y axis is a slab: the kept rows start at row0
+    const int64_t y0=band.oy+(int64_t)band.row0*cc;
+    const int64_t y1=band.oy+(int64_t)(band.row0+band.rows)*cc;
+    const int64_t z1=band.oz+(int64_t)band.size*cc;
     while(dirent* entry=readdir(dir)) {
         long long sx,sy,sz;char suffix;
         if(sscanf(entry->d_name,"set_%lld_%lld_%lld.bin%c",&sx,&sy,&sz,&suffix)!=3)continue;
-        if(sx*SET_CHUNKS>=grid.cx+grid.size||(sx+1)*SET_CHUNKS<=grid.cx ||
-           sy*SET_CHUNKS>=grid.cy+grid.size||(sy+1)*SET_CHUNKS<=grid.cy ||
-           sz*SET_CHUNKS>=grid.cz+grid.size||(sz+1)*SET_CHUNKS<=grid.cz)continue;
+        if(sx*SET_CHUNKS>=x1||(sx+1)*SET_CHUNKS<=band.ox ||
+           sy*SET_CHUNKS>=y1||(sy+1)*SET_CHUNKS<=y0 ||
+           sz*SET_CHUNKS>=z1||(sz+1)*SET_CHUNKS<=band.oz)continue;
         SetData data;if(!readSetFile(sx,sy,sz,data,directory.c_str()))continue;
         bool cached=data.proxies.size()==512;
         for(const auto& record:data.blobs) {
-            int i=record.first;int64_t x=sx*SET_CHUNKS+i%8-grid.cx,y=sy*SET_CHUNKS+(i/8)%8-grid.cy,z=sz*SET_CHUNKS+i/64-grid.cz;
-            if(x<0||y<0||z<0||x>=grid.size||y>=grid.size||z>=grid.size)continue;
+            int i=record.first;
+            const int64_t cx=sx*SET_CHUNKS+i%8, cy=sy*SET_CHUNKS+(i/8)%8, cz=sz*SET_CHUNKS+i/64;
+            int x,row,z;
+            if(!band.cellOf(cx,cy,cz,x,row,z))continue;
+            if(!band.growTo(row))continue;
             // the save carries each chunk's far-LOD proxy: the dominant
             // material is read straight from the table instead of being
             // recomputed from the (decompressed) chunk data
             uint8_t best = cached ? data.proxies[i] : blobProxy(record.second);
-            grid.cells[((size_t)z*grid.size+y)*grid.size+x]=best;
-            if(best)grid.includeY((int)y);
+            band.set(x,row,z,best);
+            if(best){band.minY=std::min(band.minY,row);band.maxY=std::max(band.maxY,row);}
         }
     }
     closedir(dir);

@@ -39,6 +39,10 @@ int  widgetY(float y);
 
 // ---------------------------------------------------------- primitives
 void rect(float x, float y, float w, float h, float r, float g, float b, float a);
+// a darkening scrim that fades out towards the right: ONE quad with a ramp
+// texture. Overlapping translucent strips are blended twice and leave a dark
+// line on every boundary, which cuts the scene behind them into stripes.
+void scrimGradient(float x, float y, float w, float h, float alpha);
 void borderRect(float x, float y, float w, float h, float t,
                 float r, float g, float b, float a);
 void circle(float cx, float cy, float rad, float r, float g, float b, float a);
