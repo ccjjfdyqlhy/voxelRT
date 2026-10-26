@@ -19,7 +19,13 @@ constexpr float T_GLIDE0   = T_MERGE0 + T_MERGE + T_HOLD; // 3.85: to the menu
 constexpr float T_GLIDE    = 1.15f;
 constexpr float T_CHROME0  = T_GLIDE0 + T_GLIDE - 0.15f;  // buttons follow
 constexpr float T_CHROME   = 0.75f;
-constexpr float T_END      = T_CHROME0 + T_CHROME;        // 5.60: settled
+// The louver wipe that hands the title over to the menu: vertical black
+// slats sweep left to right and clear the menu in behind them. It begins as
+// the chrome settles and runs past it - the sequence used to stop at
+// T_CHROME0+T_CHROME, which cut the wipe off the instant it started.
+constexpr float T_BLINDS0  = T_CHROME0 + 0.12f;
+constexpr float T_BLINDS   = 0.95f;
+constexpr float T_END      = T_BLINDS0 + T_BLINDS;        // 6.42: settled
 
 // ------------------------------------------------------------------ easing
 float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
@@ -206,5 +212,10 @@ TitleIntroLayout titleIntroLayout() {
 
     // ---- menu buttons and hints join after the mark has landed
     L.chrome = smootherstep((t - T_CHROME0) / T_CHROME);
+
+    // ---- the louver wipe into the menu. Progress runs 0 -> 1 over the
+    //      whole phase, so it always reaches the end before the sequence
+    //      hands over; nothing is cut off mid-stroke any more.
+    L.blinds = clamp01((t - T_BLINDS0) / T_BLINDS);
     return L;
 }

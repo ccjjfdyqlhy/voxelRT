@@ -265,7 +265,7 @@ the engine that needs a restart. Every row is saved instantly.
 | 5 | **CONTRAST** | Shadow strength |
 | 6 | **RENDER DISTANCE** | Near render window (chunks) |
 | 7 | **LOD START** | Full-detail radius before 2/4-block LOD |
-| 8 | **FAR LOD RADIUS** | Coarse distant proxy radius (0 disables) |
+| 8 | **FAR LOD RADIUS** | Coarse distant proxy radius, up to 1024 chunks (0 disables) |
 | 9 | **TIME SPEED** | Day/night cycle (0 pauses time, which enables the freeze) |
 | 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX`, applies on the next start |
 | 11 | **MAX FPS** | `UNLIMITED` (default) or 300 down to 24 |
@@ -322,12 +322,29 @@ wheel and a scrollbar shows the position.
 ## Distant rendering and performance options
 
 Near chunks remain detailed. At the default 12-chunk distance, geometry
-progressively switches to 2/4-block proxies; the outside world uses a
-4-block near band just beyond the window and one 8-block proxy per chunk up
-to a 96-chunk radius. Set **LOD START** and
-**FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far radius disables
-both. The effective radius is at least the near-window half-width plus
-8 chunks. Distant caves and sparse small plants are omitted; saved block
+progressively switches to 2/4-block proxies. Beyond the window the far LOD
+is drawn from concentric bands of cells that get coarser with the distance:
+
+| band | cell | covers |
+|---|---|---|
+| fine ring | 4 blocks | up to 64 chunks around the view |
+| chunk band | 8 blocks (one cell per chunk) | up to 256 chunks |
+| coarse shell | 16 blocks, doubled as the radius grows | out to **FAR LOD RADIUS** |
+
+Set **LOD START** and **FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far
+radius disables both. The far radius now goes up to **1024 chunks**; each
+band only stores the Y rows that carry something (the air above the terrain
+is not stored at all), and the coarse shell keeps its cell count at 512 per
+axis, so even the maximum radius needs a few tens of megabytes rather than
+gigabytes. The band that carries one cell per chunk also carries the saved
+proxies and the live edits - beyond 256 chunks distant edits are procedural
+only. The effective radius is at least the near-window half-width plus
+8 chunks. Rays that miss the fine geometry have to cross the whole LOD, so a
+very large radius costs frame time roughly in proportion (the default 96 is
+unchanged); raise it until the frame rate stops being acceptable.
+
+Distant caves and sparse small plants are omitted; the floating sky islands
+are carried by the fine ring only, so they fade out beyond it; saved block
 edits are represented coarsely, while physics/picking remain exact.
 
 **REPROJECT** (default on) validates moving history against depth, normals

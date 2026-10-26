@@ -75,6 +75,9 @@ struct Config {
                             // (8 blocks each) that the GPU sees around the player
     float lodStartChunks;   // full detail radius, then 2/4-unit chunk LOD
     float farDistChunks;    // outer coarse radius (0 disables all LOD)
+    int   lodEnabled;       // master switch for the whole LOD system: off keeps
+                            // farDistChunks so turning it back on restores the
+                            // configured radius
     float subdivPoolSlots;  // sub-grid pool capacity in slots (one 512-byte
                             // sub-grid each); powers of two, 32768..524288
     int historyReprojection;

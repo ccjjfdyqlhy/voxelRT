@@ -328,17 +328,22 @@ __device__ inline bool traceVoxels(const WorldGPU& w, const Ray& ray, Hit& hit,
 }
 
 // ------------------------------------------------------------- scene trace
-// one LOD band: a cubic uint8 grid of `cell`-block voxels anchored at
-// `origin` (window-local blocks). The fine window box is skipped with one
-// jump (or per-cell through the cellReady bitmap while the window streams
-// in after a slide); medium tracking follows the fine DDA's rules.
-__device__ bool traceFarBand(const WorldGPU& w,const uint8_t* cells,int gsize,float cell,
-                             const float3& origin,int minCellY,int maxCellY,
+// one LOD band: a uint8 grid of `cell`-block voxels anchored at `origin`
+// (window-local blocks). The X and Z axes cover the whole square of the
+// band, the Y axis a slab: the rows row0..row0+rows-1, of which only
+// minCellY..maxCellY carry something. The fine window box is skipped with
+// one jump (or per-cell through the cellReady bitmap while the window
+// streams in after a slide); medium tracking follows the fine DDA's rules.
+__device__ bool traceFarBand(const WorldGPU& w,const FarBandGPU& band,
                              const Ray& ray,Hit& hit,float maxDist,int& medium) {
-    if(!cells||!gsize||maxCellY<minCellY)return false;
+    const uint8_t* cells=band.cells;
+    const int gsize=band.size;
+    const float cell=band.cellBlocks;
+    const int minCellY=band.minY,maxCellY=band.maxY;
+    if(!cells||!gsize||!band.rows||maxCellY<minCellY)return false;
     float a,b;float extent=(float)gsize*cell;
-    float3 lo=origin+f3(0,(float)minCellY*cell,0);
-    float3 hi=origin+f3(extent,(float)(maxCellY+1)*cell,extent);
+    float3 lo=band.origin+f3(0,(float)minCellY*cell,0);
+    float3 hi=band.origin+f3(extent,(float)(maxCellY+1)*cell,extent);
     if(!rayBox(ray,lo,hi,a,b))return false;
     a=fmaxf(a,0.f);b=fminf(b,fminf(maxDist,hit.t));if(a>b)return false;
     float nearA,nearB;
@@ -358,11 +363,16 @@ __device__ bool traceFarBand(const WorldGPU& w,const uint8_t* cells,int gsize,fl
         // building, the per-cell readiness check below decides.
         if(!w.cellReady && inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
         float3 p=ray.o+ray.d*(t+1e-4f);
-        float3 local=(p-origin)/cell;
+        float3 local=(p-band.origin)/cell;
         int x=(int)floorf(local.x),y=(int)floorf(local.y),z=(int)floorf(local.z);
-        if((unsigned)x>=(unsigned)gsize||(unsigned)y>=(unsigned)gsize||(unsigned)z>=(unsigned)gsize)return false;
-        uint8_t m=cells[((size_t)z*gsize+y)*gsize+x];
-        float3 base=origin+f3(x*cell,y*cell,z*cell);
+        if((unsigned)x>=(unsigned)gsize||(unsigned)z>=(unsigned)gsize)return false;
+        // the Y axis is a slab: the rows outside it are simply empty
+        uint8_t m=MAT_EMPTY;
+        const int yy=y-band.row0;
+        // the layout is z-major, then the row, then x: a z slice is
+        // rows*size bytes
+        if((unsigned)yy<(unsigned)band.rows) m=cells[((size_t)z*band.rows+yy)*gsize+x];
+        float3 base=band.origin+f3(x*cell,y*cell,z*cell);
         // Streaming fill: a coarse cell inside the fine window whose fine
         // cell has not been built yet is RENDERED instead of skipped, so the
         // world streams in through the far proxies without holes.
@@ -400,18 +410,16 @@ __device__ bool traceFarBand(const WorldGPU& w,const uint8_t* cells,int gsize,fl
     }
     return false;
 }
-// The LOD terrain: the near band (half-chunk cells, the ring just outside
-// the render window) walks first, then the coarse band (one cell per chunk
-// -- the coarsest level, one colour block per chunk) covers the rest. The
-// coarse walk still runs behind a near hit: saved proxies inside the near
-// ring render above and in front of the procedural near surface, and its
-// traversal is bounded by the near hit's distance anyway.
+// The LOD terrain: the bands walk from the finest to the coarsest, so
+// the close ring (half-chunk cells) wins over the chunk band and the
+// coarse shell. A coarse walk still runs behind a finer hit: saved proxies
+// inside the near ring render above and in front of the procedural near
+// surface, and its traversal is bounded by the nearer hit's distance anyway.
 __device__ bool traceFar(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDist,
                         int medium) {
-    bool any=traceFarBand(w,w.farNear.cells,w.farNear.size,4.f,w.farNear.origin,
-                          w.farNear.minY,w.farNear.maxY,ray,hit,maxDist,medium);
-    if(traceFarBand(w,w.far.cells,w.far.size,8.f,w.far.origin,
-                    w.far.minY,w.far.maxY,ray,hit,maxDist,medium))any=true;
+    bool any=false;
+    for(int i=0;i<w.farBandCount&&i<3;++i)
+        if(traceFarBand(w,w.farBands[i],ray,hit,maxDist,medium))any=true;
     return any;
 }
 #ifdef VOXELRT_OPTIX_DEVICE

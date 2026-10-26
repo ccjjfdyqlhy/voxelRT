@@ -21,6 +21,7 @@
 
 #include "renderer.h"
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <future>
 #include <atomic>
@@ -89,19 +90,70 @@ struct I64Hash {
 };
 
 // ------------------------------------------------------------------ world
+// One LOD band of the far terrain. The X and Z axes cover the whole square
+// of the band; the Y axis is a SLAB: only the rows that carry something are
+// stored. The empty air above the terrain must not be paid for - that is
+// what makes a 1024 chunk radius fit into a sane amount of memory.
+struct FarBand {
+    std::vector<uint8_t> cells;   // size*size*rows: z-major, then the row
+    int  size = 0;                // cells per axis (X and Z)
+    int  rows = 0;                // the Y rows kept
+    int  row0 = 0;                // the first kept row (band-local)
+    int  cellBlocks = 8;          // the cell edge in blocks
+    int  minY = 0, maxY = -1;     // the occupied rows (band-local, inclusive)
+    int64_t ox = 0, oy = 0, oz = 0;  // the band's origin, in chunks
+    bool cube = false;            // the band keeps every row (no slab)
+    // the cell that holds the chunk (cx,cy,cz), in band coordinates
+    bool cellOf(int64_t cx, int64_t cy, int64_t cz,
+                int& x, int& row, int& z) const {
+        int64_t cc = cellBlocks / CHUNK;         // chunks per cell
+        if (cc < 1) cc = 1;
+        int64_t dx = cx - ox, dy = cy - oy, dz = cz - oz;
+        if (dx < 0 || dz < 0 || dy < 0) return false;
+        x = (int)(dx / cc); row = (int)(dy / cc); z = (int)(dz / cc);
+        // the row is not range-checked: the caller grows the slab for it
+        // (an edit can sit above the terrain)
+        return x < size && z < size;
+    }
+    void set(int x, int row, int z, uint8_t m) {
+        if (row < row0 || row >= row0 + rows) return;
+        if (x < 0 || z < 0 || x >= size || z >= size) return;
+        // the layout is z-major, then the row, then x: a z slice is
+        // rows*size bytes
+        cells[((size_t)z * rows + (size_t)(row - row0)) * size + x] = m;
+    }
+    // make room for a row above the slab (an edit above the terrain); the
+    // rows below stay where they are
+    bool growTo(int row) {
+        if (row < row0) return false;
+        if (row < row0 + rows) return true;
+        const int newRows = row - row0 + 1;
+        std::vector<uint8_t> nc((size_t)size * size * newRows, MAT_EMPTY);
+        for (int z = 0; z < size; ++z)
+            memcpy(&nc[(size_t)z * newRows * size], &cells[(size_t)z * rows * size],
+                   (size_t)rows * size);
+        cells.swap(nc);
+        rows = newRows;
+        return true;
+    }
+};
+// The far terrain: concentric square bands of cells around the view, from
+// the finest (half-chunk cells) to the coarsest. A finer band sits inside
+// a coarser one and wins the hit, so the terrain gets coarser with the
+// distance - and a radius of 1024 chunks stays affordable.
 struct FarLODData {
-    int64_t cx = 0, cy = 0, cz = 0;
-    int size = 0;
-    int minY = INT_MAX, maxY = -1; // conservative occupied coarse Y slab
-    void includeY(int y) { if (y < minY) minY = y; if (y > maxY) maxY = y; }
-    std::vector<uint8_t> cells;
-    // near band: half-chunk (4-block) cells over the inner ring of the same
-    // region -- the finer LOD level just outside the render window. nearSize
-    // counts 4-block cells per axis; 0 = no near band (LOD off).
-    int nearSize = 0;
-    int nearMinY = INT_MAX, nearMaxY = -1;
-    void includeNearY(int y) { if (y < nearMinY) nearMinY = y; if (y > nearMaxY) nearMaxY = y; }
-    std::vector<uint8_t> nearCells;
+    FarBand bands[3];
+    int bandCount = 0;
+    int64_t radius = 0;             // the far radius, in chunks
+    int64_t cx = 0, cy = 0, cz = 0; // the centre of the bands, in chunks
+    int size = 0;                   // the LOD extent across, in chunks
+    // the band that carries one cell per chunk: the saved proxies and the
+    // live edits are written into it (nullptr when there is none)
+    FarBand* chunkBand() {
+        for (int i = 0; i < bandCount; ++i)
+            if (bands[i].cellBlocks == CHUNK) return &bands[i];
+        return nullptr;
+    }
 };
 class World {
 public:
@@ -211,6 +263,14 @@ public:
     void windowChunkCoords(int slot, int& wx, int& wy, int& wz) const;
     int windowCellIndex(int x, int y, int z) const;
     const std::vector<int>& pendingMeshChunks() const { return m_pendingMesh; }
+    // one band rebuild, queued for the background builder
+    struct FarJob {
+        int index = 0;                 // which band
+        int64_t cx = 0, cy = 0, cz = 0; // the band's centre, in chunks
+        int half = 0;                  // the band's half width, in chunks
+        int cellBlocks = 8;
+        bool sky = false, cube = false;
+    };
     void setLOD(bool enabled, int startChunks, int farRadiusChunks);
     int chunkLODLevel(int slot) const;
     void setViewPosition(float3 position);
@@ -298,7 +358,7 @@ private:
     bool m_farDirty = true;
     bool m_farRefreshOnSlide = false;
     FarLODData m_far;
-    std::future<FarLODData> m_farFuture;
+    std::future<std::vector<std::pair<int,FarBand>>> m_farFuture;
     int64_t m_requestedCX = 0, m_requestedCY = 0, m_requestedCZ = 0;
     uint64_t m_renderVersion = 0;
     size_t m_lastUploadedChunks = 0;

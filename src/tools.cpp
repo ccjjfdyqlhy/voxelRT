@@ -29,6 +29,25 @@ const char* defineKindName(int k) {
 void BoxSel::set(int ax, int ay, int az, int bx, int by, int bz) {
     x0 = std::min(ax, bx); y0 = std::min(ay, by); z0 = std::min(az, bz);
     x1 = std::max(ax, bx); y1 = std::max(ay, by); z1 = std::max(az, bz);
+    // the anchor follows the box (the parameters shadow the members, so the
+    // members are named explicitly)
+    this->ax = x0; this->ay = y0; this->az = z0;
+    active = true;
+}
+
+// The drag starts here: the anchor is the cell under the crosshair at the
+// moment of the press, so the box always grows from that corner.
+void BoxSel::beginDrag(int x, int y, int z) {
+    ax = x; ay = y; az = z;
+    x0 = x1 = x; y0 = y1 = y; z0 = z1 = z;
+    active = true;
+}
+
+// Grow the box towards the cursor cell, keeping the anchor where it is.
+void BoxSel::dragTo(int x, int y, int z) {
+    x0 = std::min(ax, x); x1 = std::max(ax, x);
+    y0 = std::min(ay, y); y1 = std::max(ay, y);
+    z0 = std::min(az, z); z1 = std::max(az, z);
     active = true;
 }
 

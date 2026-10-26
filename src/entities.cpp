@@ -53,13 +53,25 @@ inline int64_t cellKey(int64_t x, int64_t y, int64_t z) {
     return ((x & 0x1FFFFF) << 42) | ((y & 0x1FFFFF) << 21) | (z & 0x1FFFFF);
 }
 
-inline bool solidForBody(World& w, VoxelBody& self, int lx, int ly, int lz) {
-    (void)self;
-    // called BEFORE the body's own cells are stamped back (stamps happen at
-    // the end of the tick), so the mirror holds only the static world here
+// True when the small cell is a solid the body has to collide with. The
+// body's own stamps must never count: they are still in the mirror from the
+// previous frame, and a body that collided with itself would be frozen in
+// place. ob* is the window origin in small cells (hoisted out of the sweep
+// loops - this runs for every candidate cell of every substep).
+inline bool solidForBody(World& w, VoxelBody& self, int lx, int ly, int lz,
+                         int64_t obx, int64_t oby, int64_t obz) {
     uint8_t m = w.voxelAtSmall(lx, ly, lz);
-    return m != MAT_EMPTY && !matIsLiquid(m);
+    if (m == MAT_EMPTY || matIsLiquid(m)) return false;
+    if (self.stampedSet.empty()) return true;
+    return self.stampedSet.find(cellKey(obx + lx, oby + ly, obz + lz)) ==
+           self.stampedSet.end();
 }
+
+// A body that has not moved for a while keeps its cells in the mirror so the
+// mesh and the renderer stay live, but a sleeping body must not be a solid
+// wall for the ones that fall onto it (they only find the static world).
+// While it sleeps, its stamps are retired from the mirror and re-stamped the
+// moment it wakes, which keeps the static ground underneath it honest.
 
 std::vector<VoxelBody> g_bodies;
 
@@ -67,10 +79,17 @@ std::vector<VoxelBody> g_bodies;
 void bodyAABB(const VoxelBody& b, double& mnx, double& mny, double& mnz,
               double& mxx, double& mxy, double& mxz) {
     M3 R = quatMat(b.q);
-    float3 lo = f3((float)b.ox0 - b.comLocal.x, (float)b.oy0 - b.comLocal.y,
-                   (float)b.oz0 - b.comLocal.z);
-    float3 hi = f3((float)b.ox1 - b.comLocal.x, (float)b.oy1 - b.comLocal.y,
-                   (float)b.oz1 - b.comLocal.z);
+    // ox*/comLocal are SMALL cells, b.p* is in BLOCKS: convert the local
+    // extent to blocks before rotating it out, or the AABB comes out eight
+    // times too large (a 2-block-tall body claimed 16 blocks and collided
+    // with terrain a dozen blocks away).
+    const float S = SMALL_SIZE;
+    float3 lo = f3(((float)b.ox0 - b.comLocal.x) * S,
+                   ((float)b.oy0 - b.comLocal.y) * S,
+                   ((float)b.oz0 - b.comLocal.z) * S);
+    float3 hi = f3(((float)b.ox1 - b.comLocal.x) * S,
+                   ((float)b.oy1 - b.comLocal.y) * S,
+                   ((float)b.oz1 - b.comLocal.z) * S);
     mnx = mny = mnz = 1e30; mxx = mxy = mxz = -1e30;
     for (int i = 0; i < 8; ++i) {
         float3 c = f3(i & 1 ? hi.x : lo.x, i & 2 ? hi.y : lo.y, i & 4 ? hi.z : lo.z);
@@ -84,6 +103,9 @@ void bodyAABB(const VoxelBody& b, double& mnx, double& mny, double& mnz,
 // impulse-based collision response at a contact point; conserves momentum
 // against the infinite-mass world (and between bodies, see pair pass)
 void applyImpulse(VoxelBody& b, float3 r, float3 n, float jn) {
+    // any contact impulse wakes the body: a stack nudged at the bottom has
+    // to knock the sleeping ones above it loose
+    if (b.asleep) { b.asleep = false; b.sleepTimer = 0.f; b.warmup = fmaxf(b.warmup, 0.15f); }
     b.vel = b.vel + n * (jn * b.invMass);
     M3 R = quatMat(b.q);
     float3 rjn = f3(r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z,
@@ -94,9 +116,16 @@ void applyImpulse(VoxelBody& b, float3 r, float3 n, float jn) {
     b.angvel = b.angvel + mul(R, dw);                  // back to world
 }
 
-// sweep one axis of a body's AABB through the voxel grid (the same scheme
-// as the player's moveAxis, at small resolution). Returns true on contact;
-// n gets the contact normal, contact the world contact point.
+// Sweep one axis of a body's AABB through the voxel grid (the same scheme
+// as the player's moveAxis, at small resolution). The body is moved by d,
+// then pushed back out of whatever it ended up inside of. It only reports
+// the contact - velocities are the caller's business, so a contact no
+// longer silently deletes the body's motion.
+//
+// The contact point is where the body's face actually meets the cell it
+// hit, not the centre of that cell: an off-centre contact has to produce
+// the right torque, and a centre-of-cell contact made every dropped block
+// settle without ever tipping over.
 bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
                float3& n, double& cx, double& cy, double& cz,
                uint8_t& worldMat) {
@@ -106,6 +135,13 @@ bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
     if (axis == 2) b.pz += d;
     double mnx, mny, mnz, mxx, mxy, mxz;
     bodyAABB(b, mnx, mny, mnz, mxx, mxy, mxz);
+    // bodyAABB is in ABSOLUTE blocks (b.px lives in the world frame), but
+    // every voxel query below is window-LOCAL small cells. Convert once,
+    // here - mixing the two frames only worked while the window happened to
+    // sit at the world origin.
+    const double wox = w.originX(), woy = w.originY(), woz = w.originZ();
+    mnx -= wox; mny -= woy; mnz -= woz;
+    mxx -= wox; mxy -= woy; mxz -= woz;
     const float S = SMALL_SIZE, INSET = 1e-3f;
     int x0, x1, y0, y1, z0, z1;
     if (axis == 0) {
@@ -125,39 +161,62 @@ bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
     float pushback = 0.f;
     uint8_t hmat = MAT_STONE;
     double hcx = 0, hcy = 0, hcz = 0;
+    const int64_t obx = w.originBlockX() * SUB_SCALE,
+                  oby = w.originBlockY() * SUB_SCALE,
+                  obz = w.originBlockZ() * SUB_SCALE;
     for (int sz2 = z0; sz2 <= z1; ++sz2)
         for (int sy2 = y0; sy2 <= y1; ++sy2)
             for (int sx2 = x0; sx2 <= x1; ++sx2) {
-                if (!solidForBody(w, b, sx2, sy2, sz2)) continue;
+                if (!solidForBody(w, b, sx2, sy2, sz2, obx, oby, obz)) continue;
                 hit = true;
                 uint8_t cm = w.voxelAtSmall(sx2, sy2, sz2);
+                // the contact point clamps the cell centre onto the body's
+                // face on the swept axis: a corner or edge contact keeps
+                // its offset from the centre of mass, so it tips correctly
+                const double ccx = (sx2 + .5) * S, ccy = (sy2 + .5) * S,
+                             ccz = (sz2 + .5) * S;
                 if (axis == 0) {
                     float cmin = sx2 * S, cmax = cmin + S;
                     float o = d > 0 ? (float)mxx - cmin : cmax - (float)mnx;
-                    if (pushback == 0.f || o > pushback) {
+                    if (!hit || o > pushback) {
                         pushback = o; hmat = cm;
-                        hcx = d > 0 ? cmin : cmax; hcy = (sy2 + .5) * S; hcz = (sz2 + .5) * S;
+                        hcx = d > 0 ? cmin : cmax;
+                        hcy = fmax(mny, fmin(ccy, mxy));
+                        hcz = fmax(mnz, fmin(ccz, mxz));
                     }
                 } else if (axis == 1) {
                     float cmin = sy2 * S, cmax = cmin + S;
                     float o = d > 0 ? (float)mxy - cmin : cmax - (float)mny;
-                    if (pushback == 0.f || o > pushback) {
+                    if (!hit || o > pushback) {
                         pushback = o; hmat = cm;
-                        hcx = (sx2 + .5) * S; hcy = d > 0 ? cmin : cmax; hcz = (sz2 + .5) * S;
+                        hcy = d > 0 ? cmin : cmax;
+                        hcx = fmax(mnx, fmin(ccx, mxx));
+                        hcz = fmax(mnz, fmin(ccz, mxz));
                     }
                 } else {
                     float cmin = sz2 * S, cmax = cmin + S;
                     float o = d > 0 ? (float)mxz - cmin : cmax - (float)mnz;
-                    if (pushback == 0.f || o > pushback) {
+                    if (!hit || o > pushback) {
                         pushback = o; hmat = cm;
-                        hcx = (sx2 + .5) * S; hcy = (sy2 + .5) * S; hcz = d > 0 ? cmin : cmax;
+                        hcz = d > 0 ? cmin : cmax;
+                        hcx = fmax(mnx, fmin(ccx, mxx));
+                        hcy = fmax(mny, fmin(ccy, mxy));
                     }
                 }
             }
     if (!hit) return false;
-    if (axis == 0) { b.px += d > 0 ? -(double)pushback : (double)pushback; b.vel.x = 0.f; }
-    if (axis == 1) { b.py += d > 0 ? -(double)pushback : (double)pushback; b.vel.y = 0.f; }
-    if (axis == 2) { b.pz += d > 0 ? -(double)pushback : (double)pushback; b.vel.z = 0.f; }
+    // The overlap must never exceed the distance actually travelled. 'o'
+    // measures from the body's far face to the cell's near face, which for
+    // a body already overlapping - or for a cell found far away in the
+    // loop - is far larger than the move and would teleport the body.
+    const float travel = fabsf(d) + 1e-4f;
+    if (pushback > travel) pushback = travel;
+    // push back out of the cell (with a hair of slack, so the next sweep
+    // does not start already touching it); the velocity is the caller's
+    const double eps = 1e-6;
+    if (axis == 0) b.px += d > 0 ? -(double)pushback - eps : (double)pushback + eps;
+    if (axis == 1) b.py += d > 0 ? -(double)pushback - eps : (double)pushback + eps;
+    if (axis == 2) b.pz += d > 0 ? -(double)pushback - eps : (double)pushback + eps;
     // normal + contact in ABSOLUTE blocks for the impulse math
     double ox = w.originX(), oy = w.originY(), oz = w.originZ();
     n = axis == 0 ? f3(d > 0 ? -1.f : 1.f, 0, 0)
@@ -172,11 +231,15 @@ bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
 // region it was physicalized from (the save then reflects the final pose).
 // Positions are recomputed from the body (its stamps are already cleared).
 void bakeBody(World& w, VoxelBody& b) {
-    // clear the ORIGINAL region (large-cell records clear sub-grids too)
+    // clear the ORIGINAL region (large-cell records clear sub-grids too).
+    // The journal only records the edit - the world mirror has to be
+    // written as well, or the settled block is saved but never rendered.
     for (int64_t z = b.srcZ0; z <= b.srcZ1; ++z)
         for (int64_t y = b.srcY0; y <= b.srcY1; ++y)
-            for (int64_t x = b.srcX0; x <= b.srcX1; ++x)
+            for (int64_t x = b.srcX0; x <= b.srcX1; ++x) {
                 save_journal_large(x, y, z, MAT_EMPTY);
+                w.setLargeAbs(x, y, z, MAT_EMPTY);
+            }
     // write the resting voxels: trace in the window frame, then to absolute
     // small coords (bake runs while the window still matches the body)
     M3 R = quatMat(b.q);
@@ -195,6 +258,9 @@ void bakeBody(World& w, VoxelBody& b) {
                 int64_t ay = w.originBlockY() * SUB_SCALE + (int64_t)floor(ly * SUB_SCALE);
                 int64_t az = w.originBlockZ() * SUB_SCALE + (int64_t)floor(lz * SUB_SCALE);
                 save_journal_small(ax, ay, az, m);
+                // the settled voxel has to land in the mirror as well, or
+                // the baked block only shows up after a save/load
+                w.setSmallAbs(ax, ay, az, m);
             }
     b.dead = true;
 }
@@ -413,88 +479,153 @@ void entitiesTick(World& w, const Player& p, float dt, float3 eye, float3 fwd) {
         // resting short-circuit: a body that did not move for two frames
         // while its velocity was clamped away skips the sweep entirely
         b.warmup = fmaxf(0.f, b.warmup - dt);
-        if (b.warmup <= 0.f &&
+        // Only a body that is genuinely parked - no motion for a while, no
+        // speed left, and no gravity to spend - may skip the sweep. The old
+        // test fired on the very first frame (restX was just written and a
+        // fresh body is still slow), which froze every body in mid-air.
+        const bool parked = b.warmup <= 0.f &&
             fabs(b.px - b.restX) + fabs(b.py - b.restY) + fabs(b.pz - b.restZ)
-                < 1e-5 && len3(b.vel) < 1.f) {
+                < 1e-5 && len3(b.vel) < SLEEP_VEL &&
+            len3(b.angvel) < SLEEP_ANG && !b.grabbed;
+        if (parked) {
             b.vel = f3(0, 0, 0);
             b.angvel = f3(0, 0, 0);
         } else {
         double prePx = b.px, prePy = b.py, prePz = b.pz;
         float3 n; double cx, cy, cz; uint8_t wmat = MAT_STONE;
         bool groundContact = false;
-        // substep long moves so nothing tunnels through thin walls
-        int steps = (int)fmaxf(1.f, ceilf(fmaxf(fabsf(dx),
-                 fmaxf(fabsf(dy), fabsf(dz))) / (SMALL_SIZE * 4.f)));
-        if (steps > 16) steps = 16; // clamped speeds never need more
+        // Substep long moves so nothing tunnels through thin walls. A voxel
+        // is SMALL_SIZE across, so a move must never cross more than a
+        // FRACTION of one per substep; clamping the count to 16 let a fast
+        // body jump straight through the floor in a single step.
+        const float maxStep = SMALL_SIZE * 0.45f;
+        int steps = (int)ceilf(fmaxf(fabsf(dx),
+                 fmaxf(fabsf(dy), fabsf(dz))) / maxStep);
+        if (steps < 1) steps = 1;
+        if (steps > 96) steps = 96; // MAX_V * dt never needs more
         for (int s = 0; s < steps; ++s) {
             bool hit = false;
-            if (sweepAxis(w, b, 0, dx / steps, n, cx, cy, cz, wmat)) hit = true;
-            if (sweepAxis(w, b, 2, dz / steps, n, cx, cy, cz, wmat)) hit = true;
-            if (sweepAxis(w, b, 1, dy / steps, n, cx, cy, cz, wmat)) {
-                hit = true;
-                if (n.y > 0.5f) groundContact = true;
+            // One axis at a time, along the axis of a resolved contact
+            // FIRST: a box resting on the floor is resolved on y, then the
+            // tangential motion slides along it instead of being cancelled
+            // by a sweep into the wall it is standing on.
+            const bool up = fabsf(dy) >= fmaxf(fabsf(dx), fabsf(dz));
+            const bool xzFirst = !up;
+            if (xzFirst) {
+                if (sweepAxis(w, b, 0, dx / steps, n, cx, cy, cz, wmat)) hit = true;
+                if (sweepAxis(w, b, 2, dz / steps, n, cx, cy, cz, wmat)) hit = true;
+                if (sweepAxis(w, b, 1, dy / steps, n, cx, cy, cz, wmat)) {
+                    hit = true;
+                    if (n.y > 0.5f) groundContact = true;
+                }
+            } else {
+                if (sweepAxis(w, b, 1, dy / steps, n, cx, cy, cz, wmat)) {
+                    hit = true;
+                    if (n.y > 0.5f) groundContact = true;
+                }
+                if (sweepAxis(w, b, 0, dx / steps, n, cx, cy, cz, wmat)) hit = true;
+                if (sweepAxis(w, b, 2, dz / steps, n, cx, cy, cz, wmat)) hit = true;
             }
-            if (hit) break; // contact solved; remaining substeps add nothing
             if (hit) {
-                // impulse at the contact: restitution + friction on the
-                // tangential relative velocity, applied at the contact point
+                // A real contact solve: the effective mass along the normal
+                // (1/m + (I^-1 (r x n)) x r . n) turns the closing speed at
+                // the CONTACT point into an impulse, so a body landing on a
+                // corner pivots instead of being glued flat, and a body
+                // resting on the floor loses no energy to a phantom bounce.
                 float3 r = f3((float)(cx - b.px), (float)(cy - b.py),
                               (float)(cz - b.pz));
-                float3 vrel = b.vel + f3(b.angvel.y * r.z - b.angvel.z * r.y,
-                                         b.angvel.z * r.x - b.angvel.x * r.z,
-                                         b.angvel.x * r.y - b.angvel.y * r.x);
-                float vn = vrel.x * n.x + vrel.y * n.y + vrel.z * n.z;
+                M3 R = quatMat(b.q);
+                float3 wv = f3(b.angvel.y * r.z - b.angvel.z * r.y,
+                               b.angvel.z * r.x - b.angvel.x * r.z,
+                               b.angvel.x * r.y - b.angvel.y * r.x);
+                float3 vrel = b.vel + wv;
+                const float vn = vrel.x * n.x + vrel.y * n.y + vrel.z * n.z;
                 if (vn < 0.f) {
-                    // friction comes from BOTH surfaces: what the body is
-                    // made of, and what it landed on
+                    // 1/meff along n
+                    float3 rxn = f3(r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z,
+                                    r.x * n.y - r.y * n.x);
+                    float3 rxnL = mulT(R, rxn);
+                    float3 iw = mul(R, f3(rxnL.x * b.invInertia.x,
+                                          rxnL.y * b.invInertia.y,
+                                          rxnL.z * b.invInertia.z));
+                    float kNormal = b.invMass +
+                                    dot3(f3(rxn.y * r.z - rxn.z * r.y,
+                                            rxn.z * r.x - rxn.x * r.z,
+                                            rxn.x * r.y - rxn.y * r.x), iw);
+                    if (kNormal <= 0.f) kNormal = b.invMass;
+                    // a resting contact must not bounce: keep restitution
+                    // for real impacts only
+                    const float e = (-vn > 1.2f) ? RESTITUTION : 0.f;
+                    const float jn = -(1.f + e) * vn / kNormal;
+                    applyImpulse(b, r, n, jn);
+                    // Friction: Coulomb along the slip at the contact. The
+                    // impulse is solved with the same effective mass and
+                    // clamped to the cone, so a resting box gets no free
+                    // energy. It is applied at the contact, which is what
+                    // makes a leaning block tip back instead of sliding.
                     float fric = 0.5f * (matFriction(b.surfaceMat) +
                                          matFriction(wmat));
-                    // cancel the closing velocity at the COM and leave a
-                    // small restitution bounce (a voxel contact does not
-                    // need the full effective-mass solver to read right)
-                    b.vel = b.vel - n * (vn * (1.f + RESTITUTION));
-                    // the off-centre share of the closing velocity spins
-                    M3 R = quatMat(b.q);
-                    float3 vt = vrel - n * vn;       // slip at the contact
-                    float vtLen = len3(vt);
-                    if (vtLen > 1e-4f) {
-                        // friction: bleed the slip, torque through r x t
-                        float3 J = vt * (-fric);
-                        float3 rl = mulT(R, f3(r.y * J.z - r.z * J.y,
-                                               r.z * J.x - r.x * J.z,
-                                               r.x * J.y - r.y * J.x));
-                        b.angvel = b.angvel + mul(R, f3(
-                            rl.x * b.invInertia.x, rl.y * b.invInertia.y,
-                            rl.z * b.invInertia.z));
+                    float3 wv2 = f3(b.angvel.y * r.z - b.angvel.z * r.y,
+                                    b.angvel.z * r.x - b.angvel.x * r.z,
+                                    b.angvel.x * r.y - b.angvel.y * r.x);
+                    float3 vNow = b.vel + wv2;
+                    float3 vt = vNow - n * dot3(vNow, n);
+                    const float vtLen = len3(vt);
+                    if (vtLen > 1e-5f && fric > 0.f && jn > 0.f) {
+                        const float3 t = vt / vtLen;
+                        float3 txr = f3(r.y * t.z - r.z * t.y,
+                                        r.z * t.x - r.x * t.z,
+                                        r.x * t.y - r.y * t.x);
+                        float3 txrL = mulT(R, txr);
+                        float3 iwt = mul(R, f3(txrL.x * b.invInertia.x,
+                                               txrL.y * b.invInertia.y,
+                                               txrL.z * b.invInertia.z));
+                        float kt = b.invMass +
+                                   dot3(f3(txr.y * r.z - txr.z * r.y,
+                                           txr.z * r.x - txr.x * r.z,
+                                           txr.x * r.y - txr.y * r.x), iwt);
+                        if (kt > 1e-9f) {
+                            // The impulse that would stop the slip, along
+                            // -t and clamped into the friction cone.
+                            float jt = -vtLen / kt;      // negative along t
+                            const float jtMax = fric * jn;
+                            if (jt < -jtMax) jt = -jtMax; // clamp, not flip
+                            applyImpulse(b, r, t, jt);
+                        }
                     }
-                    float3 rJn = f3(r.y * n.z - r.z * n.y, r.z * n.x - r.x * n.z,
-                                    r.x * n.y - r.y * n.x) * (-vn * RESTITUTION);
-                    float3 rlN = mulT(R, rJn);
-                    b.angvel = b.angvel + mul(R, f3(
-                        rlN.x * b.invInertia.x, rlN.y * b.invInertia.y,
-                        rlN.z * b.invInertia.z));
                 }
+                if (n.y > 0.5f) groundContact = true;
+                // One resolved contact per substep is enough: the body was
+                // pushed back out of the cell it hit, so another sweep here
+                // only adds a second, contradictory impulse.
+                break;
             }
         }
-        // resting slide: a body touching the ground bleeds its tangential
-        // speed at a rate set by the two surface materials (ice keeps it
-        // going, mud kills it) - the moving contact only fires on approach
+        // A body resting on the ground: the contact removed the closing
+        // speed, so only the gravity of this frame is left. Hold it there -
+        // a body must neither sink nor creep down a slope on its own.
+        if (groundContact && b.vel.y < 0.f && b.vel.y > -1.0f) b.vel.y = 0.f;
+        // Ground friction on the tangential motion. The contact impulse
+        // above only stops the slip at the ONE contact point it resolved;
+        // a body straddling several cells keeps a little momentum that a
+        // single point cannot absorb. Bleeding it here at a rate set by the
+        // two surface materials is what lets a thrown block come to rest
+        // (ice keeps it sliding, stone stops it quickly).
         if (groundContact) {
-            float fric = 0.5f * (matFriction(b.surfaceMat) + matFriction(wmat));
-            float k = fminf(1.f, fric * 6.f * dt);
+            const float fric = 0.5f * (matFriction(b.surfaceMat) + matFriction(wmat));
+            const float k = fminf(1.f, fric * 9.f * dt);
             b.vel.x -= b.vel.x * k;
             b.vel.z -= b.vel.z * k;
-            b.angvel = b.angvel - b.angvel * (k * 0.5f);
+            b.angvel = b.angvel - b.angvel * (k * 0.6f);
         }
-        // stuck detector: zero net motion over a frame while accelerating
-        // means the sweep is fighting the world with no useful contact -
-        // park the body instead of burning substeps at the velocity clamp
-        if (fabs(b.px - prePx) + fabs(b.py - prePy) + fabs(b.pz - prePz) <
-            1e-6) {
-            if (len3(b.vel) > 0.5f) {
-                b.vel = f3(0, 0, 0);
-                b.asleep = false; b.sleepTimer = 0.f;
-            }
+        // Stuck detector: a body that moved nowhere while carrying real
+        // speed is jammed in a corner. Kill only the velocity that the world
+        // demonstrably absorbed - never the whole vector, or a body pressed
+        // into a wall stops mid-air instead of sliding down it.
+        if (fabs(b.px - prePx) + fabs(b.py - prePy) + fabs(b.pz - prePz) < 1e-6f) {
+            b.vel = b.vel * 0.5f;
+            b.angvel = b.angvel * 0.5f;
+            b.asleep = false; b.sleepTimer = 0.f;
         }
         // spin: quaternion integration from the world angular velocity
         float wl = len3(b.angvel);

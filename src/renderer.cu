@@ -223,12 +223,14 @@ struct DevCtx {
     size_t metaCap = 0;
     SphereBVHNode* sphereBvh = nullptr;
     int sphereNodeCount = 0;
-    uint8_t* farCells = nullptr;
-    size_t farCap = 0;
-    FarGridGPU far;
-    uint8_t* farNearCells = nullptr;  // near LOD band (half-chunk cells)
-    size_t farNearCap = 0;
-    FarBandGPU farNear;
+    // the LOD bands of the far terrain, finest first: half-chunk cells
+    // right outside the render window, then a cell per chunk, then a
+    // coarser shell for the far distance
+    uint8_t* farCells[3] = {nullptr,nullptr,nullptr};
+    size_t farCap[3] = {0,0,0};
+    FarBandGPU farBands[3];
+    int farBandCount = 0;
+    float farDistance = 0.f;
     // streaming readiness of the fine window (traceFar's LOD fallback);
     // the DDA/OptiX path owns this -- RT3 uploads its own mask instead
     uint64_t* readyMask = nullptr;
@@ -417,9 +419,9 @@ void devFreeWorld(DevCtx& d) {
     cudaSetDevice(d.id);
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool); cudaFree(d.submask);
     cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.chunkUpdateCap=d.poolUpdateCap=0;
-    cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);cudaFree(d.farCells);cudaFree(d.farNearCells);
-    d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farCells=nullptr;d.farCap=0;d.far={};
-    d.farNearCells=nullptr;d.farNearCap=0;d.farNear=FarBandGPU{};
+    cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);
+    for(int i=0;i<3;++i){cudaFree(d.farCells[i]);d.farCells[i]=nullptr;d.farCap[i]=0;d.farBands[i]=FarBandGPU{};}
+    d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farBandCount=0;
     cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
     d.large = nullptr; d.subdiv = nullptr; d.subpool = nullptr; d.submask = nullptr;
     d.poolCap = 0;
@@ -827,29 +829,38 @@ void rt_mirror_wait() {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
         if(d.mirrorReady)cudaStreamWaitEvent(0,d.mirrorReady,0);}
 }
-void rt_upload_far(const uint8_t* cells,int size,float3 origin,float distance,int minY,int maxY,
-                   const uint8_t* nearCells,int nearSize,int nearMinY,int nearMaxY) {
+// upload the LOD bands. A band whose allocation fails is simply left
+// off -- the coarser ones still render the region.
+void rt_upload_far(const FarBandUpload* bands,int count,float distance) {
     rt_wait();
-    size_t bytes=(size_t)size*size*size;
-    size_t nearBytes=(size_t)nearSize*nearSize*nearSize;
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
-        if(bytes>d.farCap){cudaFree(d.farCells);d.farCells=nullptr;d.farCap=0;if(cudaMalloc(&d.farCells,bytes)!=cudaSuccess){d.far={};continue;}d.farCap=bytes;}
-        if(bytes)cudaMemcpy(d.farCells,cells,bytes,cudaMemcpyHostToDevice);
-        d.far.cells=bytes?d.farCells:nullptr;d.far.size=size;d.far.origin=origin;d.far.distance=distance;d.far.minY=minY;d.far.maxY=maxY;
-        // near LOD band: half-chunk cells. A failed (re)allocation just
-        // leaves the band off -- the coarse grid still renders the region.
-        if(nearCells&&nearBytes) {
-            if(nearBytes>d.farNearCap){cudaFree(d.farNearCells);d.farNearCells=nullptr;d.farNearCap=0;
-                if(cudaMalloc(&d.farNearCells,nearBytes)==cudaSuccess)d.farNearCap=nearBytes;}
-            if(nearBytes<=d.farNearCap)cudaMemcpy(d.farNearCells,nearCells,nearBytes,cudaMemcpyHostToDevice);
+        for(int b=0;b<3;++b) {
+            const FarBandUpload* s=(b<count&&bands)?&bands[b]:nullptr;
+            size_t bytes=(s&&s->cells)?(size_t)s->size*s->size*s->rows:0;
+            if(bytes>d.farCap[b]) {
+                cudaFree(d.farCells[b]);d.farCells[b]=nullptr;d.farCap[b]=0;
+                if(cudaMalloc(&d.farCells[b],bytes)!=cudaSuccess){d.farCells[b]=nullptr;d.farCap[b]=0;}
+                else d.farCap[b]=bytes;
+            }
+            if(bytes&&bytes<=d.farCap[b])
+                cudaMemcpy(d.farCells[b],s->cells,bytes,cudaMemcpyHostToDevice);
+            const bool on=bytes&&bytes<=d.farCap[b];
+            d.farBands[b].cells=on?d.farCells[b]:nullptr;
+            d.farBands[b].size=s?s->size:0;
+            d.farBands[b].rows=s?s->rows:0;
+            d.farBands[b].row0=s?s->row0:0;
+            d.farBands[b].origin=s?s->origin:f3(0,0,0);
+            d.farBands[b].cellBlocks=(float)(s?s->cellBlocks:8);
+            d.farBands[b].minY=s?s->minY:0;
+            d.farBands[b].maxY=s?s->maxY:-1;
         }
-        d.farNear.cells=(nearCells&&nearBytes&&nearBytes<=d.farNearCap)?d.farNearCells:nullptr;
-        d.farNear.size=(nearCells&&nearBytes&&nearBytes<=d.farNearCap)?nearSize:0;
-        d.farNear.origin=origin;d.farNear.cellBlocks=4.f;
-        d.farNear.minY=nearMinY;d.farNear.maxY=nearMaxY;
+        d.farBandCount=count>3?3:count;
+        d.farDistance=distance;
     }
 }
-void rt_set_far_origin(float3 origin){for(int i=0;i<g_ndev;++i){g_devs[i].far.origin=origin;g_devs[i].farNear.origin=origin;}}
+void rt_set_far_origin(int index,float3 origin){
+    for(int i=0;i<g_ndev;++i) if(index>=0&&index<3) g_devs[i].farBands[index].origin=origin;
+}
 void rt_set_cell_ready(const uint64_t* bits,int dimX,int dimY,int dimZ,int span,const int mod[3]) {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);
         if(!bits){ // settled: free the mask, traceFar takes the fast skip
@@ -967,12 +978,14 @@ WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     w.lodCenter=f3(floorf(cam.pos.x/CHUNK)*CHUNK+CHUNK*.5f,
                    floorf(cam.pos.y/CHUNK)*CHUNK+CHUNK*.5f,
                    floorf(cam.pos.z/CHUNK)*CHUNK+CHUNK*.5f);
-    w.lodStart=d.lodStart;w.far=d.far;w.farNear=d.farNear;w.reference=cam.reference;
+    w.lodStart=d.lodStart;w.reference=cam.reference;
+    for(int i=0;i<3;++i) w.farBands[i]=d.farBands[i];
+    w.farBandCount=d.farBandCount;w.farDistance=d.farDistance;
     // streaming readiness (RT3 overrides these with its own mask later)
     w.cellReady=d.readyMask;w.cellReadySpan=d.readySpan;
     w.cellReadyMod[0]=d.readyModX;w.cellReadyMod[1]=d.readyModY;w.cellReadyMod[2]=d.readyModZ;
     w.cellReadyDim[0]=d.readyDimX;w.cellReadyDim[1]=d.readyDimY;w.cellReadyDim[2]=d.readyDimZ;
-    w.nearTraceDist=g_traceDist;w.traceDist=fmaxf(g_traceDist,d.far.distance);w.sphereBvh=d.sphereNodeCount?d.sphereBvh:nullptr;w.sphereNodeCount=d.sphereNodeCount;
+    w.nearTraceDist=g_traceDist;w.traceDist=fmaxf(g_traceDist,d.farDistance);w.sphereBvh=d.sphereNodeCount?d.sphereBvh:nullptr;w.sphereNodeCount=d.sphereNodeCount;
     return w;
 }
 void updateCloudCache(DevCtx& d,const CamParams& c) {

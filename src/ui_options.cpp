@@ -81,17 +81,20 @@ int   opRowY(int fromTop) { return opViewTop() - OP_HEAD - fromTop + opScroll();
 //   6   RENDER DISTANCE
 //   7   LOD START
 //   8   FAR LOD RADIUS
-//   9   TIME SPEED
-//   10  RENDER ENGINE          (restart)
-//   11  MAX FPS
-//   12  VSYNC
-//   13  SUBDIV POOL            (cycling; live sub-grid pool capacity)
+//   9   LOD                    (cycling ON/OFF; master switch for all LOD)
+//   10  TIME SPEED
+//   11  RENDER ENGINE          (restart)
+//   12  ADAPTIVE RES
+//   13  MAX FPS
+//   14  VSYNC
+//   15  SUBDIV POOL            (cycling; live sub-grid pool capacity)
 // Every row shares one vertical pitch so the tab stays tidy, and the whole
 // block scrolls inside the panel.
-constexpr int SLIDERS = 11;      // slider rows (row 3 is the disabled one)
+constexpr int SLIDERS = 12;      // slider rows (rows 1 / 9 / 11 hold switches)
 constexpr int G_RES_MULT = 0;    // slider row: manual internal resolution
-constexpr int G_ADAPTIVE = 12;   // cycling row: adaptive resolution on/off
-constexpr int G_CYCLES = 5;
+constexpr int G_ADAPTIVE = 13;   // cycling row: adaptive resolution on/off
+constexpr int G_LOD = 9;         // cycling row: LOD on/off, under FAR LOD RADIUS
+constexpr int G_CYCLES = 6;
 constexpr int G_ROWS = SLIDERS + G_CYCLES;
 constexpr int G_ROW_PITCH = 64;  // tall enough for a slider and for a cycle box
 constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54; // (SL_ROW kept for the renderer tab)
@@ -115,7 +118,8 @@ void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
 int cycleRow(int i) {
     if (i == 0) return G_ADAPTIVE;        // adaptive resolution
     if (i == 1) return SLIDERS + 2;       // render engine
-    return SLIDERS + 3 + (i - 2);         // max fps, vsync
+    if (i == 5) return G_LOD;             // LOD switch (after FAR LOD RADIUS)
+    return SLIDERS + 3 + (i - 2);         // max fps, vsync, subdiv pool
 }
 void cycleRowRect(int i, int& x, int& y, int& w, int& h) {
     x = opContentX() + CY_LBL_W; y = opRowY(12 + cycleRow(i) * G_ROW_PITCH) - 12;
@@ -162,7 +166,8 @@ const SliderDef SLIDER_DEFS[SLIDERS] = {
     { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
     { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
     { "LOD START",        2.f, 128.f, 2.f, "Full detail radius; beyond it chunks use 2 / 4 block LOD" },
-    { "FAR LOD RADIUS",   0.f, 128.f, 8.f, "Distant coarse chunk radius (0 disables LOD); caves and plants omitted" },
+    { "FAR LOD RADIUS",   0.f, 1024.f, 8.f, "Distant coarse chunk radius; the terrain gets coarser with the distance, caves and plants omitted. The LOD row below switches the whole system off" },
+    { "LOD",              0.f,  1.f,  1.f,   "Unused slot (the LOD row is a switch, not a slider)" },
     { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
     { "RENDER ENGINE",    0.f,  2.f,  1.f,   "Unused slot (the engine row is a switch, not a slider)" },
 };
@@ -181,14 +186,14 @@ float* sliderValuePtr(int i) {
         case 6:  return &g_cfg.renderDistChunks;
         case 7:  return &g_cfg.lodStartChunks;
         case 8:  return &g_cfg.farDistChunks;
-        case 9:  return &g_cfg.timeSpeed;
+        case 10: return &g_cfg.timeSpeed;
         default: return &g_cfg.renderScale;
     }
 }
 
 // Rows that are not sliders (their widgets are drawn by the cycle rows) and
 // rows that are disabled while ADAPTIVE RES owns the resolution.
-bool sliderIsCycleRow(int i) { return i == 1 || i == 10; }
+bool sliderIsCycleRow(int i) { return i == 1 || i == 9 || i == 11; }
 bool sliderLocked(int i) {
     // with ADAPTIVE RES on the controller owns the resolution: neither manual
     // control applies, and the row says so instead of silently doing nothing
@@ -222,6 +227,7 @@ const CycleDef CYCLE_DEFS[G_CYCLES] = {
     { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can). ADAPTIVE RES holds the frame rate of this cap" },
     { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
     { "SUBDIV POOL",   "Capacity of the fine sub-grid pool (one 512-byte grid per refined cell: half-block terrain detail, leaf fringes, plants). Raise it when dense foliage degrades to blocks at mid distance; applies immediately" },
+    { "LOD",           "Level of detail: ON renders the distant world through coarse proxies (2/4/8-block cells and the far grid), OFF renders only the exact voxel window and leaves everything beyond it empty. Off is the cheapest and the most predictable; FAR LOD RADIUS is kept while it is off" },
 };
 
 // sub-grid pool ladder (slots; one slot = one 512-byte sub-grid, mirrored on
@@ -234,7 +240,7 @@ int poolSlotsIndex(float v) {
     return 3; // 262144, the default
 }
 
-int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }
+int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }  // i == 5 (LOD) is ON/OFF
 
 int cycleValue(int i) {
     if (i == 0) return g_cfg.adaptiveRes ? 1 : 0;
@@ -246,6 +252,7 @@ int cycleValue(int i) {
         return 0;
     }
     if (i == 4) return poolSlotsIndex(g_cfg.subdivPoolSlots);
+    if (i == 5) return g_cfg.lodEnabled ? 1 : 0;
     return g_cfg.vsync ? 1 : 0;
 }
 
@@ -262,6 +269,7 @@ const char* cycleLabel(int i, int v) {
     }
     if (i == 2)
         return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
+    if (i == 5) return v ? "ON" : "OFF";
     if (i == 4) {
         int mb = (int)(kPoolSlots[v] * 512.f / (1024.f * 1024.f));
         snprintf(buf, sizeof(buf), "%dK · %d MB", (int)(kPoolSlots[v] / 1024.f), mb);
@@ -285,6 +293,11 @@ void cycleApply(int i, int dir) {
         if (v < 0) v = 0;
         if (v >= kPoolSlotsCount) v = kPoolSlotsCount - 1;
         g_cfg.subdivPoolSlots = kPoolSlots[v]; // picked up by the frame loop
+    } else if (i == 5) {
+        g_cfg.lodEnabled = g_cfg.lodEnabled ? 0 : 1;
+        // turning it back on with a zero radius would still show nothing:
+        // restore the default far radius so the switch does what it says
+        if (g_cfg.lodEnabled && g_cfg.farDistChunks < 16.f) g_cfg.farDistChunks = 96.f;
     } else {
         g_cfg.vsync = g_cfg.vsync ? 0 : 1;
     }
@@ -344,7 +357,7 @@ void sliderDraw(int i) {
     else if (i == 2)     snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
     else if (i == 3)     snprintf(val, sizeof(val), "%d", (int)v);
     else if (i == 4 || i == 5) snprintf(val, sizeof(val), "%.2fX", v);
-    else if (i == 9)     snprintf(val, sizeof(val), "%dX", (int)v);
+    else if (i == 10)    snprintf(val, sizeof(val), "%dX", (int)v);
     else                 snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
     // rows owned by a cycling switch: their own widget carries the value
     const bool cycleRow = sliderIsCycleRow(i);
