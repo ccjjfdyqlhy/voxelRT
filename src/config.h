@@ -82,6 +82,7 @@ struct Config {
                             // sub-grid each); powers of two, 32768..524288
     int historyReprojection;
     int cloudCache;         // optional angular cloud cache
+    int lightCache;         // 0/1 stable-light (irradiance probe) cache
     float timeSpeed;        // day/night cycle speed multiplier
     int   maxFps;           // frame cap: 0 = unlimited, else 24..300
     int   vsync;            // 0 = off (frame pacer owns timing), 1 = on

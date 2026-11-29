@@ -390,6 +390,9 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | `V` (hold) | Zoom (telescope); wheel adjusts zoom depth |
 | `Shift` + wheel | Sphere radius when a sphere is held; block placement size (large 1.0 / medium 0.5 / small 0.125) when a block is held |
 | `F3` | Toggle the info HUD (absolute coordinates, FPS, day time, play time) |
+| `T` or `/` | Command console (`help`, `mv self X Y Z` to teleport, `~` = relative) |
+| `Enter` | Toggle the fullscreen map (wheel zooms, WASD/drag pans, `R` recenters) |
+| `M` | Toggle the corner minimap (north-up, live heading arrow) |
 | `ESC` | Pause menu / back (scenes → options → pause hierarchy) |
 
 ## World & persistence
@@ -473,6 +476,12 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   ui_options.cpp     options (six tabs; infra monitor, keybinds, legal)
                      (legacy GL; left-docked glass-button menus; every
                      screen animates through the engine's easing kernel)
+  console.h/.cpp     in-game command console (T or /): mv self X Y Z
+                     teleport with `~` relative coords, pos, history
+  mapui.h/.cpp       the maps: corner minimap (M) + fullscreen map (Enter);
+                     top-down colour view from terrainLODColumn overlaid
+                     with the cached chunks near the player, sampled on a
+                     worker thread and drawn as one GL texture
   hwinfo.cpp         NVML (dlopen) + /proc hardware monitor for the Infra tab
   savegame.cpp       per-set snapshots + incremental journal + scene management
   config.cpp         config.cfg load/save, render presets, key bindings

@@ -125,6 +125,8 @@ add_executable(voxelrt
     src/ui_scenes.cpp
     src/ui_pause.cpp
     src/ui_options.cpp
+    src/console.cpp
+    src/mapui.cpp
     src/title_intro.cpp
     src/splash.cpp
     src/config.cpp
@@ -260,6 +262,7 @@ set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
 # the way and the test provides its own entry point
 add_executable(adaptivetest src/test_adaptive.cpp src/materials.cpp src/ui_engine.cpp
     src/ui_game.cpp src/ui_main.cpp src/ui_scenes.cpp src/ui_pause.cpp src/ui_options.cpp
+    src/console.cpp src/mapui.cpp
     src/title_intro.cpp src/splash.cpp
     src/config.cpp src/savegame.cpp src/hwinfo.cpp src/world.cpp src/terrain.cpp
     src/physics.cpp src/tools.cpp src/entities.cpp src/weather.cpp src/particles.cpp src/fluid.cpp src/textures.cpp

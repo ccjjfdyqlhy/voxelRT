@@ -66,6 +66,7 @@ void setDefaults() {
     g_cfg.lodStartChunks=12.f;g_cfg.farDistChunks=96.f;g_cfg.lodEnabled=1;
     g_cfg.subdivPoolSlots=262144.f; // 128 MB of sub-grids per copy (GPU+host)
     g_cfg.historyReprojection=1;g_cfg.cloudCache=0;
+    g_cfg.lightCache=1;
     g_cfg.timeSpeed = 4.0f;
     g_cfg.maxFps = 0;          // unlimited by default
     g_cfg.vsync = 0;           // off: the frame pacer keeps 30/60 from halving
@@ -131,6 +132,7 @@ void applyPair(const char* k, double v) {
     else if(!strcmp(k,"subdiv_pool_slots"))g_cfg.subdivPoolSlots=(float)v;
     else if(!strcmp(k,"history_reprojection"))g_cfg.historyReprojection=(int)v;
     else if(!strcmp(k,"cloud_cache"))g_cfg.cloudCache=(int)v;
+    else if(!strcmp(k,"light_cache"))g_cfg.lightCache=(int)v;
     else if (!strcmp(k, "time_speed"))   g_cfg.timeSpeed = (float)v;
     else if (!strcmp(k, "max_fps"))      g_cfg.maxFps = (int)v;
     else if (!strcmp(k, "vsync"))        g_cfg.vsync = (int)v;
@@ -244,7 +246,7 @@ void config_save() {
     fprintf(f, "render_scale %.3f\n", g_cfg.renderScale);
     fprintf(f, "resolution_multiplier %.3f\n", g_cfg.resMultiplier);
     fprintf(f, "render_distance %.1f\n", g_cfg.renderDistChunks);
-    fprintf(f,"lod_start_chunks %.0f\nfar_lod_radius %.0f\nlod_enabled %d\nsubdiv_pool_slots %.0f\nhistory_reprojection %d\ncloud_cache %d\n",g_cfg.lodStartChunks,g_cfg.farDistChunks,g_cfg.lodEnabled,g_cfg.subdivPoolSlots,g_cfg.historyReprojection,g_cfg.cloudCache);
+    fprintf(f,"lod_start_chunks %.0f\nfar_lod_radius %.0f\nlod_enabled %d\nsubdiv_pool_slots %.0f\nhistory_reprojection %d\ncloud_cache %d\nlight_cache %d\n",g_cfg.lodStartChunks,g_cfg.farDistChunks,g_cfg.lodEnabled,g_cfg.subdivPoolSlots,g_cfg.historyReprojection,g_cfg.cloudCache,g_cfg.lightCache);
     fprintf(f, "time_speed %.2f\n", g_cfg.timeSpeed);
     fprintf(f, "max_fps %d\n", g_cfg.maxFps);
     fprintf(f, "vsync %d\n", g_cfg.vsync);

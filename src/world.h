@@ -232,12 +232,20 @@ public:
     bool removeSphereNear(const SphereD& s);   // nearest match (journal replay)
 
     // ---- irradiance probe cache (the stable-light cache)
-    // One 2x2x2 probe grid per window chunk holds the chunk's cached
-    // indirect light. The cache is keyed by ABSOLUTE chunk coordinates and
-    // survives window slides: a chunk that re-enters the window loads its
-    // converged probes instead of re-accumulating. Edited chunks and
-    // significant daylight changes invalidate the probes (see resetProbes).
+    // One probe per large block (an 8x8x8 grid per window chunk) holds the
+    // cached indirect light. The cache is keyed by ABSOLUTE chunk
+    // coordinates and survives window slides: a chunk that re-enters the
+    // window loads its converged probes instead of re-accumulating. Edited
+    // chunks and significant daylight changes invalidate the probes (see
+    // resetProbes).
     void resetProbes();  // zero every probe (daylight changed / scene reset)
+    // Ownership of the cached light: a probe's stored radiance includes
+    // emissive spill gathered by the paths that fed it, so adding, breaking
+    // or relighting an emissive block must invalidate every probe in its
+    // influence radius - not just the probes of the edited chunk, which is
+    // all markDirty covers. Zeroed probes re-accumulate at the full fresh
+    // rate, so the field rebuilds immediately after the change.
+    void invalidateLightProbes(int64_t ax, int64_t ay, int64_t az);
     size_t probeCacheSize() const { return probeCache.size(); }
 
     // ---- streaming / GPU sync
@@ -351,6 +359,9 @@ private:
     int64_t m_packedCX = 0, m_packedCY = 0, m_packedCZ = 0;
     bool m_fullUpload = true;
     std::string m_sceneDirectory;
+public:
+    const std::string& sceneDirectory() const { return m_sceneDirectory; }
+private:
     float3 m_viewPosition{};
     bool m_viewChanged=false,m_viewSpecified=false;
     // the window origin at the time m_viewPosition was last set. A slide has
@@ -376,10 +387,13 @@ private:
     bool             m_spheresDirty = true;
 
     // ---- irradiance probes (stable light)
-    std::vector<float4> winProbes;    // window mirror: winChunks^3 * 8 float4
-    std::unordered_map<I64Key, std::array<float4, 8>, I64Hash> probeCache;
+    std::vector<float4> winProbes;    // window mirror: winChunks^3 * PROBES_PER_CHUNK float4
+    std::unordered_map<I64Key, std::array<float4, PROBES_PER_CHUNK>, I64Hash> probeCache;
     std::vector<int>  m_pendingProbeSlots;
     bool              m_probesUploaded = false;
+    // the host probe mirror fits the budget (see PROBE_MIRROR_BUDGET in
+    // world.cpp); oversized windows run the GI fully fresh instead
+    bool              m_probesEnabled = true;
 
     // one-entry read cache: physics queries cluster in a few chunks
     const Chunk* m_lastChunk = nullptr;

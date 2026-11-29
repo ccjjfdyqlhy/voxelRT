@@ -16,7 +16,8 @@
 // Controls (defaults; rebindable in ESC -> OPTIONS -> KEYBIND):
 //   WASD move, Space jump, double-tap Space toggle fly, Shift sprint,
 //   E item catalog, X clear slot, F3 HUD, 1..9 / wheel select hotbar slot,
-//   LMB break, RMB place
+//   LMB break, RMB place, T or / command console (mv self X Y Z teleports),
+//   Enter fullscreen map, M corner minimap
 //
 // Persistence:
 //   config.cfg             - graphics options + keybinds (saved on change)
@@ -66,6 +67,8 @@
 #include "particles.h"
 #include "fluid.h"
 #include "textures.h"
+#include "console.h"        // in-game command console (T or /)
+#include "mapui.h"          // minimap + fullscreen map (Enter)
 
 namespace {
 
@@ -443,6 +446,9 @@ bool stepLoading() {
             g_prevExposure = -1.f; // force invalidation-state refresh
             g_lastSpaceTap = -1.0;
             g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
+            consoleSetOpen(false);   // the new scene starts with clean overlays
+            mapSetFullscreen(false);
+            mapReset();              // the sampled maps showed the old world
             uiResume();
             g_app = APP_GAME;
             g_loading = false;
@@ -844,6 +850,9 @@ void backToMenu() {
     if(g_loading)return; // the preparing world is owned by the load worker
     save_flush(g_world, collectState());
     config_save();
+    consoleSetOpen(false);      // overlays never survive a scene switch
+    mapSetFullscreen(false);
+    mapReset();                 // the sampled maps show the old world
     g_app = APP_MENU;
     uiEnterMenu();
     if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
@@ -970,7 +979,7 @@ void destroyWindowGL() {
 // keep the pointer grab in sync with UI overlay state (called every frame)
 void ensureGrabState() {
     if(std::getenv("VOXELRT_HIDDEN_WINDOW")){g_grabbed=false;uiSetMouse(-1,-1);return;}
-    bool wantFree = uiAnyOverlayOpen();
+    bool wantFree = uiAnyOverlayOpen() || consoleIsOpen() || mapFullscreenOpen();
     if (wantFree == !g_grabbed) return; // already in the right state
     if (wantFree) {
         XUngrabPointer(g_dpy, CurrentTime);
@@ -2018,6 +2027,15 @@ void handleKey(KeySym ks, bool down) {
 
     if (!down) return;
 
+    // the console swallows every key while it is open (printable text
+    // arrives through consoleTextKey in processEvents, which has the
+    // XLookupString output; here only the editing keys are handled)
+    if (consoleIsOpen()) { consoleTextKey((int)ks, nullptr); return; }
+
+    // the fullscreen map owns every other key while it is open
+    // (Escape/Enter close it, R recenters, WASD pans, +- zoom)
+    if (mapFullscreenOpen()) { mapKey((int)ks); return; }
+
     // keybind capture has top priority
     if (uiWaitingForKey()) { uiBindKeySym((int)ks); return; }
 
@@ -2038,6 +2056,27 @@ void handleKey(KeySym ks, bool down) {
     // while suspended (pause/options), ignore game keys
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
+    if (ks == XK_F2) {
+        std::vector<unsigned char> pixels((size_t)WIN_W * WIN_H * 3);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, WIN_W, WIN_H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+        if (system("mkdir -p screenshots") != 0) {}
+        time_t now = time(nullptr);
+        struct tm tmNow{};
+        localtime_r(&now, &tmNow);
+        char path[128];
+        snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
+                 tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+                 tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+        if (FILE* f = fopen(path, "wb")) {
+            fprintf(f, "P6\n%d %d\n255\n", WIN_W, WIN_H);
+            for (int y = WIN_H - 1; y >= 0; --y)
+                fwrite(pixels.data() + (size_t)y * WIN_W * 3, 1, WIN_W * 3, f);
+            fclose(f);
+            fprintf(stderr, "screenshot saved: %s\n", path);
+        }
+        return;
+    }
     if (ks == XK_F3) { g_showHud = !g_showHud; return; }
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
@@ -2091,6 +2130,23 @@ void handleKey(KeySym ks, bool down) {
         if (ks == XK_Escape) { g_sel.active = false; return; }
     }
 
+    // console + maps: T or / opens the console, Enter toggles the fullscreen
+    // map, M toggles the corner minimap. After the define-tool chords so the
+    // tool's M (mirror) keeps priority there, before the jump double-tap.
+    if (!uiAnyOverlayOpen()) {
+        if (ks == XK_t || ks == XK_T) { consoleSetOpen(true); return; }
+        if (ks == XK_slash) {
+            consoleSetOpen(true);
+            consoleTextKey((int)XK_slash, "/");   // prefill the prompt
+            return;
+        }
+        if (ks == XK_Return || ks == XK_KP_Enter) { mapSetFullscreen(true); return; }
+        if ((ks == XK_m || ks == XK_M) && g_tool != TOOL_DEFINE) {
+            mapToggleMinimap();
+            return;
+        }
+    }
+
     // double-tap JUMP (Space by default) toggles fly mode
     if (ks == (KeySym)g_cfg.bind[ACT_JUMP]) {
         double now = nowSeconds();
@@ -2118,6 +2174,11 @@ void processEvents() {
                                          &ks2, nullptr);
                 if (tlen <= 0) tbuf[0] = 0;
                 else           tbuf[tlen] = 0;
+                // the console owns the keyboard while it is open
+                if (consoleIsOpen()) {
+                    consoleTextKey((int)ks, tlen > 0 ? tbuf : nullptr);
+                    break;
+                }
                 if (uiTextKey((int)ks, tlen > 0 ? tbuf : nullptr)) break;
                 handleKey(ks, true);
                 break;
@@ -2138,6 +2199,15 @@ void processEvents() {
                 break;
             }
             case ButtonPress: {
+                // the fullscreen map: LMB pans, the wheel zooms
+                if (mapFullscreenOpen()) {
+                    if (ev.xbutton.button == Button1)
+                        mapClick(ev.xbutton.x, ev.xbutton.y);
+                    else if (ev.xbutton.button == Button4) mapWheel(1);
+                    else if (ev.xbutton.button == Button5) mapWheel(-1);
+                    break;
+                }
+                if (consoleIsOpen()) break;  // clicks do nothing while typing
                 if (ev.xbutton.button == Button1) uiClick(ev.xbutton.x, ev.xbutton.y);
                 bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
                                 !uiOptionsOpen() && !uiMenuMode();
@@ -2198,6 +2268,10 @@ void processEvents() {
                 break;
             }
             case ButtonRelease:
+                if (mapFullscreenOpen()) {
+                    mapRelease(ev.xbutton.x, ev.xbutton.y);
+                    break;
+                }
                 if (ev.xbutton.button == Button1) {
                     uiMouseUp(ev.xbutton.x, ev.xbutton.y);
                     g_selDragging = false;
@@ -2211,6 +2285,7 @@ void processEvents() {
                 break;
             case MotionNotify:
                 uiSetMouse(ev.xmotion.x, ev.xmotion.y);
+                if (mapFullscreenOpen()) mapMotion(ev.xmotion.x, ev.xmotion.y);
                 break;
             case FocusOut: {
                 // The window lost the focus: X sends no key release for the
@@ -2221,6 +2296,7 @@ void processEvents() {
                 uiAltHold(false);
                 g_paintHeld = 0;
                 g_selDragging = false;
+                mapFocusOut();   // a hanging map drag would not get a release
                 break;
             }
             case ClientMessage:
@@ -2990,6 +3066,53 @@ void renderMenuFrame() {
 
 } // namespace
 
+// ---------------------------------------------------------------- console
+// The console hooks (console.h declares them at global scope). The exact
+// absolute BLOCK position of the player's feet: window origin is int64-exact
+// and the local float offset floors exactly for |pos| < 2^24.
+void gameAbsBlock(int64_t& bx, int64_t& by, int64_t& bz) {
+    bx = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+    by = g_world.originBlockY() + (int64_t)floorf(g_player.pos.y);
+    bz = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
+}
+
+// Teleport to the absolute position (bx+fx, by+fy, bz+fz). The window origin
+// jumps by WHOLE CHUNKS to the chunk that holds the target, so the local
+// float position of the player never grows: precision stays window-local at
+// any distance (the same trick maybeRecenter uses, just in one step).
+bool gameTeleportAbs(int64_t bx, int64_t by, int64_t bz,
+                     double fx, double fy, double fz) {
+    // keep the target inside the generated Y range with headroom to stand
+    if (by < GEN_MIN_Y) { by = GEN_MIN_Y; fy = 0; }
+    if (by > GEN_MAX_Y - 2) { by = GEN_MAX_Y - 2; fy = 0; }
+    // Centre the window on the target chunk - what maybeRecenter would
+    // settle at - instead of parking it at the player's own chunk: from the
+    // window corner the next few frames would each slide 2 chunks and
+    // stream the window in again.
+    int64_t nbx = floorDivM(bx, CHUNK) - g_world.winChunksX / 2;
+    int64_t nby = floorDivM(by, CHUNK) - g_world.winChunksY / 2;
+    int64_t nbz = floorDivM(bz, CHUNK) - g_world.winChunksZ / 2;
+    // window-local position of the target: block offset inside the window
+    // (int64-exact) plus the sub-block fraction
+    g_player.pos.x = (float)(bx - nbx * CHUNK) + (float)fx;
+    g_player.pos.y = (float)(by - nby * CHUNK) + (float)fy;
+    g_player.pos.z = (float)(bz - nbz * CHUNK) + (float)fz;
+    g_player.vel = f3(0, 0, 0);
+    g_prevEye = g_player.pos + f3(0, Player::EYE, 0); // no debris between
+    g_particles.clear();
+    g_world.winCX = nbx;
+    g_world.winCY = nby;
+    g_world.winCZ = nbz;
+    g_world.windowDirty = true;
+    g_world.syncGPU(true);              // rebuild + stream the new window
+    // the view changed completely: restart the accumulation (the per-frame
+    // eye/fwd diff would set this too, but the frozen state must clear NOW)
+    g_needReset = true;
+    g_frozen = false;
+    g_accumSamples = 0;
+    return true;
+}
+
 // Test hook: replay a scripted timeline through the controller state machine.
 // Each entry is one frame: {rendered, converged, moving, frameMs}. Returns the
 // adaptive scale after the last frame, or -1 when it ever went out of the
@@ -3027,6 +3150,7 @@ int VOXELRT_MAIN() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
     rt_set_pool_slots((int)g_cfg.subdivPoolSlots); // sub-grid pool capacity
+    rt_enable_light_cache(g_cfg.lightCache != 0);  // stable-light cache toggle
     // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
     // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
     // (or 2) to the VoxelRT3 cell/cluster topology
@@ -3113,6 +3237,8 @@ int VOXELRT_MAIN() {
     tex_load_all();               // textures -> materials for the catalog
     splashPump(0.f);
     uiInit(WIN_W, WIN_H);
+    consoleInit();
+    mapInit(WIN_W, WIN_H);
     tex_upload_gpu();             // upload the texture table to every device
     splashPump(0.f);
 
@@ -3431,7 +3557,43 @@ int VOXELRT_MAIN() {
         }
 
         // ============================== game frame
-        bool suspended = uiPauseOpen() || uiOptionsOpen();
+        // pause / options / console / fullscreen map: the world stops, the
+        // pointer is free and the last frame stays on screen (the UI runs
+        // at the frame cap instead of behind a path trace)
+        bool suspended = uiPauseOpen() || uiOptionsOpen() ||
+                         consoleIsOpen() || mapFullscreenOpen();
+
+        // headless smoke: VOXELRT_SMOKE_CONSOLE="<cmd>" types one console
+        // command on the first game frame (mv self ... teleports) and logs
+        // where the player ended up
+        static bool smokeConsoleDone = false;
+        if (!smokeConsoleDone && !g_loading) {
+            smokeConsoleDone = true;
+            if (std::getenv("VOXELRT_SMOKE_CONSOLE_OPEN")) {
+                consoleSetOpen(true);   // stay open, for the frame capture
+            } else if (const char* cmd = std::getenv("VOXELRT_SMOKE_CONSOLE")) {
+                if (*cmd) {
+                    consoleSetOpen(true);
+                    for (const char* p = cmd; *p; ++p) {
+                        char t[2] = {*p, 0};
+                        consoleTextKey(0, t);
+                    }
+                    consoleTextKey(XK_Return, nullptr);
+                    consoleSetOpen(false);
+                    int64_t abx, aby, abz;
+                    gameAbsBlock(abx, aby, abz);
+                    fprintf(stderr, "smoke: player now at %lld %lld %lld\n",
+                            (long long)abx, (long long)aby, (long long)abz);
+                }
+            }
+        }
+        // headless smoke: VOXELRT_SMOKE_MAP=1 opens the fullscreen map on
+        // the first game frame (same as pressing Enter)
+        static bool smokeMapDone = false;
+        if (!smokeMapDone && !g_loading) {
+            smokeMapDone = true;
+            if (std::getenv("VOXELRT_SMOKE_MAP")) mapSetFullscreen(true);
+        }
 
         // A fullscreen overlay (pause / options) stops the world: the camera
         // cannot move and nothing can be edited, so the path tracer has no
@@ -3448,7 +3610,8 @@ int VOXELRT_MAIN() {
 
         // zoom (hold the bound key, V by default): smooth telescope effect;
         // wheel while zooming adjusts zoom depth
-        bool zoomHeld = !uiAnyOverlayOpen() && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
+        bool zoomHeld = !suspended && !uiAnyOverlayOpen() &&
+                        keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
         float zoomTarget = zoomHeld ? g_zoomLevel : 1.f;
         g_zoom += (zoomTarget - g_zoom) * fminf(dt * 12.f, 1.f);
         if (fabsf(g_zoom - zoomTarget) < 0.002f) g_zoom = zoomTarget;
@@ -3458,9 +3621,13 @@ int VOXELRT_MAIN() {
             g_needReset = true;
         }
 
-        // mouse look (only when no overlay is open); sensitivity scales with zoom
+        // mouse look (only when no overlay is open); sensitivity scales with
+        // zoom. uiAnyOverlayOpen covers the game overlays the suspended flag
+        // does not (the E catalog): pollMouse warps the pointer to the screen
+        // centre every frame, so running it with the catalog open pinned the
+        // freed cursor in place.
         float mdx = 0, mdy = 0;
-        if (!uiAnyOverlayOpen()) pollMouse(mdx, mdy);
+        if (!suspended && !uiAnyOverlayOpen()) pollMouse(mdx, mdy);
         // the travel of the pointer, for the hand tool's tap test
         g_mouseTravel += fabsf(mdx) + fabsf(mdy);
         const float sens = 0.0023f * g_zoom;
@@ -3549,6 +3716,14 @@ int VOXELRT_MAIN() {
         if (smokeWalk) g_player.pos += playerForward(g_player) * (smokeWalkSpeed * dt);
         // stream the render window along with the player (all three axes)
         maybeRecenter();
+
+        // the maps follow the player: exact absolute position (window origin
+        // int64 + local float) for the markers and the resampling checks
+        mapTick(g_world,
+                (double)g_world.originBlockX() + (double)g_player.pos.x,
+                (double)g_world.originBlockY() + (double)g_player.pos.y,
+                (double)g_world.originBlockZ() + (double)g_player.pos.z,
+                g_player.yaw, dt);
 
         // apply render-distance changes live
         {
@@ -3730,7 +3905,7 @@ int VOXELRT_MAIN() {
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;
-        if(rendering){rt_render(cam);g_forceRender=false;}
+        if(rendering && !mapFullscreenOpen()){rt_render(cam);g_forceRender=false;}
         else if(postChanged && !suspended)rt_postprocess(cam);
 
         // ============================== adaptive resolution
@@ -3759,7 +3934,7 @@ int VOXELRT_MAIN() {
         blitFrame(scenePixels);
         blitSceneDepth(sceneDepth, displayedSerial);
         drawParticles(cam);
-        if (!uiAnyOverlayOpen()) {
+        if (!suspended) {
             Pick pk;
             if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk)) {
                 drawVoxelOutline(cam, pk);
@@ -3771,6 +3946,14 @@ int VOXELRT_MAIN() {
         drawToolHud();
         if (g_showHud) drawHud(fpsShown);
         uiDraw();
+        // the maps + the console draw over the game HUD (each sets up its
+        // own ortho space and no-ops when closed); they must not smear over
+        // the pause/options menus, which uiDraw just painted
+        if (!uiPauseOpen() && !uiOptionsOpen()) {
+            mapDrawMinimap();
+            mapDrawFullscreen();
+            consoleDraw();
+        }
         if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();
         else if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
         glXSwapBuffers(g_dpy,g_win);
@@ -3778,6 +3961,8 @@ int VOXELRT_MAIN() {
     }
 
     if(g_loadWindowTask.valid())g_loadWindowTask.wait();
+    mapShutdown();
+    consoleShutdown();
     uiShutdown();
     rt_shutdown();
     destroyWindowGL();

@@ -20,7 +20,14 @@
 namespace {
 
 // ------------------------------------------------------------- kernel
-__global__ void renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* normal,float* depth) {
+// Launch bounds: the path tracer is a serial DDA dependency chain, so it
+// lives or dies by warp-level latency hiding. Without a cap the kernel
+// compiles to ~224 registers (2-3 resident warps per SM); the cap trades a
+// little spill traffic for occupancy. 80-96 registers keep ~15+ warps
+// resident per SM; the 128-thread block matches the production launch (the
+// reference test mode launches the same layout now).
+__global__ void __launch_bounds__(128, 6)
+renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* normal,float* depth) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     renderPixel(cam,w,x,y,accum,albedo,normal,depth);
 }
@@ -150,28 +157,75 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                               float3* dst, uchar4* fb, int dilation) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
-    if (px >= cam.width || ly >= cam.tileH) return;
-
-    int idx = ly * cam.width + px; // feature buffers are tile-local
-    float3 c = src[idx];
-    float3 a = albedoAccum[idx];
-    float3 n = normalAccum[idx];
 
     float3 sum = f3(0, 0, 0);
     float wt = 0.f;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            int x = px + dx * dilation;
-            int y = ly + dy * dilation;
-            if (x < 0) x = 0; else if (x >= cam.width)  x = cam.width - 1;
-            if (y < 0) y = 0; else if (y >= cam.tileH)  y = cam.tileH - 1;
-            int i = y * cam.width + x;
-            float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
-                              cam.denoiseStrength);
-            sum += src[i] * w;
-            wt += w;
+
+    if (dilation == 1) {
+        // Cache 16x16 tile + 1-pixel halo (18x18) in shared memory to avoid
+        // redundant global memory reads across the 3x3 neighborhood.
+        __shared__ float3 sSrc[18][18];
+        __shared__ float3 sAlb[18][18];
+        __shared__ float3 sNrm[18][18];
+
+        int tileX0 = blockIdx.x * 16 - 1;
+        int tileY0 = blockIdx.y * 16 - 1;
+        int tid = threadIdx.y * 16 + threadIdx.x;
+        for (int idx = tid; idx < 18 * 18; idx += 256) {
+            int sy = idx / 18;
+            int sx = idx % 18;
+            int gx = tileX0 + sx;
+            int gy = tileY0 + sy;
+            if (gx < 0) gx = 0; else if (gx >= cam.width) gx = cam.width - 1;
+            if (gy < 0) gy = 0; else if (gy >= cam.tileH) gy = cam.tileH - 1;
+            int gi = gy * cam.width + gx;
+            sSrc[sy][sx] = src[gi];
+            sAlb[sy][sx] = albedoAccum[gi];
+            sNrm[sy][sx] = normalAccum[gi];
+        }
+        __syncthreads();
+
+        if (px >= cam.width || ly >= cam.tileH) return;
+
+        int sx0 = threadIdx.x + 1;
+        int sy0 = threadIdx.y + 1;
+        float3 c = sSrc[sy0][sx0];
+        float3 a = sAlb[sy0][sx0];
+        float3 n = sNrm[sy0][sx0];
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                float3 sc = sSrc[sy0 + dy][sx0 + dx];
+                float3 sn = sNrm[sy0 + dy][sx0 + dx];
+                float3 sa = sAlb[sy0 + dy][sx0 + dx];
+                float w = atrousW(c, sc, n, sn, a, sa, cam.denoiseStrength);
+                sum += sc * w;
+                wt += w;
+            }
+        }
+    } else {
+        if (px >= cam.width || ly >= cam.tileH) return;
+
+        int idx = ly * cam.width + px; // feature buffers are tile-local
+        float3 c = src[idx];
+        float3 a = albedoAccum[idx];
+        float3 n = normalAccum[idx];
+
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                int x = px + dx * dilation;
+                int y = ly + dy * dilation;
+                if (x < 0) x = 0; else if (x >= cam.width)  x = cam.width - 1;
+                if (y < 0) y = 0; else if (y >= cam.tileH)  y = cam.tileH - 1;
+                int i = y * cam.width + x;
+                float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
+                                  cam.denoiseStrength);
+                sum += src[i] * w;
+                wt += w;
+            }
         }
     }
+
     float3 out = sum / wt;
     if (fb) {
         float3 tc = tonemap(out, cam.exposure, cam.contrast, cam.tonemapCurve);
@@ -182,7 +236,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                              (unsigned char)(clampf(tc.y, 0, 1) * 255.f),
                              (unsigned char)(clampf(tc.z, 0, 1) * 255.f), 255);
     } else {
-        dst[idx] = out;
+        dst[ly * cam.width + px] = out;
     }
 }
 
@@ -351,9 +405,9 @@ bool devAllocWorld(DevCtx& d) {
     // irradiance probe cache: 2x2x2 float4 per window chunk (grows with the
     // window in devGrowWorld, like the cell mirrors)
     size_t probeChunks = INITIAL_WORLD_CELLS / CHUNK_CELLS;
-    CUDA_CHECK(cudaMalloc(&d.probes, probeChunks * 8 * sizeof(float4)));
+    CUDA_CHECK(cudaMalloc(&d.probes, probeChunks * PROBES_PER_CHUNK * sizeof(float4)));
     d.probeCap = probeChunks;
-    CUDA_CHECK(cudaMemset(d.probes, 0, probeChunks * 8 * sizeof(float4)));
+    CUDA_CHECK(cudaMemset(d.probes, 0, probeChunks * PROBES_PER_CHUNK * sizeof(float4)));
     // material table: 256 packed entries, indexed by material id
     if (!d.mats)
         CUDA_CHECK(cudaMalloc(&d.mats, 256 * sizeof(MaterialGPU)));
@@ -402,10 +456,17 @@ bool devGrowWorld(DevCtx& d, size_t cells) {
     size_t probeChunks = cells / CHUNK_CELLS;
     if (probeChunks > d.probeCap) {
         float4* np = nullptr;
-        if (cudaMalloc(&np, probeChunks * 8 * sizeof(float4)) != cudaSuccess) {
+        if (cudaMalloc(&np, probeChunks * PROBES_PER_CHUNK * sizeof(float4))
+                != cudaSuccess) {
+            // a buffer this big does not fit: disable the probe cache
+            // outright instead of leaving the window partially covered
+            // (a hole in the probe grid would read as a lighting seam)
             cudaGetLastError();
+            cudaFree(d.probes);
+            d.probes = nullptr;
+            d.probeCap = 0;
         } else {
-            cudaMemset(np, 0, probeChunks * 8 * sizeof(float4));
+            cudaMemset(np, 0, probeChunks * PROBES_PER_CHUNK * sizeof(float4));
             cudaFree(d.probes);
             d.probes = np;
             d.probeCap = probeChunks;
@@ -781,15 +842,22 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
 
 void rt_upload_probes(const float4* data, int chunkCount,
                       const int* slots, int n) {
+    if(!rt_light_cache_enabled())return;
     for(int dev=0;dev<g_ndev;++dev){auto& d=g_devs[dev];cudaSetDevice(d.id);
+        if(chunkCount<=0){
+            // the window's probe mirror is disabled (budget): release the
+            // device copy as well so a disabled cache holds no VRAM
+            cudaFree(d.probes);d.probes=nullptr;d.probeCap=0;
+            continue;
+        }
         if((size_t)chunkCount>d.probeCap){
             // the window outgrew the buffer (a larger render distance, or the
             // OptiX path which never runs devGrowWorld): reallocate it. The
             // previous frame's trace may still be reading the old buffer.
             rt_wait();
             cudaFree(d.probes);d.probes=nullptr;d.probeCap=0;
-            if(cudaMalloc(&d.probes,(size_t)chunkCount*8*sizeof(float4))==cudaSuccess){
-                cudaMemset(d.probes,0,(size_t)chunkCount*8*sizeof(float4));
+            if(cudaMalloc(&d.probes,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4))==cudaSuccess){
+                cudaMemset(d.probes,0,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4));
                 d.probeCap=chunkCount;
             } else {
                 cudaGetLastError();
@@ -797,14 +865,16 @@ void rt_upload_probes(const float4* data, int chunkCount,
             }
         }
         if(!slots||n<=0){
-            cudaMemcpyAsync(d.probes,data,(size_t)chunkCount*8*sizeof(float4),
+            cudaMemcpyAsync(d.probes,data,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4),
                             cudaMemcpyHostToDevice,d.stream);
         } else {
             for(int i=0;i<n;++i){
                 int slot=slots[i];
                 if(slot<0||(size_t)slot>=d.probeCap)continue;
-                cudaMemcpyAsync(d.probes+(size_t)slot*8,data+(size_t)slot*8,
-                                8*sizeof(float4),cudaMemcpyHostToDevice,d.stream);
+                cudaMemcpyAsync(d.probes+(size_t)slot*PROBES_PER_CHUNK,
+                                data+(size_t)slot*PROBES_PER_CHUNK,
+                                PROBES_PER_CHUNK*sizeof(float4),
+                                cudaMemcpyHostToDevice,d.stream);
             }
         }
         cudaEventRecord(d.mirrorReady,d.stream);
@@ -814,10 +884,11 @@ void rt_upload_probes(const float4* data, int chunkCount,
 void rt_read_probes(float4* dst, int chunkCount) {
     // the sums live on the device (the kernels atomicAdd into them); a
     // window slide reads them back so probe progress survives the move
+    if(!rt_light_cache_enabled())return;
     rt_wait();
     auto& d=g_devs[0];cudaSetDevice(d.id);
-    if((size_t)chunkCount>d.probeCap){memset(dst,0,(size_t)chunkCount*8*sizeof(float4));return;}
-    cudaMemcpy(dst,d.probes,(size_t)chunkCount*8*sizeof(float4),cudaMemcpyDeviceToHost);
+    if((size_t)chunkCount>d.probeCap){memset(dst,0,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4));return;}
+    cudaMemcpy(dst,d.probes,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4),cudaMemcpyDeviceToHost);
 }
 
 void rt_mirror_wait() {
@@ -881,6 +952,28 @@ void rt_set_cell_ready(const uint64_t* bits,int dimX,int dimY,int dimZ,int span,
 }
 
 void rt_set_trace_dist(float d) { g_traceDist = d; }
+
+// ---- stable-light cache switch --------------------------------------------
+// The irradiance probe cache (the GI accelerator) can be turned off at
+// runtime: the device world then exposes no probe buffer (every GI bounce
+// runs fresh) and the CPU side skips all probe upload/readback traffic.
+bool g_lightCache = true;
+void rt_enable_light_cache(bool on) {
+    if (g_lightCache == on) return;
+    g_lightCache = on;
+    if (!on) {
+        // drop the device buffers so VRAM is not held by a disabled cache
+        rt_wait();
+        for (int i = 0; i < g_ndev; ++i) {
+            DevCtx& d = g_devs[i];
+            cudaSetDevice(d.id);
+            cudaFree(d.probes);
+            d.probes = nullptr;
+            d.probeCap = 0;
+        }
+    }
+}
+bool rt_light_cache_enabled() { return g_lightCache; }
 
 void rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                       const int32_t* subdivIdx) {
@@ -970,8 +1063,8 @@ WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
     w.mats=d.mats;
     static const bool noProbes=std::getenv("VOXELRT_NO_PROBES")!=nullptr;
-    w.probes=noProbes?nullptr:d.probes;
-    w.probeCap=noProbes?0:d.probeCap;
+    w.probes=(noProbes||!g_lightCache)?nullptr:d.probes;
+    w.probeCap=(noProbes||!g_lightCache)?0:d.probeCap;
     w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
     w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
     w.cloudCenter=cam.pos;
@@ -1069,10 +1162,15 @@ bool presentGL() {
 }
 int rt_debug_history_reuse() {
     rt_wait();unsigned sum=0;
+    static unsigned* s_counters[16]={};
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];if(!d.history)continue;cudaSetDevice(d.id);
-        unsigned* counter=nullptr;cudaMalloc(&counter,sizeof(unsigned));cudaMemset(counter,0,sizeof(unsigned));cudaStreamSynchronize(0);
+        unsigned* counter=(i<16)?s_counters[i]:nullptr;
+        if(!counter){cudaMalloc(&counter,sizeof(unsigned));if(i<16)s_counters[i]=counter;}
+        cudaMemsetAsync(counter,0,sizeof(unsigned),d.stream);
         int pixels=g_w*d.tileH;historyCountKernel<<<(pixels+127)/128,128,0,d.stream>>>(d.history,pixels,counter);
-        gpuCheck(cudaStreamSynchronize(d.stream),"history diagnostic");unsigned n=0;cudaMemcpy(&n,counter,sizeof(n),cudaMemcpyDeviceToHost);sum+=n;cudaFree(counter);}
+        unsigned n=0;gpuCheck(cudaMemcpyAsync(&n,counter,sizeof(n),cudaMemcpyDeviceToHost,d.stream),"history diagnostic");
+        gpuCheck(cudaStreamSynchronize(d.stream),"history diagnostic");sum+=n;
+        if(i>=16)cudaFree(counter);}
     return (int)sum;
 }
 bool rt_debug_trace(const TestRay* rays,TestHit* result,int count,bool reference) {
@@ -1136,7 +1234,7 @@ void rt_render(const CamParams& cam) {
         } else if(g_backend==RT_BACKEND_RT3) {
             if(!rt3_sync_device(w,c)||!rt3_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"RT3 launch failed\n");std::abort();}
         } else {
-            dim3 block=c.reference?dim3(16,16):dim3(32,4),grid((g_w+block.x-1)/block.x,(d.tileH+block.y-1)/block.y);
+            dim3 block(32,4),grid((g_w+block.x-1)/block.x,(d.tileH+block.y-1)/block.y); // __launch_bounds__(128,...) fits this layout only
             renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);
             gpuCheck(cudaPeekAtLastError(),"path trace launch");
         }
