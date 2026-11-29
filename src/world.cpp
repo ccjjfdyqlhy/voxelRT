@@ -1,9 +1,11 @@
 #include "world.h"
 #include "savegame.h"
 #include "terrain.h"
+#include "materials.h"        // matIsEmissive: cached-light ownership
 #include "rt3/rt3_backend.h"
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 
@@ -113,7 +115,25 @@ void World::init() {
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
-    winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
+    // The probe mirror is one float4 per large block: bounded so an extreme
+    // render distance cannot exhaust host memory. Over the budget the cache
+    // is disabled wholesale (the GI then runs fully fresh, like the switch).
+    {
+        size_t chunkCount = cells / CHUNK_CELLS;
+        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)512 << 20; // 512 MB
+        m_probesEnabled = chunkCount * PROBES_PER_CHUNK * sizeof(float4)
+                          <= PROBE_MIRROR_BUDGET;
+        if (m_probesEnabled)
+            winProbes.assign(chunkCount * PROBES_PER_CHUNK,
+                             float4{0.f, 0.f, 0.f, 0.f});
+        else {
+            winProbes.clear(); winProbes.shrink_to_fit();
+            probeCache.clear();
+            fprintf(stderr, "world: %lld-chunk window exceeds the probe-cache "
+                            "budget; the stable-light cache is disabled\n",
+                    (long long)chunkCount);
+        }
+    }
     m_probesUploaded = false;
     m_poolSlots = rt_pool_slots();
     winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
@@ -144,7 +164,25 @@ void World::setWindowChunks(int c) {
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
-    winProbes.assign(cells / CHUNK_CELLS * 8, float4{0.f, 0.f, 0.f, 0.f});
+    // The probe mirror is one float4 per large block: bounded so an extreme
+    // render distance cannot exhaust host memory. Over the budget the cache
+    // is disabled wholesale (the GI then runs fully fresh, like the switch).
+    {
+        size_t chunkCount = cells / CHUNK_CELLS;
+        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)512 << 20; // 512 MB
+        m_probesEnabled = chunkCount * PROBES_PER_CHUNK * sizeof(float4)
+                          <= PROBE_MIRROR_BUDGET;
+        if (m_probesEnabled)
+            winProbes.assign(chunkCount * PROBES_PER_CHUNK,
+                             float4{0.f, 0.f, 0.f, 0.f});
+        else {
+            winProbes.clear(); winProbes.shrink_to_fit();
+            probeCache.clear();
+            fprintf(stderr, "world: %lld-chunk window exceeds the probe-cache "
+                            "budget; the stable-light cache is disabled\n",
+                    (long long)chunkCount);
+        }
+    }
     if (m_poolSlots != rt_pool_slots()) { // the pool setting changed meanwhile
         m_poolSlots = rt_pool_slots();
         winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
@@ -300,8 +338,15 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     int64_t cx = floorDiv(x, CHUNK), cy = floorDiv(y, CHUNK),
             cz = floorDiv(z, CHUNK);
     Chunk* c = ensureChunk(cx, cy, cz);
+    int li = ((int)floorMod(z, CHUNK) * CHUNK + (int)floorMod(y, CHUNK)) * CHUNK
+             + (int)floorMod(x, CHUNK);
+    uint8_t old = c->cells[li];
     c->setLargeCell((int)floorMod(x, CHUNK), (int)floorMod(y, CHUNK),
                     (int)floorMod(z, CHUNK), m);
+    // a light appeared, vanished or changed: the probes whose paths fed on
+    // it must re-accumulate (see invalidateLightProbes)
+    if (m != old && (matIsEmissive(m) || matIsEmissive(old)))
+        invalidateLightProbes(x, y, z);
     c->dirty = true;
     touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                               floorDiv(cz, SET_CHUNKS)});
@@ -331,10 +376,18 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
     int64_t cy = floorDiv(sy, CHUNK * SUB_SCALE);
     int64_t cz = floorDiv(sz, CHUNK * SUB_SCALE);
     Chunk* c = ensureChunk(cx, cy, cz);
+    // the previous small value, read in the chunk's own local coords so
+    // far-away edits (journal replay) never truncate to window-local ints
+    uint8_t old = c->smallAt((int)floorMod(sx, CHUNK * SUB_SCALE),
+                             (int)floorMod(sy, CHUNK * SUB_SCALE),
+                             (int)floorMod(sz, CHUNK * SUB_SCALE));
     bool ok = c->setSmall((int)floorMod(sx, CHUNK * SUB_SCALE),
                           (int)floorMod(sy, CHUNK * SUB_SCALE),
                           (int)floorMod(sz, CHUNK * SUB_SCALE), m);
     if (!ok) return false;
+    if (m != old && (matIsEmissive(m) || matIsEmissive(old)))
+        invalidateLightProbes(floorDiv(sx, SUB_SCALE), floorDiv(sy, SUB_SCALE),
+                              floorDiv(sz, SUB_SCALE));
     c->dirty = true;
     touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                               floorDiv(cz, SET_CHUNKS)});
@@ -454,12 +507,12 @@ void World::markDirty(int slot) {
     m_pendingMesh.push_back(slot);
     m_forcedMesh.push_back(slot);
     // the edit invalidates the chunk's cached stable light
-    if ((size_t)slot * 8 + 8 <= winProbes.size()) {
-        float4* p = &winProbes[(size_t)slot * 8];
-        for (int i = 0; i < 8; ++i) p[i] = float4{0.f, 0.f, 0.f, 0.f};
+    if ((size_t)(slot + 1) * PROBES_PER_CHUNK <= winProbes.size()) {
+        float4* p = &winProbes[(size_t)slot * PROBES_PER_CHUNK];
+        for (int i = 0; i < PROBES_PER_CHUNK; ++i) p[i] = float4{0.f, 0.f, 0.f, 0.f};
         int x, y, z; windowChunkCoords(slot, x, y, z);
         auto& c = probeCache[I64Key{winCX + x, winCY + y, winCZ + z}];
-        for (int i = 0; i < 8; ++i) c[i] = float4{0.f, 0.f, 0.f, 0.f};
+        for (int i = 0; i < PROBES_PER_CHUNK; ++i) c[i] = float4{0.f, 0.f, 0.f, 0.f};
         m_pendingProbeSlots.push_back(slot);
     }
     int x, y, z; windowChunkCoords(slot, x, y, z);
@@ -472,6 +525,47 @@ void World::markDirty(int slot) {
             m_forcedMesh.push_back(neighbor);
         }
     }
+}
+// ---- cached-light ownership -------------------------------------------------
+// A probe's stored radiance includes the emissive spill its feeding paths
+// gathered, so the probes depending on a light live in a NEIGHBOURHOOD of
+// it - not just in its own chunk, which is all markDirty covers. When a
+// light appears, vanishes or changes, zero every probe within the influence
+// radius (the window slots AND the slide-persistence cache, whose stale
+// entries would re-seed the old glow when the chunk re-enters). Zeroed
+// probes re-accumulate at the full fresh rate on the next frames, so the
+// cached field follows the change instead of keeping it.
+void World::invalidateLightProbes(int64_t ax, int64_t ay, int64_t az) {
+    if (!rt_light_cache_enabled()) return;
+    // Influence radius of one emissive block: its spill reaches every
+    // surface in line of sight, but the per-probe contribution falls with
+    // the emitter's solid angle - past this radius the stale residue is far
+    // below the temporal accumulation's noise floor.
+    constexpr int64_t R = 24;
+    const int64_t cx0 = floorDiv(ax - R, CHUNK), cx1 = floorDiv(ax + R, CHUNK);
+    const int64_t cy0 = floorDiv(ay - R, CHUNK), cy1 = floorDiv(ay + R, CHUNK);
+    const int64_t cz0 = floorDiv(az - R, CHUNK), cz1 = floorDiv(az + R, CHUNK);
+    for (int64_t cz = cz0; cz <= cz1; ++cz)
+        for (int64_t cy = cy0; cy <= cy1; ++cy)
+            for (int64_t cx = cx0; cx <= cx1; ++cx) {
+                // the window slot, when the chunk is currently visible
+                int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
+                if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
+                    wz >= 0 && wz < winChunksZ) {
+                    int slot = windowChunkIndex((int)wx, (int)wy, (int)wz);
+                    if ((size_t)(slot + 1) * PROBES_PER_CHUNK <= winProbes.size()) {
+                        float4* p = &winProbes[(size_t)slot * PROBES_PER_CHUNK];
+                        for (int i = 0; i < PROBES_PER_CHUNK; ++i)
+                            p[i] = float4{0.f, 0.f, 0.f, 0.f};
+                        m_pendingProbeSlots.push_back(slot);
+                    }
+                }
+                // the slide-persistence entry
+                auto it = probeCache.find(I64Key{cx, cy, cz});
+                if (it != probeCache.end())
+                    for (int i = 0; i < PROBES_PER_CHUNK; ++i)
+                        it->second[i] = float4{0.f, 0.f, 0.f, 0.f};
+            }
 }
 // Majority among occupied cells; small emissive/user details stay visible.
 static uint8_t dominant(const uint8_t* data, int n) {
@@ -618,16 +712,20 @@ void World::rebuildWindowChunk(int slot) {
     m_slotPool[slot]=wantPool?1:0;
     buildMeta(slot,c); m_pendingChunks.push_back(slot);
     // stable light: the entering chunk loads its cached probes (a chunk
-    // that left the window keeps its converged light in probeCache)
-    if (probeCache.size() > 400000) probeCache.clear();
-    int px, py, pz; windowChunkCoords(slot, px, py, pz);
-    float4* dst = &winProbes[(size_t)slot * 8];
-    auto it = probeCache.find(I64Key{winCX + px, winCY + py, winCZ + pz});
-    if (it != probeCache.end())
-        std::memcpy(dst, it->second.data(), 8 * sizeof(float4));
-    else
-        std::memset(dst, 0, 8 * sizeof(float4));
-    m_pendingProbeSlots.push_back(slot);
+    // that left the window keeps its converged light in probeCache). The
+    // cache is bounded by memory now that a chunk owns PROBES_PER_CHUNK
+    // 16-byte probes.
+    if (probeCache.size() > 20000) probeCache.clear();
+    if (m_probesEnabled) {
+        int px, py, pz; windowChunkCoords(slot, px, py, pz);
+        float4* dst = &winProbes[(size_t)slot * PROBES_PER_CHUNK];
+        auto it = probeCache.find(I64Key{winCX + px, winCY + py, winCZ + pz});
+        if (it != probeCache.end())
+            std::memcpy(dst, it->second.data(), PROBES_PER_CHUNK * sizeof(float4));
+        else
+            std::memset(dst, 0, PROBES_PER_CHUNK * sizeof(float4));
+        m_pendingProbeSlots.push_back(slot);
+    }
 }
 void World::rebuildWindow() {
     m_preparedChunks.store(0,std::memory_order_relaxed);
@@ -646,17 +744,17 @@ void World::rebuildWindow() {
         // waited for the render before rebuilding), then every ring slot
         // writes its probes back to the cache under the chunk that LEAVES
         // it. Entering chunks re-seed from the cache in rebuildWindowChunk.
-        if(m_probesUploaded)
-            rt_read_probes(winProbes.data(),(int)(winProbes.size()/8));
+        if(m_probesUploaded && m_probesEnabled)
+            rt_read_probes(winProbes.data(),(int)(winProbes.size()/PROBES_PER_CHUNK));
         for(int z=0;z<winChunksZ;++z) for(int y=0;y<winChunksY;++y) for(int x=0;x<winChunksX;++x) {
             int64_t ax=winCX+x,ay=winCY+y,az=winCZ+z;
-            {
+            if (m_probesEnabled) {
                 int slot=windowChunkIndex(x,y,z);
                 I64Key oldKey{m_packedCX+mod(x+dx,winChunksX),
                               m_packedCY+mod(y+dy,winChunksY),
                               m_packedCZ+mod(z+dz,winChunksZ)};
-                std::array<float4,8>& c=probeCache[oldKey];
-                std::memcpy(c.data(),&winProbes[(size_t)slot*8],8*sizeof(float4));
+                std::array<float4,PROBES_PER_CHUNK>& c=probeCache[oldKey];
+                std::memcpy(c.data(),&winProbes[(size_t)slot*PROBES_PER_CHUNK],PROBES_PER_CHUNK*sizeof(float4));
             }
             if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
                 // entering chunk: clear the stale mirror NOW (the leaving
@@ -713,8 +811,12 @@ void World::clearWindowSlot(int slot) {
     auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
     std::fill(cells,cells+CHUNK_CELLS,MAT_EMPTY);
     winMeta[slot]=ChunkMeta{};
-    std::fill(winProbes.begin()+slot*8,winProbes.begin()+slot*8+8,float4{0.f,0.f,0.f,0.f});
-    m_pendingProbeSlots.push_back(slot);
+    if (m_probesEnabled) {
+        std::fill(winProbes.begin()+(size_t)slot*PROBES_PER_CHUNK,
+                  winProbes.begin()+(size_t)(slot+1)*PROBES_PER_CHUNK,
+                  float4{0.f,0.f,0.f,0.f});
+        m_pendingProbeSlots.push_back(slot);
+    }
 }
 void World::streamWindow(float budgetMs) {
     if(m_streamQueue.empty())return;
@@ -1036,11 +1138,15 @@ float World::farCoarseProgress() const { return farBuildProgress(); }
 // bank of the day cycle) re-accumulates: every probe's weight is zeroed and
 // the fresh 1/16 sampling rebuilds them within a few frames.
 void World::resetProbes() {
+    if (!rt_light_cache_enabled() || !m_probesEnabled) {
+        m_probesUploaded = false;
+        return;
+    }
     for (auto& e : probeCache)
-        for (int i = 0; i < 8; ++i) e.second[i] = float4{0.f, 0.f, 0.f, 0.f};
+        for (int i = 0; i < PROBES_PER_CHUNK; ++i) e.second[i] = float4{0.f, 0.f, 0.f, 0.f};
     for (auto& p : winProbes) p = float4{0.f, 0.f, 0.f, 0.f};
     if (m_probesUploaded) {
-        rt_upload_probes(winProbes.data(), (int)(winProbes.size() / 8));
+        rt_upload_probes(winProbes.data(), (int)(winProbes.size() / PROBES_PER_CHUNK));
         // probeCache keep the zeroed entries so entering chunks stay empty
     }
 }
@@ -1094,10 +1200,12 @@ void World::syncGPU(bool stream) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
     }
     // stable light: the probe buffer is one device allocation shared by every
-    // World -- after a switch the incoming world's lighting must be restored
+    // World -- after a switch the incoming world's lighting must be restored.
+    // The cache can be switched off at runtime: no probe traffic then (the
+    // device world nulls its probe pointer, so GI runs fully fresh).
     {
-        int chunkCount=(int)(winProbes.size()/8);
-        if(chunkCount>0) {
+        int chunkCount=(int)(winProbes.size()/PROBES_PER_CHUNK);
+        if(chunkCount>0 && rt_light_cache_enabled()) {
             if(!m_probesUploaded || switched) {
                 rt_upload_probes(winProbes.data(),chunkCount);
                 m_probesUploaded=true;
@@ -1107,6 +1215,14 @@ void World::syncGPU(bool stream) {
                                  m_pendingProbeSlots.data(),
                                  (int)m_pendingProbeSlots.size());
             }
+        } else if(rt_light_cache_enabled()) {
+            // The host mirror is gone (budget): the device copy MUST go
+            // with it. A stale device buffer would keep serving (and
+            // re-accumulating!) cached light with no invalidation path at
+            // all - the cache cannot be turned off by half. Cheap no-op
+            // once the buffer is released.
+            rt_upload_probes(nullptr,0);
+            m_probesUploaded=false;
         }
         m_pendingProbeSlots.clear();
     }

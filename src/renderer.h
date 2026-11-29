@@ -45,6 +45,12 @@ static constexpr int   SET_LARGE  = CHUNK * SET_CHUNKS;    // 64 large blocks
 static constexpr int   MAX_WIN_W  = MAX_CHUNKS_XZ * CHUNK; // 1024
 static constexpr size_t MAX_LARGE_CELLS = (size_t)MAX_WIN_W * MAX_WIN_W * MAX_WIN_W;
 static constexpr int   SUB_CELLS  = SUB_SCALE * SUB_SCALE * SUB_SCALE; // 512
+// Irradiance probe cache: one probe per large block. A window chunk owns a
+// PROBE_GRID^3 probe grid; probe (x,y,z) of a chunk sits at the CENTER of
+// its large block (x,y,z). The CPU mirror (world.cpp winProbes/probeCache)
+// and the device sampler (render_device.cuh) share this layout.
+static constexpr int   PROBE_GRID = CHUNK;                             // 8
+static constexpr int   PROBES_PER_CHUNK = PROBE_GRID * PROBE_GRID * PROBE_GRID; // 512
 // Hard ceiling of the window sub-grid pool. The effective cap is the
 // user-configurable subdiv_pool_slots setting (rt_pool_slots()); this only
 // bounds what the setting may ask for.
@@ -304,13 +310,15 @@ struct WorldGPU {
     int cellReadyMod[3] = {};   // windowOriginChunk mod span, per axis
     int cellReadyDim[3] = {};   // cells per axis of the masked grid
     int cellReadySpan = 0;      // window chunks per cell edge (kCellChunks)
-    // ---- irradiance probe cache (the stable-light cache): one 2x2x2 probe
-    // grid per window chunk, each probe float4 = accumulated indirect-light
-    // RGB sum + sample weight. The path tracer reads converged probes
-    // instead of tracing a fresh bounce and keeps refreshing them at a low
-    // rate; the DIRECT sun light and the analytic sky ambient stay live
-    // (the "changing light"). Null until the first upload.
-    const float4* probes = nullptr;
+// ---- irradiance probe cache (the stable-light cache): one probe per
+// large block (an 8x8x8 grid per window chunk, PROBES_PER_CHUNK entries),
+// each probe float4 = accumulated indirect-light RGB sum + sample weight.
+// The path tracer reads converged probes instead of tracing a fresh bounce
+// and keeps refreshing them at a low rate; the DIRECT sun light and the
+// analytic sky ambient stay live (the "changing light"). Neighbouring
+// probes are blended trilinearly across chunk borders, so the field is
+// smooth at block level. Null until the first upload.
+const float4* probes = nullptr;
     // capacity of the probes buffer in window chunks: probeLocate indexes it
     // by ring-packed window slot, and the buffer only grows on the upload
     // paths - without this bound a window larger than the buffer reads past
@@ -361,6 +369,11 @@ void               rt_upload_world(const uint8_t* large, const int32_t* subdivId
 void               rt_set_pool_slots(int slots);
 int                rt_pool_slots();
 void               rt_set_trace_dist(float d); // GPU ray budget (blocks)
+// The stable-light (irradiance probe) cache can be switched off at runtime:
+// every GI bounce then runs fresh. The CPU side (world.cpp probe mirror and
+// uploads) gates on the same flag, so no probe traffic happens while off.
+void               rt_enable_light_cache(bool on);
+bool               rt_light_cache_enabled();
 // incremental uploads (one window chunk = 512 cells / 512 subdiv ints)
 void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
                                    const int32_t* subdivIdx);

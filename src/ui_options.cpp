@@ -396,10 +396,10 @@ void sliderDraw(int i) {
     // to paint here, the switch row carries both label and value
 }
 // ---------------------------------------------------------------- renderer tab
-// 19 rows (0..18); the panel is tall enough that the last row stays above
+// 20 rows (0..19); the panel is tall enough that the last row stays above
 // the tooltip line at opY()+20.
 constexpr int RN_ROW = 30;
-constexpr int RN_ROWS = 19;
+constexpr int RN_ROWS = 20;
 float g_rnAnim[RN_ROWS] = {};   // eased knob positions of the renderer tab
 int rnRowY(int i) { return opRowY(6 + i * RN_ROW); }
 constexpr int RN_LBL_W = 150;
@@ -697,6 +697,8 @@ void rendererTabDraw() {
     rnToggleDraw(17,g_cfg.historyReprojection!=0,"Reuse motion history with depth/normal rejection and neighborhood clipping");
     rnLabel(18,"CLOUD CACHE");
     rnToggleDraw(18,g_cfg.cloudCache!=0,"Faster low-frequency volumetric clouds; slightly softer edges (optional)");
+    rnLabel(19,"LIGHT CACHE");
+    rnToggleDraw(19,g_cfg.lightCache!=0,"Cached indirect light (irradiance probes). Off = every bounce traced fresh");
     // dropdown boxes (the open list itself is drawn at the very end)
     ddDrawBox(0, renderPresetName(g_cfg.renderPreset),
               "Quality preset (manual changes switch to CUSTOM)");
@@ -1125,7 +1127,7 @@ int optContentHeight() {
     switch (g_optTab) {
         case TAB_LEGAL: return uiLegalContentHeight();
         case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * G_ROW_PITCH; below = 12; break;
-        case TAB_RENDERER: last = 6 + 18 * RN_ROW;           below = 4;  break;
+        case TAB_RENDERER: last = 6 + 19 * RN_ROW;           below = 4;  break;
         case TAB_OVERLAY:  last = 6 + 11 * RN_ROW;           below = 4;  break;
         case TAB_INFRA:
             below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
@@ -1439,8 +1441,8 @@ void uiOptionsClick(int x, int y) {
         }
 
         // toggles: 4 denoiser, 6 freeze, 8 shadows, 9 gi, 10 ao
-        const int toggles[7] = {4,6,8,9,10,17,18};
-        for(int k=0;k<7;++k) {
+        const int toggles[8] = {4,6,8,9,10,17,18,19};
+        for(int k=0;k<8;++k) {
             int i = toggles[k];
             rnToggleRect(i, bx, by, bw, bh);
             if (inRect(x, y, bx, by, bw, bh)) {
@@ -1450,7 +1452,11 @@ void uiOptionsClick(int x, int y) {
                 else if (i == 9) g_cfg.giEnabled = g_cfg.giEnabled ? 0 : 1;
                 else if(i==10)g_cfg.aoEnabled=!g_cfg.aoEnabled;
                 else if(i==17)g_cfg.historyReprojection=!g_cfg.historyReprojection;
-                else g_cfg.cloudCache=!g_cfg.cloudCache;
+                else if(i==18)g_cfg.cloudCache=!g_cfg.cloudCache;
+                else if(i==19){
+                    g_cfg.lightCache=!g_cfg.lightCache;
+                    rt_enable_light_cache(g_cfg.lightCache!=0);
+                }
                 markRenderCustom();
                 config_save();
                 return;

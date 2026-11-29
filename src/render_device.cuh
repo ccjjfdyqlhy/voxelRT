@@ -141,14 +141,27 @@ __device__ bool traceSubCell(const Ray& ray, int px, int py, int pz,
             }
         }
         if constexpr (kMedium) {
-            // left the medium: the first empty slot ends the body
+            // left the medium: the first empty slot ends the body. The
+            // interface normal points OUT of the body (+step, into the empty
+            // cell we are about to enter) like a true surface normal: the
+            // dielectric branch then reads the crossing as an EXIT (eta =
+            // ior, TIR possible, medium := air). The old -step front-face
+            // convention made every body exit refract as an entry, so an
+            // underwater surface neither totally internally reflected nor
+            // let the path leave the medium.
             if (m == MAT_EMPTY && medium != MAT_EMPTY) {
                 hit.t = t; hit.pos = ray.o + ray.d * t; hit.mat = (uint8_t)medium;
-                hit.n = lastAxis == 0 ? f3(-(float)stepx, 0, 0)
-                        : lastAxis == 1 ? f3(0, -(float)stepy, 0)
-                        : lastAxis == 2 ? f3(0, 0, -(float)stepz)
+                hit.n = lastAxis == 0 ? f3((float)stepx, 0, 0)
+                        : lastAxis == 1 ? f3(0, (float)stepy, 0)
+                        : lastAxis == 2 ? f3(0, 0, (float)stepz)
                         : closestFace(hit.pos - cmin, S, stepx, stepy, stepz);
-                hit.uv = faceUV(hit.pos, cmin, S, hit.n);
+                // UV from the cell the ray is LEAVING, so the exit face is
+                // continuous with the body's own surface
+                float3 lvmin = cmin;
+                if (lastAxis == 0)      lvmin.x -= (float)stepx * S;
+                else if (lastAxis == 1) lvmin.y -= (float)stepy * S;
+                else if (lastAxis == 2) lvmin.z -= (float)stepz * S;
+                hit.uv = faceUV(hit.pos, lvmin, S, hit.n);
                 return true;
             }
             // an internal face of the same medium is not an optical interface
@@ -210,30 +223,42 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
     float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - ray.o.z) / ray.d.z;
     float t = t0;
     int lastAxis = -1;
+    int cachedChunk = -1;
+    const ChunkMeta* cachedMeta = nullptr; // points into the meta table:
+                                           // field reads hit L1 and no
+                                           // 96-byte struct copy rides on
+                                           // the register budget
+    int cachedLodLevel = 1;
+    const float farChunkDist = (float)(fmaxf(w.cX, fmaxf(w.cY, w.cZ)) * CHUNK) / 3.f;
     for (int i = 0; i < (dimX+dimY+dimZ+3); ++i) {
         if (t > t1) return false;
         int idx = cellIndex(cx, cy, cz, w);
         int step=1; uint8_t m;
         const int chunk=idx/CHUNK_CELLS;
         if(!w.reference && w.meta) {
-            const ChunkMeta& meta=w.meta[chunk];
-            int i2=(((cz&7)>>1)*4+((cy&7)>>1))*4+((cx&7)>>1);
-            if(!meta.nonempty) {m=MAT_EMPTY;step=CHUNK;}
-            else if(!(meta.occupied2&(uint64_t(1)<<i2))) {m=MAT_EMPTY;step=2;}
-            else {
-                float3 center=f3((float)((cx&~7)+4),(float)((cy&~7)+4),(float)((cz&~7)+4));
-                float3 delta=center-w.lodCenter;
-                float dist=fmaxf(fabsf(delta.x),fmaxf(fabsf(delta.y),fabsf(delta.z)));
-                if(w.lodStart>0 && dist>w.lodStart*2) {step=4;m=meta.lod4[(((cz&7)>>2)*2+((cy&7)>>2))*2+((cx&7)>>2)];}
-                else if(w.lodStart>0 && dist>w.lodStart) {step=2;m=meta.lod2[i2];}
-                else m=w.large[idx];
-                // the 4th level: the outer third of the window renders at
-                // whole-chunk steps (the same proxy the far grid uses past
-                // the window edge), so the gradient runs 1-2-4-8-far
-                if(step==4 && dist>(float)(fmaxf(w.cX,fmaxf(w.cY,w.cZ))*CHUNK)/3.f) {
-                    step=CHUNK;m=meta.lod8;
+            if (chunk != cachedChunk) {
+                cachedChunk = chunk;
+                cachedMeta = w.meta + chunk;
+                cachedLodLevel = 1;
+                if (cachedMeta->nonempty && w.lodStart > 0) {
+                    float3 center = f3((float)((cx & ~7) + 4), (float)((cy & ~7) + 4), (float)((cz & ~7) + 4));
+                    float3 delta = center - w.lodCenter;
+                    float dist = fmaxf(fabsf(delta.x), fmaxf(fabsf(delta.y), fabsf(delta.z)));
+                    if (dist > w.lodStart * 2) {
+                        cachedLodLevel = (dist > farChunkDist) ? CHUNK : 4;
+                    } else if (dist > w.lodStart) {
+                        cachedLodLevel = 2;
+                    }
                 }
             }
+            const ChunkMeta* meta = cachedMeta;
+            int i2=(((cz&7)>>1)*4+((cy&7)>>1))*4+((cx&7)>>1);
+            if(!meta->nonempty) {m=MAT_EMPTY;step=CHUNK;}
+            else if(!(meta->occupied2&(uint64_t(1)<<i2))) {m=MAT_EMPTY;step=2;}
+            else if(cachedLodLevel == CHUNK) {step=CHUNK;m=meta->lod8;}
+            else if(cachedLodLevel == 4) {step=4;m=meta->lod4[(((cz&7)>>2)*2+((cy&7)>>2))*2+((cx&7)>>2)];}
+            else if(cachedLodLevel == 2) {step=2;m=meta->lod2[i2];}
+            else m=w.large[idx];
         } else m=w.large[idx];
         // ---- medium handling (compiled out for rays travelling in air)
         // Cells holding the SAME material as the medium the ray is travelling
@@ -249,10 +274,17 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
                 if (m == medium) m = MAT_EMPTY;
             } else if (medium != MAT_EMPTY) {
                 // the first empty cell ends the body: report the exit
-                // interface so the path can refract back out
+                // interface so the path can refract back out. The normal
+                // points OUT of the body (+step, into the empty cell ahead),
+                // like the true surface normal the sphere path already
+                // provides: the dielectric branch then reads the crossing as
+                // an EXIT (eta = ior, TIR possible, medium := air). The old
+                // front-face (-step) report made every body exit refract as
+                // an entry, so underwater views of the surface never saw the
+                // sky and the path crept at the interface until it starved.
                 float3 cmin=f3((float)cx,(float)cy,(float)cz);
                 hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
-                hit.n=lastAxis==0?f3(-(float)stepx,0,0):lastAxis==1?f3(0,-(float)stepy,0):lastAxis==2?f3(0,0,-(float)stepz):closestFace(hit.pos-cmin,1.f,stepx,stepy,stepz);
+                hit.n=lastAxis==0?f3((float)stepx,0,0):lastAxis==1?f3(0,(float)stepy,0):lastAxis==2?f3(0,0,(float)stepz):closestFace(hit.pos-cmin,1.f,stepx,stepy,stepz);
                 hit.uv=make_float2(0.f,0.f);return true;
             }
         } else {
@@ -303,11 +335,20 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
             if (lastAxis == 0)      hit.n = f3(-(float)stepx, 0, 0);
             else if (lastAxis == 1) hit.n = f3(0, -(float)stepy, 0);
             else if (lastAxis == 2) hit.n = f3(0, 0, -(float)stepz);
-            else hit.n = closestFace(hit.pos - f3((float)cx, (float)cy, (float)cz), 1.f,
-                                     stepx, stepy, stepz);
-            hit.uv = faceUV(hit.pos, f3((float)cx, (float)cy, (float)cz), 1.f, hit.n);
+            else {
+                int mask = ~(step - 1);
+                float3 bmin = f3((float)(cx & mask), (float)(cy & mask), (float)(cz & mask));
+                hit.n = closestFace(hit.pos - bmin, (float)step, stepx, stepy, stepz);
+            }
+            {
+                int mask = ~(step - 1);
+                float3 bmin = f3((float)(cx & mask), (float)(cy & mask), (float)(cz & mask));
+                hit.uv = faceUV(hit.pos, bmin, (float)step, hit.n);
+            }
             return true;
         }
+        // (an analytical exit jump for empty multi-voxel groups lives in the
+        // step>1 block above; empty cells never reach this line)
         if (tmx < tmy && tmx < tmz)      { t = tmx; tmx += tdx; cx += stepx; lastAxis = 0; }
         else if (tmy < tmz)              { t = tmy; tmy += tdy; cy += stepy; lastAxis = 1; }
         else                             { t = tmz; tmz += tdz; cz += stepz; lastAxis = 2; }
@@ -362,7 +403,8 @@ __device__ bool traceFarBand(const WorldGPU& w,const FarBandGPU& band,
         // whole fine window is skipped with one jump. While cells are still
         // building, the per-cell readiness check below decides.
         if(!w.cellReady && inNear && t>=nearA-1e-5f && t<nearB) {t=nearB;axis=-1;if(t>b)return false;}
-        float3 p=ray.o+ray.d*(t+1e-4f);
+        float eps=fmaxf(1e-4f,t*1e-5f);
+        float3 p=ray.o+ray.d*(t+eps);
         float3 local=(p-band.origin)/cell;
         int x=(int)floorf(local.x),y=(int)floorf(local.y),z=(int)floorf(local.z);
         if((unsigned)x>=(unsigned)gsize||(unsigned)z>=(unsigned)gsize)return false;
@@ -388,18 +430,22 @@ __device__ bool traceFarBand(const WorldGPU& w,const FarBandGPU& band,
             }
         }
         // medium handling, same rule as the fine DDA (guarded so a ray in
-        // air only pays one comparison); skipped cells keep the medium
+        // air only pays one comparison); skipped cells keep the medium.
+        // The exit interface's normal points OUT of the body (+step), like
+        // the fine DDA's, so the dielectric branch reads it as an exit.
         if(!skipReady && medium!=MAT_EMPTY) {
             if(m==MAT_EMPTY) {
                 hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=(uint8_t)medium;
-                hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,cell,0,0,0);
+                int sx=ray.d.x>0?1:-1,sy=ray.d.y>0?1:-1,sz=ray.d.z>0?1:-1;
+                hit.n=axis==0?f3((float)sx,0,0):axis==1?f3(0,(float)sy,0):axis==2?f3(0,0,(float)sz):closestFace(hit.pos-base,cell,sx,sy,sz);
                 hit.uv=faceUV(hit.pos,base,cell,hit.n);return true;
             }
             if(m==medium) m=MAT_EMPTY;
         }
         if(m&&!skipReady) {
             hit.t=t;hit.pos=ray.o+ray.d*t;hit.mat=m;
-            hit.n=axis==0?f3(ray.d.x>0?-1:1,0,0):axis==1?f3(0,ray.d.y>0?-1:1,0):axis==2?f3(0,0,ray.d.z>0?-1:1):closestFace(hit.pos-base,cell,0,0,0);
+            int sx=ray.d.x>0?1:-1,sy=ray.d.y>0?1:-1,sz=ray.d.z>0?1:-1;
+            hit.n=axis==0?f3((float)-sx,0,0):axis==1?f3(0,(float)-sy,0):axis==2?f3(0,0,(float)-sz):closestFace(hit.pos-base,cell,sx,sy,sz);
             hit.uv=faceUV(hit.pos,base,cell,hit.n);return true;
         }
         float tx=(base.x+(ray.d.x>0?cell:0)-ray.o.x)/ray.d.x;
@@ -1001,15 +1047,29 @@ __device__ inline MaterialGPU matOf(const WorldGPU& w, uint8_t m) {
     return legacyMaterial(m);
 }
 
+// table-backed material reference for the hot shading paths: production
+// worlds read the 16KB table straight through a pointer (it stays L1
+// resident) instead of copying the 64-byte struct into registers on every
+// hit; table-less test worlds fall back to the legacy switch through the
+// caller-provided scratch slot
+__device__ inline const MaterialGPU* matRef(const WorldGPU& w, uint8_t m,
+                                            MaterialGPU& legacyScratch) {
+    if (w.mats) return w.mats + m;
+    legacyScratch = legacyMaterial(m);
+    return &legacyScratch;
+}
+
 __device__ inline int matKindOf(const WorldGPU& w, uint8_t m) {
-    return (int)matOf(w, m).optical.z;
+    MaterialGPU scratch;
+    return (int)matRef(w, m, scratch)->optical.z;
 }
 
 // flat surface colour of a non-texture material (denoiser feature, and the
 // per-pane sun tint of a dielectric)
 __device__ float3 matAlbedoFlat(const WorldGPU& w, uint8_t m) {
-    MaterialGPU d = matOf(w, m);
-    return f3(d.albedo.x, d.albedo.y, d.albedo.z);
+    MaterialGPU scratch;
+    const MaterialGPU* d = matRef(w, m, scratch);
+    return f3(d->albedo.x, d->albedo.y, d->albedo.z);
 }
 
 // nearest-neighbour sample of a per-voxel texture (wrapping UVs); texId must
@@ -1041,58 +1101,72 @@ __device__ float3 albedoFor(const WorldGPU& w, uint8_t m, float2 uv) {
 }
 
 // ------------------------------------------------- irradiance probe cache
-// One 2x2x2 probe grid per window chunk (probe i = (iz*2+iy)*2+ix, corners
-// at 4-block offsets). A probe stores the accumulated outgoing radiance of
-// the diffuse hits near it (sum RGB + sample weight): the STABLE part of the
-// lighting. The direct sun and the analytic sky ambient stay live -- the
-// CHANGING part. Converged probes replace most GI bounce paths, which is
-// what makes a settled view cost a fraction of a fresh one.
+// One probe per large block: a window chunk owns an 8x8x8 probe grid
+// (PROBES_PER_CHUNK entries), probe (x,y,z) sitting at the CENTER of its
+// large block (x,y,z). A probe stores the accumulated outgoing radiance of
+// the diffuse hits attributed to it (sum RGB + sample weight): the STABLE
+// part of the lighting. The direct sun and the analytic sky ambient stay
+// live -- the CHANGING part. Converged probes replace most GI bounce paths,
+// which is what makes a settled view cost a fraction of a fresh one.
+//
+// Reads blend the 8 nodes around the query point trilinearly ACROSS chunk
+// borders (a node is addressed by its absolute block, not by one chunk's
+// local grid), so the reconstructed field is smooth at block level instead
+// of one tent per chunk with visible seams every 8 blocks.
 constexpr float kProbeReadyWeight = 12.f;   // samples before a probe is trusted
 constexpr float kProbeMaxWeight   = 4096.f; // keep the float sums precise
 
-// window chunk slot + block-local coords of a window-local position
-__device__ inline bool probeLocate(const WorldGPU& w, float3 pos, int& slot,
-                                   int& lx, int& ly, int& lz) {
+// device pointer of the probe at a large-block lattice point; null when the
+// block is outside the window or beyond the device buffer
+__device__ inline const float4* probeNode(const WorldGPU& w, int bx, int by, int bz) {
+    if ((unsigned)bx >= (unsigned)(w.cX * CHUNK) ||
+        (unsigned)by >= (unsigned)(w.cY * CHUNK) ||
+        (unsigned)bz >= (unsigned)(w.cZ * CHUNK)) return nullptr;
+    int wx = (bx >> 3) + w.ringX, wy = (by >> 3) + w.ringY, wz = (bz >> 3) + w.ringZ;
+    if (wx >= w.cX) wx -= w.cX; if (wy >= w.cY) wy -= w.cY; if (wz >= w.cZ) wz -= w.cZ;
+    size_t slot = (size_t)((wz * w.cY + wy) * w.cX + wx);
+    if (slot >= (size_t)w.probeCap) return nullptr; // the device buffer is smaller
+    return w.probes + slot * PROBES_PER_CHUNK +
+           ((size_t)(bz & 7) * PROBE_GRID + (by & 7)) * PROBE_GRID + (bx & 7);
+}
+
+// device pointer of the probe owning a position (the large block containing
+// it); null outside the window / buffer
+__device__ inline float4* probeOwner(const WorldGPU& w, float3 pos) {
     int bx = (int)floorf(pos.x), by = (int)floorf(pos.y), bz = (int)floorf(pos.z);
     if ((unsigned)bx >= (unsigned)(w.cX * CHUNK) ||
         (unsigned)by >= (unsigned)(w.cY * CHUNK) ||
-        (unsigned)bz >= (unsigned)(w.cZ * CHUNK)) return false;
+        (unsigned)bz >= (unsigned)(w.cZ * CHUNK)) return nullptr;
     int wx = (bx >> 3) + w.ringX, wy = (by >> 3) + w.ringY, wz = (bz >> 3) + w.ringZ;
     if (wx >= w.cX) wx -= w.cX; if (wy >= w.cY) wy -= w.cY; if (wz >= w.cZ) wz -= w.cZ;
-    slot = (wz * w.cY + wy) * w.cX + wx;
-    if (slot >= w.probeCap) return false; // the device buffer is smaller
-    lx = bx & 7; ly = by & 7; lz = bz & 7;
-    return true;
+    size_t slot = (size_t)((wz * w.cY + wy) * w.cX + wx);
+    if (slot >= (size_t)w.probeCap) return nullptr;
+    return const_cast<float4*>(w.probes) + slot * PROBES_PER_CHUNK +
+           ((size_t)(bz & 7) * PROBE_GRID + (by & 7)) * PROBE_GRID + (bx & 7);
 }
 
-// device pointer of the nearest probe around a diffuse hit (null outside)
-__device__ inline float4* probePtr(const WorldGPU& w, float3 pos,
-                                   int& lx, int& ly, int& lz) {
-    int slot;
-    if (!probeLocate(w, pos, slot, lx, ly, lz)) return nullptr;
-    return const_cast<float4*>(w.probes) + (size_t)slot * 8 +
-           ((lz >= 4 ? 4 : 0) + (ly >= 4 ? 2 : 0) + (lx >= 4 ? 1 : 0));
-}
-
-// trilinear-ish read of the 8 probes around a diffuse hit. Corners without
-// samples (open sky above a surface, say) are skipped and the tent weights
-// renormalised over the informed ones; the probe is trusted once 75% of the
-// interpolation weight is informed. The stored value is the mean downstream
-// radiance of fresh paths attributed to the probe -- sky tails and
-// multi-bounce light included -- so terminating on it is unbiased.
+// trilinear read of the 8 probes around a sample point; the nodes sit at
+// large-block CENTRES, so pass the position biased half a block off the
+// surface along its normal (the caller does) and the query resolves to the
+// adjacent air block cleanly. Nodes without samples (open sky above a
+// surface, solid blocks, outside the window) are skipped and the tent
+// weights renormalised over the informed ones; the cache is trusted once
+// 75% of the interpolation weight is informed. The stored value is the mean
+// downstream radiance of fresh paths attributed to the probe -- sky tails
+// and multi-bounce light included -- so terminating on it is unbiased.
 __device__ inline bool probeGI(const WorldGPU& w, float3 pos, float3& out) {
-    int slot, lx, ly, lz;
-    if (!w.probes || !probeLocate(w, pos, slot, lx, ly, lz)) return false;
-    const float4* base = w.probes + (size_t)slot * 8;
-    float w0x = 1.f - (float)lx / 8.f, w1x = (float)lx / 8.f;
-    float w0y = 1.f - (float)ly / 8.f, w1y = (float)ly / 8.f;
-    float w0z = 1.f - (float)lz / 8.f, w1z = (float)lz / 8.f;
+    if (!w.probes) return false;
+    float3 g = pos - f3(0.5f, 0.5f, 0.5f);   // node centres at +0.5
+    int bx = (int)floorf(g.x), by = (int)floorf(g.y), bz = (int)floorf(g.z);
+    float tx = g.x - (float)bx, ty = g.y - (float)by, tz = g.z - (float)bz;
     float informed = 0.f;
     float3 acc = f3(0, 0, 0);
     for (int i = 0; i < 8; ++i) {
         int ix = i & 1, iy = (i >> 1) & 1, iz = (i >> 2) & 1;
-        float wt = (ix ? w1x : w0x) * (iy ? w1y : w0y) * (iz ? w1z : w0z);
-        float4 pr = base[i];
+        float wt = (ix ? tx : 1.f - tx) * (iy ? ty : 1.f - ty) * (iz ? tz : 1.f - tz);
+        const float4* p = probeNode(w, bx + ix, by + iy, bz + iz);
+        if (!p) continue;
+        float4 pr = *p;
         if (pr.w > 0.f) {
             informed += wt;
             acc = acc + f3(pr.x, pr.y, pr.z) * (wt / pr.w);
@@ -1191,9 +1265,14 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
     // clouds in FRONT of the primary hit: when the camera is above/inside
     // the slab and the ray hits geometry beyond it, the crossed cloud
-    // segment is composited over the whole path at the end
+    // segment is composited over the whole path at the end. Marched ONCE,
+    // on the first hit of the path: dielectric crossings do not advance the
+    // bounce counter (they have their own budget), so without the flag a
+    // refractive chain would re-march - and overwrite - the segment at
+    // every crossing.
     float3 preCloud = f3(0, 0, 0);
     float preCloudT = 1.f;
+    bool preCloudDone = false;
     oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
     bool first = true, bouncedDiffuse=false;
     // stable-light attribution: a fresh diffuse hit tags its probe; when the
@@ -1217,13 +1296,19 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     // the dielectric the path is currently travelling through (MAT_EMPTY = air)
     uint8_t medium = opts.underwater ? (uint8_t)MAT_WATER : (uint8_t)MAT_EMPTY;
     const int maxB = opts.bounces > 0 ? opts.bounces : 1;
+    int dielBounces = 0;
     for (int b = 0; b <= maxB; ++b) {
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
         if (b == maxB) {
             float3 tail = skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
             if (inWater) {
-                float d = waterDist + fmaxf(0.f, w.traceDist - waterEnterT);
+                // the same budget rule the miss branch uses below: a diffuse
+                // bounce's ray budget is nearTraceDist, so the assumed water
+                // column must not silently use the (longer) primary budget
+                float lim = bouncedDiffuse ? fminf(w.traceDist, w.nearTraceDist)
+                                           : w.traceDist;
+                float d = waterDist + fmaxf(0.f, lim - waterEnterT);
                 tail = waterTransmittance(d) * tail + waterInScatter(d) * sky.sunI;
             }
             L += T * tail;
@@ -1260,15 +1345,17 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             flushProbe();
             break;
         }
-        if (b == 0 && opts.cloudQuality >= 2 && !opts.underwater &&
+        if (b == 0 && !preCloudDone && opts.cloudQuality >= 2 && !opts.underwater &&
             hit.t > 1.f) {
+            preCloudDone = true;
             cloudSegment(sky, ray.o, ray.d, hit.t, seed, opts.cloudDensity,
                          opts.windSpeed, opts.cloudTowers, preCloud,
                          preCloudT);
         }
         uint8_t m = hit.mat;
-        const MaterialGPU md = matOf(w, m);
-        const int kind = (int)md.optical.z;
+        MaterialGPU legacyMat;
+        const MaterialGPU* md = matRef(w, m, legacyMat);
+        const int kind = (int)md->optical.z;
         // ---- close out the underwater segment that just ended
         // One Beer-Lambert pass over the whole submerged distance, plus the
         // light that was scattered back out of it. This is what gives depth
@@ -1301,8 +1388,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             }
         }
         if (kind == MK_EMISSIVE) {
-            L += T * f3(md.emission.x, md.emission.y, md.emission.z) *
-                 md.emission.w;
+            L += T * f3(md->emission.x, md->emission.y, md->emission.z) *
+                 md->emission.w;
             flushProbe();
             break;
         }
@@ -1312,13 +1399,17 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         float3 nl = entering ? n : -n;
 
         if (kind == MK_METAL) {
-            T = T * f3(md.tint.x, md.tint.y, md.tint.z);
+            T = T * f3(md->tint.x, md->tint.y, md->tint.z);
             ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
             ray.o = hit.pos + nl * 1e-4f;
             continue;
         }
         if (kind == MK_DIELECTRIC) {
-            float ior = md.optical.x;
+            float ior = md->optical.x;
+            if (m == MAT_GLASS || m == MAT_WATER) {
+                float disp = (m == MAT_GLASS) ? 0.025f : 0.010f;
+                ior += (rnd(seed) - 0.5f) * 2.f * disp;
+            }
 
             // ---- wave surface: tilt the normal at the top face
             // Water is the only dielectric whose surface moves, and it uses the
@@ -1368,16 +1459,16 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 else {
                     doReflect = false;
                     rd = ray.d * eta + nl * (eta * ci - ct);
-                    if (md.optical.y > 0.f) {
+                    if (md->optical.y > 0.f) {
                         // frost: jitter the refracted direction (acrylic, ice)
                         rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
-                                     rnd(seed) - 0.5f) * md.optical.y;
+                                     rnd(seed) - 0.5f) * md->optical.y;
                     }
-                    if (md.tint.x != 1.f || md.tint.y != 1.f ||
-                        md.tint.z != 1.f) {
+                    if (md->tint.x != 1.f || md->tint.y != 1.f ||
+                        md->tint.z != 1.f) {
                         // a tinted dielectric tints every crossing (acrylic,
                         // ice); clear glass and water pass untinted
-                        T = T * f3(md.tint.x, md.tint.y, md.tint.z);
+                        T = T * f3(md->tint.x, md->tint.y, md->tint.z);
                     }
                     if (m == MAT_WATER) {
                         // Beer-Lambert is applied later, over the full distance
@@ -1401,6 +1492,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 ray.o = facePos - nl * 1e-4f; // just inside the voxel we entered
                 medium = entering ? m : MAT_EMPTY;
             }
+            if (dielBounces < 12) { --b; ++dielBounces; }
             continue;
         }
         // diffuse materials (quartz / stone / dirt / plant / textures)
@@ -1475,12 +1567,19 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                            sky.daylight);
         if (!opts.gi) amb = amb * 0.15f; // no indirect light: faint floor
         if (opts.ao) {
-            // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius
+            // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius.
+            // The probe travels in the medium the shaded point sits in, and
+            // the medium's own exit interface does not occlude (it IS the
+            // surface the point touches): without the medium, an underwater
+            // point's rays hit the surrounding water cells at t~0 and the
+            // ambient collapsed to the occluded floor everywhere submerged.
             float occ = 0.f;
             for (int k = 0; k < 4; ++k) {
                 Ray sr{ hit.pos + nl * 1e-3f, cosineDir(nl, seed) };
                 Hit sh;
-                if (traceScene(w,sr,sh,1.5f) && sh.t < 1.5f) occ += 0.25f;
+                if (traceScene(w,sr,sh,1.5f,medium) && sh.t < 1.5f &&
+                    sh.mat != medium)
+                    occ += 0.25f;
             }
             amb = amb * (1.f - occ * 0.8f);
         }
@@ -1491,8 +1590,15 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // sky ambient above were computed live, so the changing part of the
         // lighting never goes through the cache.
         if (opts.gi && w.probes) {
+            // Sample and attribute half a block off the surface along the
+            // normal: the query then lands at the centre of the adjacent air
+            // block, whose probe is the one this surface feeds - reading or
+            // attributing at the raw hit point would address the node inside
+            // the solid, which can never accumulate (its weight stays 0 and
+            // flat floors would never reach the trust threshold).
+            float3 ps = hit.pos + nl * 0.5f;
             float3 cached;
-            if (probeGI(w, hit.pos, cached) && rnd(seed) >= 0.0625f) {
+            if (probeGI(w, ps, cached) && rnd(seed) >= 0.0625f) {
                 L += T * cached; // the stable light, loaded from the cache
                 flushProbe();    // an earlier fresh hit still gets its due
                 break;
@@ -1500,8 +1606,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             // fresh path: keep the real continuation and attribute its
             // downstream radiance to this hit's probe (1/16 of the hits in
             // converged areas, all of them while the probe is forming)
-            int plx, ply, plz;
-            pendingProbe = probePtr(w, hit.pos, plx, ply, plz);
+            pendingProbe = probeOwner(w, ps);
             Lbase = L;
         }
         // GI off only dims the ambient term above; the fresh path must keep
