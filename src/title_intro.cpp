@@ -26,6 +26,9 @@ constexpr float T_CHROME   = 0.75f;
 constexpr float T_BLINDS0  = T_CHROME0 + 0.12f;
 constexpr float T_BLINDS   = 0.95f;
 constexpr float T_END      = T_BLINDS0 + T_BLINDS;        // 6.42: settled
+// Click-to-skip: instead of jumping to the end, the sequence freezes where
+// it is and cross-fades into the resting menu over this long.
+constexpr float SKIP_FADE  = 0.40f;
 
 // ------------------------------------------------------------------ easing
 float clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
@@ -65,6 +68,8 @@ TitleIntroAnchor  g_anchor{};
 TitleIntroMetrics g_metrics{12.f, {6, 4, 6, 6}, {30, 36, 20, 36}};
 bool  g_running = false;
 float g_t = 0.f;
+bool  g_skipping = false;   // the cross-fade is running
+float g_skipT = 0.f;        // seconds into the cross-fade
 
 } // namespace
 
@@ -77,15 +82,35 @@ const char* const kWords[4] = { "Vivid", "Voxels", "Ray", "Traced" };
 void titleIntroStart() {
     g_t = 0.f;
     g_running = true;
+    g_skipping = false;
+    g_skipT = 0.f;
 }
 void titleIntroUpdate(float dt) {
     if (!g_running) return;
+    if (g_skipping) {
+        // Freeze the timeline and dissolve the current frame: jumping the
+        // clock to T_END made the whole sequence vanish in one frame.
+        g_skipT += dt;
+        if (g_skipT >= SKIP_FADE) {
+            g_skipT = SKIP_FADE;
+            g_running = false;   // the fade is done: the menu owns the screen
+        }
+        return;
+    }
     g_t += dt;
     if (g_t >= T_END) g_running = false;
 }
 float titleIntroTime()    { return g_t; }
 bool  titleIntroRunning() { return g_running; }
-void  titleIntroSkip()    { g_t = T_END; g_running = false; }
+void  titleIntroSkip() {
+    if (!g_running || g_skipping) return;
+    g_skipping = true;
+    g_skipT = 0.f;
+}
+float titleIntroSkipFade() {
+    if (!g_skipping) return 0.f;
+    return smootherstep(g_skipT / SKIP_FADE);
+}
 
 const char* titleIntroWord(int i) {
     return (i >= 0 && i < 4) ? kWords[i] : "";

@@ -20,6 +20,9 @@ extern int  g_winW, g_winH;
 extern int  g_mx, g_my;          // bottom-origin mouse position
 extern bool g_lmbDown;           // the left mouse button is held down
 extern unsigned g_uiTick;        // frame counter (text caret blink)
+// F1 hides the gameplay UI: the game screen draws no hotbar / Alt column.
+// Set by main.cpp every frame; menus keep working (screens other than game).
+extern bool g_gameUiHidden;
 
 // animation kernel (the engine writes g_dt / g_fade, screens read them)
 extern float g_fade;             // global alpha multiplier (screen cross-fade)

@@ -15,9 +15,12 @@
 //
 // Controls (defaults; rebindable in ESC -> OPTIONS -> KEYBIND):
 //   WASD move, Space jump, double-tap Space toggle fly, Shift sprint,
-//   E item catalog, X clear slot, F3 HUD, 1..9 / wheel select hotbar slot,
-//   LMB break, RMB place, T or / command console (mv self X Y Z teleports),
+//   E item catalog, X clear slot, F3 HUD, Shift+F3 all debug overlays,
+//   F1 hide/show all gameplay UI, F2 screenshot, 1..9 / wheel select slot,
+//   LMB break, RMB place, T or / command console (Tab completes, `help`
+//   lists ~50 commands: mv, time, weather, give, set/fill, sel, preset...),
 //   Enter fullscreen map, M corner minimap
+// Startup: the splash card and the title intro are click/key-to-skip.
 //
 // Persistence:
 //   config.cfg             - graphics options + keybinds (saved on change)
@@ -57,6 +60,7 @@
 #include "world.h"
 #include "physics.h"
 #include "ui.h"
+#include "ui_engine.h"      // g_gameUiHidden (F1 hides the game hotbar)
 #include "tools.h"
 #include "entities.h"
 #include "weather.h"
@@ -84,6 +88,8 @@ Cursor     g_invisCursor = 0;
 Atom       g_wmDelete;
 bool       g_running = true;
 bool       g_grabbed = true;
+bool       g_fullscreen = false;     // F11: EWMH fullscreen is currently on
+bool       g_windowResized = false;  // ConfigureNotify: retarget the tracer
 std::array<bool, 65536> g_keys{};
 
 enum AppState { APP_MENU = 0, APP_GAME };
@@ -144,6 +150,23 @@ int      g_prevCloudQ = -1, g_prevTonemap = -1, g_prevDenoiseR = -1;
 float    g_prevCloudDensity = -1.f, g_prevWind = -1.f, g_prevDenoiseS = -1.f;
 float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
+// Shift+F3: every debug overlay at once (the F3 HUD + the frame, world and
+// simulation panels + the minimap).
+bool     g_dbgFrame = false;
+bool     g_dbgWorld = false;
+bool     g_dbgSim   = false;
+// F1: hide ALL gameplay UI (hotbar, HUD, crosshair, outlines, previews,
+// tool overlay, minimap). Menus and the console stay. A short toast tells
+// the player how to get the UI back.
+bool     g_uiHidden = false;
+char     g_uiToast[96] = "";
+float    g_uiToastT = 0.f;    // seconds the toast still shows
+int      g_fpsShown = 0;      // the main loop's smoothed fps (HUD + panels)
+// Startup click-to-skip: while the splash card is up, any click (or key)
+// skips the remaining hold and fades the card out at once. The title intro
+// has its own skip (titleIntroSkip).
+bool     g_splashActive = false;
+bool     g_splashSkip = false;
 float    g_frameMs = 0.f;      // the real duration of the last frame
 double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 
@@ -449,6 +472,9 @@ bool stepLoading() {
             consoleSetOpen(false);   // the new scene starts with clean overlays
             mapSetFullscreen(false);
             mapReset();              // the sampled maps showed the old world
+            g_uiHidden = false;      // F1/Shift+F3 states never carry over
+            g_dbgFrame = g_dbgWorld = g_dbgSim = false;
+            g_uiToastT = 0.f;
             uiResume();
             g_app = APP_GAME;
             g_loading = false;
@@ -543,18 +569,18 @@ static void isoQuad(const float* c /*4x3 rotated cube coords*/, float s,
 
 void drawLoadingScreen() {
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW);  glLoadIdentity();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     // the world being loaded renders behind (from the far-LOD stage on): a
     // lighter veil lets it show through
-    uiHudRect(0.f, 0.f, (float)WIN_W, (float)WIN_H, 0.f, 0.f, 0.f,
+    uiHudRect(0.f, 0.f, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f,
               g_loadStage >= 5 ? 0.35f : 0.60f);
     char title[96];
     snprintf(title, sizeof(title), "Loading %s", g_loadScene);
     float tw = (float)uiHudTextW(title, 2.f);
-    uiHudText((WIN_W - tw) * 0.5f, WIN_H - 96.f, 2.f, title);
+    uiHudText((g_winW - tw) * 0.5f, g_winH - 96.f, 2.f, title);
 
     // ---- the displayed percent: eased with a minimum climb rate, so it
     // grows at a near-constant speed whatever the phases cost
@@ -595,11 +621,11 @@ void drawLoadingScreen() {
     // the far cube spans exactly that original area while the window cube
     // shrinks to its share of it (both stay concentric: the iso projection
     // of a cube's centre is exactly (ox, oy), whatever its size)
-    float sBase = fminf((float)WIN_H * 0.36f / ((float)N * 2.42f),
-                        (float)WIN_W * 0.40f / ((float)N * 2.45f));
+    float sBase = fminf((float)g_winH * 0.36f / ((float)N * 2.42f),
+                        (float)g_winW * 0.40f / ((float)N * 2.45f));
     float sWin = sBase * lerpf2(1.f, (float)N / (float)farSize, zoomT);
     float sFar = sBase * (float)N / (float)farSize; // constant footprint
-    float ox = (float)WIN_W * 0.5f, oy = (float)WIN_H * 0.46f;
+    float ox = (float)g_winW * 0.5f, oy = (float)g_winH * 0.46f;
     float cy = (float)N * 0.5f;                   // rotation pivot (cube centre)
     float cosY = cosf(yaw), sinY = sinf(yaw);
     // rotate a cube-space point about the vertical axis through the centre
@@ -832,7 +858,7 @@ void drawLoadingScreen() {
     char pct[16];
     snprintf(pct, sizeof(pct), "%d%%", (int)(g_loadShown * 100.f + 0.5f));
     float pw = (float)uiHudTextW(pct, 2.f);
-    uiHudText((WIN_W - pw) * 0.5f, bottom - 66.f, 2.f, pct);
+    uiHudText((g_winW - pw) * 0.5f, bottom - 66.f, 2.f, pct);
     const char* phase =
         g_loadStage == 0 ? "opening scene" :
         g_loadStage == 1 ? "replaying edit journal" :
@@ -843,7 +869,7 @@ void drawLoadingScreen() {
         g_loadStage == 6 ? "computing lighting" : "ready";
     float lw = (float)uiHudTextW(phase, 1.f);
     glColor4f(0.65f, 0.70f, 0.78f, 1.f);
-    uiHudText((WIN_W - lw) * 0.5f, bottom - 98.f, 1.f, phase);
+    uiHudText((g_winW - lw) * 0.5f, bottom - 98.f, 1.f, phase);
 }
 
 void backToMenu() {
@@ -853,6 +879,9 @@ void backToMenu() {
     consoleSetOpen(false);      // overlays never survive a scene switch
     mapSetFullscreen(false);
     mapReset();                 // the sampled maps show the old world
+    g_uiHidden = false;
+    g_dbgFrame = g_dbgWorld = g_dbgSim = false;
+    g_uiToastT = 0.f;
     g_app = APP_MENU;
     uiEnterMenu();
     if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
@@ -942,12 +971,10 @@ bool createWindowGL() {
                           WIN_W, WIN_H, 0, vi->depth, InputOutput, vi->visual,
                           CWColormap | CWEventMask, &swa);
     XStoreName(g_dpy, g_win, "V2RT"); // static title: info lives in the HUD
+    g_winW = WIN_W; g_winH = WIN_H;   // the frame loop follows ConfigureNotify
 
-    XSizeHints hints{};
-    hints.flags = PMinSize | PMaxSize;
-    hints.min_width = hints.max_width = WIN_W;
-    hints.min_height = hints.max_height = WIN_H;
-    XSetWMNormalHints(g_dpy, g_win, &hints);
+    // No PMinSize/PMaxSize lock: the window manager has to be able to resize
+    // the window when F11 asks for fullscreen (the render target follows).
 
     g_wmDelete = XInternAtom(g_dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(g_dpy, g_win, &g_wmDelete, 1);
@@ -964,6 +991,28 @@ bool createWindowGL() {
     XFreePixmap(g_dpy, empty);
     XFlush(g_dpy);
     return true;
+}
+
+// F11: ask the window manager for fullscreen through EWMH. The WM resizes
+// the window and the ConfigureNotify handler below turns that into a render
+// target resize, so nothing here has to know the screen geometry.
+void setFullscreen(bool on) {
+    if (g_fullscreen == on || !g_dpy || !g_win) return;
+    g_fullscreen = on;
+    const Atom wmState = XInternAtom(g_dpy, "_NET_WM_STATE", False);
+    const Atom fs      = XInternAtom(g_dpy, "_NET_WM_STATE_FULLSCREEN", False);
+    XEvent ev{};
+    ev.type = ClientMessage;
+    ev.xclient.window = g_win;
+    ev.xclient.message_type = wmState;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = on ? 1 : 0;   // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
+    ev.xclient.data.l[1] = (long)fs;
+    ev.xclient.data.l[2] = 0;
+    ev.xclient.data.l[3] = 1;            // source indication: application
+    XSendEvent(g_dpy, DefaultRootWindow(g_dpy), False,
+               SubstructureNotifyMask | SubstructureRedirectMask, &ev);
+    XFlush(g_dpy);
 }
 
 void destroyWindowGL() {
@@ -993,7 +1042,7 @@ void ensureGrabState() {
         XGrabPointer(g_dpy, g_win, True,
                      PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
                      GrabModeAsync, GrabModeAsync, g_win, g_invisCursor, CurrentTime);
-        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, WIN_W / 2, WIN_H / 2);
+        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, g_winW / 2, g_winH / 2);
         g_grabbed = true;
     }
     XFlush(g_dpy);
@@ -1009,11 +1058,20 @@ static float daylightOf(float t) {
     return dl * dl * (3.f - 2.f * dl);
 }
 static float g_probeDaylight = -1.f;
+static double g_probeResetAt = 0.0;
 static void probeDaylightTick(World& w, float dayTime) {
     float dl = daylightOf(dayTime);
     if (g_probeDaylight < 0.f) { g_probeDaylight = dl; return; }
-    if (fabsf(dl - g_probeDaylight) > 0.02f) {
+    // A significant daylight change re-accumulates the cache. The threshold
+    // alone is not enough: dl sweeps 0..1 through a dusk/dawn, so a raw
+    // 0.02 threshold fires every ~0.8 s and wipes the cache ~50x per
+    // transition (each reset is a full re-zero + upload) while never
+    // letting it converge. The debounce gives each rebuild ~3 s, enough
+    // for the view's probes to re-accumulate real means.
+    if (fabsf(dl - g_probeDaylight) > 0.02f &&
+        nowSeconds() - g_probeResetAt > 3.0) {
         g_probeDaylight = dl;
+        g_probeResetAt = nowSeconds();
         w.resetProbes();
     }
 }
@@ -1165,14 +1223,15 @@ void drawHud(int fps) {
     const float x0 = 8.f;
     const int topPad = 6;
     float boxH = (float)(5 * lineH) + 10.f;
-    uiHudRect(x0 - 6.f, WIN_H - topPad - boxH, (float)maxW + 16.f, boxH,
+    uiHudRect(x0 - 6.f, g_winH - topPad - boxH, (float)maxW + 16.f, boxH,
               0.f, 0.f, 0.f, 0.45f);
-    float y = WIN_H - topPad - lineH;
+    float y = g_winH - topPad - lineH;
     for (int i = 0; i < 5; ++i) {
         uiHudText(x0, y, scale, lines[i]);
         y -= (float)lineH;
     }
 }
+
 
 // bottom-right overlay: the held item plus the current placement size (blocks)
 // or radius (spheres) — the size is what Shift+wheel adjusts
@@ -2015,6 +2074,31 @@ double nowSeconds() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// Save the current frame to screenshots/ (F2 and the `screenshot` command).
+void takeScreenshot() {
+    std::vector<unsigned char> pixels((size_t)g_winW * g_winH * 3);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(0, 0, g_winW, g_winH, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
+    if (system("mkdir -p screenshots") != 0) {}
+    time_t now = time(nullptr);
+    struct tm tmNow{};
+    localtime_r(&now, &tmNow);
+    char path[128];
+    snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
+             tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
+             tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
+    if (FILE* f = fopen(path, "wb")) {
+        fprintf(f, "P6\n%d %d\n255\n", g_winW, g_winH);
+        for (int y = g_winH - 1; y >= 0; --y)
+            fwrite(pixels.data() + (size_t)y * g_winW * 3, 1, g_winW * 3, f);
+        fclose(f);
+        fprintf(stderr, "screenshot saved: %s\n", path);
+        consoleLogf(3, "screenshot saved: %s", path);
+    } else {
+        consoleLogf(1, "screenshot: cannot write %s", path);
+    }
+}
+
 void handleKey(KeySym ks, bool down) {
     if (ks < (KeySym)g_keys.size()) g_keys[ks] = down;
 
@@ -2056,28 +2140,27 @@ void handleKey(KeySym ks, bool down) {
     // while suspended (pause/options), ignore game keys
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
-    if (ks == XK_F2) {
-        std::vector<unsigned char> pixels((size_t)WIN_W * WIN_H * 3);
-        glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glReadPixels(0, 0, WIN_W, WIN_H, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-        if (system("mkdir -p screenshots") != 0) {}
-        time_t now = time(nullptr);
-        struct tm tmNow{};
-        localtime_r(&now, &tmNow);
-        char path[128];
-        snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
-                 tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
-                 tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
-        if (FILE* f = fopen(path, "wb")) {
-            fprintf(f, "P6\n%d %d\n255\n", WIN_W, WIN_H);
-            for (int y = WIN_H - 1; y >= 0; --y)
-                fwrite(pixels.data() + (size_t)y * WIN_W * 3, 1, WIN_W * 3, f);
-            fclose(f);
-            fprintf(stderr, "screenshot saved: %s\n", path);
+    if (ks == XK_F2) { takeScreenshot(); return; }
+    if (ks == XK_F1) {                     // hide every gameplay overlay
+        g_uiHidden = !g_uiHidden;
+        snprintf(g_uiToast, sizeof(g_uiToast), "%s",
+                 g_uiHidden ? "UI hidden  -  press F1 to show it again"
+                            : "UI shown");
+        g_uiToastT = 2.2f;
+        return;
+    }
+    if (ks == XK_F3) {
+        const bool shift = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
+        if (shift) {                       // Shift+F3: all debug overlays
+            const bool allOn = g_showHud && g_dbgFrame && g_dbgWorld && g_dbgSim;
+            const bool on = !allOn;
+            g_showHud = on; g_dbgFrame = on; g_dbgWorld = on; g_dbgSim = on;
+            if (on && !mapMinimapEnabled()) mapToggleMinimap();
+        } else {
+            g_showHud = !g_showHud;
         }
         return;
     }
-    if (ks == XK_F3) { g_showHud = !g_showHud; return; }
     if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
     if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
@@ -2164,9 +2247,26 @@ void processEvents() {
     while (XPending(g_dpy)) {
         XEvent ev;
         XNextEvent(g_dpy, &ev);
+        // The splash card and the title intro are click-to-skip: while they
+        // run, a press jumps to the end instead of reaching the UI.
+        if (g_splashActive &&
+            (ev.type == ButtonPress || ev.type == ButtonRelease ||
+             ev.type == KeyPress)) {
+            g_splashSkip = true;
+            continue;
+        }
+        if (g_app == APP_MENU && titleIntroRunning() &&
+            (ev.type == ButtonPress || ev.type == KeyPress)) {
+            titleIntroSkip();
+            continue;
+        }
         switch (ev.type) {
             case KeyPress: {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
+                // F11 toggles fullscreen before any surface claims the key:
+                // it works in game, in the menus, while the console is open
+                // and while typing a scene name.
+                if (ks == XK_F11) { setFullscreen(!g_fullscreen); break; }
                 // text fields (scene names) get shift-aware ASCII
                 char tbuf[32];
                 KeySym ks2;
@@ -2208,7 +2308,11 @@ void processEvents() {
                     break;
                 }
                 if (consoleIsOpen()) break;  // clicks do nothing while typing
-                if (ev.xbutton.button == Button1) uiClick(ev.xbutton.x, ev.xbutton.y);
+                // F1 hides the gameplay UI: the (invisible) hotbar must not
+                // swallow the click into a hidden slot; menus re-enable it
+                if (!g_uiHidden || uiAnyOverlayOpen())
+                    if (ev.xbutton.button == Button1)
+                        uiClick(ev.xbutton.x, ev.xbutton.y);
                 bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
                                 !uiOptionsOpen() && !uiMenuMode();
                 bool zoomB = gameKeys && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
@@ -2287,6 +2391,24 @@ void processEvents() {
                 uiSetMouse(ev.xmotion.x, ev.xmotion.y);
                 if (mapFullscreenOpen()) mapMotion(ev.xmotion.x, ev.xmotion.y);
                 break;
+            case ConfigureNotify:
+                // The window manager resized us (F11 fullscreen or a manual
+                // resize). Follow the new client size everywhere: the UI
+                // engine reads g_winW/g_winH, and the frame loop retargets
+                // the ray tracer to the new aspect.
+                if (ev.xconfigure.window == g_win) {
+                    const int w = ev.xconfigure.width;
+                    const int h = ev.xconfigure.height;
+                    if (w > 0 && h > 0 && (w != g_winW || h != g_winH)) {
+                        g_winW = w; g_winH = h;
+                        g_windowResized = true;
+                        // the freshly allocated buffers are black: make sure
+                        // this frame renders even if the view was frozen
+                        g_frozen = false;
+                        g_forceRender = true;
+                    }
+                }
+                break;
             case FocusOut: {
                 // The window lost the focus: X sends no key release for the
                 // keys that were held, so they are released by hand. Without
@@ -2319,10 +2441,10 @@ void pollMouse(float& dxOut, float& dyOut) {
     int rx, ry, wx, wy;
     unsigned mask;
     XQueryPointer(g_dpy, g_win, &root, &child, &rx, &ry, &wx, &wy, &mask);
-    dxOut = (float)(wx - WIN_W / 2);
-    dyOut = (float)(wy - WIN_H / 2);
-    if (wx != WIN_W / 2 || wy != WIN_H / 2)
-        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, WIN_W / 2, WIN_H / 2);
+    dxOut = (float)(wx - g_winW / 2);
+    dyOut = (float)(wy - g_winH / 2);
+    if (wx != g_winW / 2 || wy != g_winH / 2)
+        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, g_winW / 2, g_winH / 2);
 }
 
 // ------------------------------------------------------------------ GL blit
@@ -2355,7 +2477,7 @@ void ensureTexture(int w, int h) {
 
 void initGL(int rw, int rh) {
     fprintf(stderr,"display: GL renderer %s\n",(const char*)glGetString(GL_RENDERER));
-    glViewport(0, 0, WIN_W, WIN_H);
+    glViewport(0, 0, g_winW, g_winH);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2368,11 +2490,11 @@ void initGL(int rw, int rh) {
 
 void captureSmokeFrame() {
     const char* path=std::getenv("VOXELRT_SMOKE_OUTPUT");if(!path)return;
-    std::vector<unsigned char> pixels((size_t)WIN_W*WIN_H*3);
-    glPixelStorei(GL_PACK_ALIGNMENT,1);glReadPixels(0,0,WIN_W,WIN_H,GL_RGB,GL_UNSIGNED_BYTE,pixels.data());
+    std::vector<unsigned char> pixels((size_t)g_winW*g_winH*3);
+    glPixelStorei(GL_PACK_ALIGNMENT,1);glReadPixels(0,0,g_winW,g_winH,GL_RGB,GL_UNSIGNED_BYTE,pixels.data());
     FILE* file=fopen(path,"wb");if(!file){perror(path);return;}
-    fprintf(file,"P6\n%d %d\n255\n",WIN_W,WIN_H);
-    for(int y=WIN_H-1;y>=0;--y)fwrite(pixels.data()+(size_t)y*WIN_W*3,1,WIN_W*3,file);
+    fprintf(file,"P6\n%d %d\n255\n",g_winW,g_winH);
+    for(int y=g_winH-1;y>=0;--y)fwrite(pixels.data()+(size_t)y*g_winW*3,1,g_winW*3,file);
     fclose(file);fprintf(stderr,"smoke: GL capture %s\n",path);
 }
 
@@ -2413,7 +2535,7 @@ static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
     glClearDepth(1.0);
     glClear(GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glPushAttrib(GL_ENABLE_BIT | GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -2421,7 +2543,7 @@ static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
     glDepthFunc(GL_ALWAYS);
     glDepthMask(GL_TRUE);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
-    glPixelZoom((float)WIN_W / rt_width(), (float)WIN_H / rt_height());
+    glPixelZoom((float)g_winW / rt_width(), (float)g_winH / rt_height());
     glRasterPos2i(0, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,g_pixelBuffers[1]);
     // A frame that rendered nothing (a frozen one) leaves the scene depth
@@ -2767,12 +2889,12 @@ static void drawParticles(const CamParams& cam) {
 void drawCrosshair() {
     if (!g_cfg.crosshairEnabled) return;
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    float cx = WIN_W * 0.5f, cy = WIN_H * 0.5f;
+    float cx = g_winW * 0.5f, cy = g_winH * 0.5f;
     // ---- the hand tool's cursor: an open hand that closes into a grip
     // while the button is held, the way a hand reads in VR menus
     if (g_app == APP_GAME && g_tool == TOOL_DEFINE &&
@@ -2951,7 +3073,7 @@ void drawToolOverlay(const CamParams& cam) {
 void drawToolHud() {
     if (g_app != APP_GAME) return;
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
-    glOrtho(0, WIN_W, 0, WIN_H, -1, 1);
+    glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -2995,7 +3117,7 @@ void drawToolHud() {
     for (int i = 0; i < n; ++i)
         wMax = std::max(wMax, (int)uiHudTextW(lines[i], 1.f));
     float boxW = (float)wMax + 16.f;
-    float x0 = (float)WIN_W - boxW - 8.f, y0 = 8.f;
+    float x0 = (float)g_winW - boxW - 8.f, y0 = 8.f;
     uiHudRect(x0 - 6.f, y0, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
     float ty = y0 + 4.f;
     for (int i = 0; i < n; ++i) {
@@ -3062,6 +3184,1289 @@ void renderMenuFrame() {
     cam.frame = g_menuAccum;
     if (g_menuAccum < FRAME_CAP) g_menuAccum++; // keep RNG patterns fresh
     rt_render(cam);
+}
+
+// ---- Shift+F3 debug panels --------------------------------------------------
+// Three extra overlays alongside the F3 HUD: FRAME (render pipeline + the
+// adaptive-resolution controller), WORLD (window/streaming/far-LOD state)
+// and SIM (weather, fluid, rigid bodies, particles). Shift+F3 toggles them
+// all at once (plus the HUD and the minimap); the console's `perf`/`stats`
+// print the same numbers.
+static void debugPanel(const char* title, const char* const* lines, int n,
+                       bool right, float topY) {
+    const float scale = 1.0f;
+    const int lineH = uiHudLineH();
+    int maxW = uiHudTextW(title, scale);
+    for (int i = 0; i < n; ++i) {
+        int w = uiHudTextW(lines[i], scale);
+        if (w > maxW) maxW = w;
+    }
+    float boxH = (float)((n + 1) * lineH) + 10.f;
+    float boxW = (float)maxW + 16.f;
+    float x0 = right ? (float)g_winW - boxW - 8.f : 8.f;
+    uiHudRect(x0 - 6.f, topY - boxH, boxW + 6.f, boxH, 0.f, 0.f, 0.f, 0.45f);
+    float y = topY - lineH - 5.f;
+    setCol(0.35f, 0.90f, 0.80f, 1.f);
+    drawText(x0, y, scale, title);
+    setCol(0.86f, 0.90f, 0.93f, 1.f);
+    y -= (float)lineH;
+    for (int i = 0; i < n; ++i) {
+        uiHudText(x0, y, scale, lines[i]);
+        y -= (float)lineH;
+    }
+}
+
+void drawDebugPanels() {
+    static char fr[8][160], wd[9][160], sm[9][160];
+    static int tick = 0;
+    if ((tick++ & 15) == 0) {   // refresh the text ~4x/s, draw every frame
+        snprintf(fr[0], 160, "fps %d   frame %.1f ms (work %.1f)",
+                 g_fpsShown, g_frameMs, g_frameWorkMs);
+        snprintf(fr[1], 160, "res %dx%d  scale %.2f  adaptive %.2f%s",
+                 rt_width(), rt_height(), g_appliedScale, g_adaptiveScale,
+                 g_cfg.adaptiveRes ? "" : " (off)");
+        snprintf(fr[2], 160, "spp %d  samples %u/%.0f  %s",
+                 g_cfg.renderSamples > 0 ? g_cfg.renderSamples : 1,
+                 g_accumSamples, (double)g_cfg.maxAccumFrames,
+                 g_frozen ? "FROZEN" : "accumulating");
+        snprintf(fr[3], 160, "temporal %s  burst %d  freeze %s  bounces %d",
+                 renderTemporalName(g_cfg.renderTemporal), g_cfg.renderBurst,
+                 g_cfg.renderFreeze ? "on" : "off", g_cfg.renderBounces);
+        snprintf(fr[4], 160, "shadows %d  gi %d  ao %d  denoise %d  clouds %s",
+                 g_cfg.shadowsEnabled, g_cfg.giEnabled, g_cfg.aoEnabled,
+                 g_cfg.renderDenoise, cloudQualityName(g_cfg.cloudQuality));
+        snprintf(fr[5], 160, "backend %s  gpu mode %d  split %.2f",
+                 rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
+                 rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                 rt_gpu_mode(), g_cfg.gpuSplit);
+        snprintf(fr[6], 160, "budget %.1f ms  host floor %.1f  cap %d vsync %d",
+                 (double)adaptiveBudgetMs(), (double)g_costFloor, g_cfg.maxFps,
+                 g_cfg.vsync);
+        if (g_costModel.a >= 0.f)
+            snprintf(fr[7], 160, "cost a %.1f  b %.1f  model %.1f ms  %s",
+                     (double)g_costModel.a, (double)g_costModel.b,
+                     (double)g_costModel.at(g_appliedScale * g_adaptiveScale),
+                     g_adaptiveParked ? "PARKED" : "measuring");
+        else
+            snprintf(fr[7], 160, "cost model: needs two settled sizes");
+
+        snprintf(wd[0], 160, "origin ch %lld %lld %lld  window %d^3 chunks",
+                 (long long)g_world.winCX, (long long)g_world.winCY,
+                 (long long)g_world.winCZ, g_world.winChunksX);
+        int64_t abx = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
+        int64_t aby = g_world.originBlockY() + (int64_t)floorf(g_player.pos.y);
+        int64_t abz = g_world.originBlockZ() + (int64_t)floorf(g_player.pos.z);
+        snprintf(wd[1], 160, "player abs %lld %lld %lld  ch %lld %lld %lld",
+                 (long long)abx, (long long)aby, (long long)abz,
+                 (long long)floorDivM(abx, CHUNK), (long long)floorDivM(aby, CHUNK),
+                 (long long)floorDivM(abz, CHUNK));
+        snprintf(wd[2], 160, "cache %d chunks  %d sets touched  %d spheres",
+                 (int)g_world.cache().size(), (int)g_world.touchedSets.size(),
+                 (int)g_world.spheres.size());
+        snprintf(wd[3], 160, "lod %s  start %.0f  far %.0f  grid %d^3  bands %d",
+                 g_world.lodEnabled() ? "on" : "off", (double)g_cfg.lodStartChunks,
+                 (double)g_cfg.farDistChunks, g_world.farLOD().size,
+                 g_world.farLOD().bandCount);
+        snprintf(wd[4], 160, "far radius %lld  %s  build %.0f%%",
+                 (long long)g_world.farLOD().radius,
+                 g_world.farLODReady() ? "ready" : "BUILDING",
+                 (double)g_world.farBuildProgress() * 100.f);
+        snprintf(wd[5], 160, "pool %d slots  probes %d  version %llu",
+                 g_world.poolSlots(), (int)g_world.probeCacheSize(),
+                 (unsigned long long)g_world.renderVersion());
+        snprintf(wd[6], 160, "pending upload %d chunks  last upload %d",
+                 (int)g_world.pendingChunks().size(),
+                 (int)g_world.lastUploadedChunks());
+        snprintf(wd[7], 160, "window dirty %d  prepared %.0f%%",
+                 g_world.windowDirty ? 1 : 0,
+                 (double)g_world.preparationProgress() * 100.f);
+        snprintf(wd[8], 160, "play %.0f s  day clock %.1f/600  speed %.2fx",
+                 g_playSeconds, g_dayTime, (double)g_cfg.timeSpeed);
+
+        int mins = (int)(g_dayTime / 600.0 * 24.0 * 60.0) % (24 * 60);
+        snprintf(sm[0], 160, "weather %s -> %s (%d%%)  biome %d",
+                 g_weather.name(), g_weather.name(g_weather.next),
+                 (int)(g_weather.blend * 100.f), g_weatherBiome);
+        snprintf(sm[1], 160, "clouds %.2fx  towers %.2f  fog %.4f  overcast %.2f",
+                 (double)g_weather.cloudMul, (double)g_weather.cloudTowers,
+                 (double)g_weather.fog, (double)g_weather.overcast);
+        snprintf(sm[2], 160, "wind %.2fx  precip %d at %.0f/s  day %02d:%02d",
+                 (double)g_weather.windMul, g_weather.precip,
+                 (double)g_weather.precipRate, mins / 60, mins % 60);
+        snprintf(sm[3], 160, "fluid %d cells  %d sources  %d ticks%s",
+                 (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
+                 (int)g_fluid.ticksDone(), g_fluid.active() ? "" : " (idle)");
+        snprintf(sm[4], 160, "particles %d/%d  bodies %d",
+                 g_particles.activeCount(), ParticleSystem::MAX_PARTICLES,
+                 (int)entityCount());
+        for (int i = 0; i < 4; ++i) {
+            if ((int)entityCount() <= i) break;
+            const VoxelBody* b = entityGet((size_t)i);
+            snprintf(sm[5 + i], 160, "body[%d] m %.1f at %.1f %.1f %.1f %s",
+                     i, b->mass, b->px, b->py, b->pz,
+                     b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"));
+        }
+    }
+    const int lineH = uiHudLineH();
+    // left column: HUD (5 lines) -> FRAME panel below it
+    float yLeft = (float)g_winH - 6.f;
+    if (g_showHud) yLeft -= (float)(5 * lineH + 16);
+    const char* frLines[8] = { fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7] };
+    debugPanel("FRAME", frLines, 8, false, yLeft);
+    // right column: below the corner minimap (176 px + padding)
+    float yRight = (float)g_winH - (26.f + 176.f + 22.f);
+    if (g_dbgWorld) {
+        const char* wdLines[9] = { wd[0], wd[1], wd[2], wd[3], wd[4], wd[5],
+                                   wd[6], wd[7], wd[8] };
+        debugPanel("WORLD", wdLines, 9, true, yRight);
+        yRight -= (float)(10 * lineH + 18.f);
+    }
+    if (g_dbgSim) {
+        int n = 5;
+        for (int i = 0; i < 4 && (int)entityCount() > i; ++i) ++n;
+        const char* smLines[9] = { sm[0], sm[1], sm[2], sm[3], sm[4],
+                                   sm[5], sm[6], sm[7], sm[8] };
+        debugPanel("SIM", smLines, n, true, yRight);
+    }
+}
+
+// F1 toast: a short centered line that fades out, so the hidden state is
+// discoverable (the player pressed a key and the screen went quiet).
+void drawUiToast() {
+    const float a = clampf(g_uiToastT / 0.5f, 0.f, 1.f);   // fade the last 0.5 s
+    const float scale = 1.3f;
+    const float w = (float)uiHudTextW(g_uiToast, scale);
+    const float x = ((float)g_winW - w) * 0.5f;
+    const float y = (float)g_winH - 44.f;
+    uiHudRect(x - 10.f, y - 6.f, w + 20.f, (float)uiHudLineH() * scale + 10.f,
+              0.f, 0.f, 0.f, 0.6f * a);
+    setCol(0.35f, 0.90f, 0.80f, a);
+    drawText(x, y, scale, g_uiToast);
+}
+
+// ------------------------------------------------------------------ console
+// The console command layer. The console engine (console.cpp) owns input,
+// history, drawing and the built-ins; every game command is registered here
+// once at startup, where the player, the world and the config live. All
+// feedback goes through consoleLogf (0 normal, 1 error, 2 echo, 3 success).
+
+// on/off/1/0/toggle for the boolean commands; returns false on junk
+bool parseOnOff(const char* s, int cur, int& out) {
+    if (!strcmp(s, "on") || !strcmp(s, "1") || !strcmp(s, "true") ||
+        !strcmp(s, "yes")) { out = 1; return true; }
+    if (!strcmp(s, "off") || !strcmp(s, "0") || !strcmp(s, "false") ||
+        !strcmp(s, "no")) { out = 0; return true; }
+    if (!strcmp(s, "toggle") || !strcmp(s, "t")) { out = cur ? 0 : 1; return true; }
+    return false;
+}
+
+// ---- completers (Tab over arguments) -------------------------------------
+int completeMat(const char* word, const char** out, int maxOut) {
+    const size_t n = strlen(word);
+    int k = 0;
+    for (int i = 0; i < materialCount() && k < maxOut; ++i)
+        if (!strncmp(materialAt(i)->name, word, n)) out[k++] = materialAt(i)->name;
+    return k;
+}
+int completeOnOff(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "on", "off", "toggle" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeWeather(const char* word, const char** out, int maxOut) {
+    const size_t n = strlen(word);
+    int k = 0;
+    for (int i = 0; i < W_COUNT && k < maxOut; ++i)
+        if (!strncmp(weatherName(i), word, n)) out[k++] = weatherName(i);
+    if (!strncmp("auto", word, n) && k < maxOut) out[k++] = "auto";
+    if (!strncmp("list", word, n) && k < maxOut) out[k++] = "list";
+    return k;
+}
+int completeTime(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "set", "speed", "dawn", "morning", "noon", "dusk",
+                           "evening", "night", "midnight" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeTool(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "single", "brush", "define", "next" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeDefine(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "cursor", "hand" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeSize(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "small", "medium", "large" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeBrush(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "free", "shape" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeAxis(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "x", "y", "z" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeSelSub(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "info", "translate", "rotate", "mirror", "scale",
+                           "stamp", "fill", "clear" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+int completeBackends(const char* word, const char** out, int maxOut) {
+    const char* opts[] = { "dda", "optix", "rt3" };
+    int k = 0;
+    for (const char* o : opts)
+        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+    return k;
+}
+
+// ---- player ----------------------------------------------------------------
+void cmdPos(int, char**) {
+    int64_t bx, by, bz;
+    gameAbsBlock(bx, by, bz);
+    consoleLogf(0, "position %lld %lld %lld   chunk %lld %lld %lld   set %lld %lld %lld",
+                (long long)bx, (long long)by, (long long)bz,
+                (long long)floorDivM(bx, CHUNK), (long long)floorDivM(by, CHUNK),
+                (long long)floorDivM(bz, CHUNK),
+                (long long)floorDivM(floorDivM(bx, CHUNK), SET_CHUNKS),
+                (long long)floorDivM(floorDivM(by, CHUNK), SET_CHUNKS),
+                (long long)floorDivM(floorDivM(bz, CHUNK), SET_CHUNKS));
+}
+
+void cmdMv(int argc, char** argv) {
+    // mv self X Y Z  |  mv X Y Z  (self is the only target for now)
+    char** a = argv + 1;
+    int n = argc - 1;
+    if (n >= 1 && (!strcmp(a[0], "self") || !strcmp(a[0], "player"))) {
+        ++a; --n;
+    }
+    if (n != 3) {
+        consoleLog("usage: mv self <x> <y> <z>   (~ = relative, e.g. ~ ~10 ~)", 1);
+        return;
+    }
+    int64_t cbx, cby, cbz;
+    gameAbsBlock(cbx, cby, cbz);
+    int64_t bx, by, bz;
+    double fx, fy, fz;
+    if (!consoleParseCoord(a[0], cbx, bx, fx) ||
+        !consoleParseCoord(a[1], cby, by, fy) ||
+        !consoleParseCoord(a[2], cbz, bz, fz)) {
+        consoleLog("mv: bad coordinate (expected 128, -3.5, ~, ~10, ~-4.5)", 1);
+        return;
+    }
+    if (gameTeleportAbs(bx, by, bz, fx, fy, fz)) {
+        auto blk = [](char* o, size_t n, int64_t b, double f) {
+            if (f > 1e-9) snprintf(o, n, "%lld%+.2f", (long long)b, f);
+            else          snprintf(o, n, "%lld", (long long)b);
+        };
+        char xs[40], ys[40], zs[40];
+        blk(xs, sizeof(xs), bx, fx);
+        blk(ys, sizeof(ys), by, fy);
+        blk(zs, sizeof(zs), bz, fz);
+        consoleLogf(3, "moved to %s %s %s", xs, ys, zs);
+    }
+}
+
+void cmdFly(int argc, char** argv) {
+    if (argc >= 2) {
+        int v;
+        if (!parseOnOff(argv[1], g_player.fly ? 1 : 0, v)) {
+            consoleLog("usage: fly [on|off|toggle]", 1);
+            return;
+        }
+        g_player.fly = v != 0;
+    } else {
+        g_player.fly = !g_player.fly;
+    }
+    g_player.vel = f3(0, 0, 0);
+    consoleLogf(3, "fly %s", g_player.fly ? "ON" : "OFF");
+}
+
+void cmdLook(int argc, char** argv) {
+    if (argc != 3) {
+        consoleLogf(0, "yaw %.1f  pitch %.1f   (usage: look <yaw> <pitch> degrees; 0 = north, 90 = east)",
+                    g_player.yaw * 180.f / 3.14159265f,
+                    g_player.pitch * 180.f / 3.14159265f);
+        return;
+    }
+    float yaw = (float)atof(argv[1]) * (3.14159265f / 180.f);
+    float pitch = (float)atof(argv[2]) * (3.14159265f / 180.f);
+    g_player.yaw = yaw;
+    g_player.pitch = clampf(pitch, -1.55f, 1.55f);
+    consoleLogf(3, "looking yaw %.1f  pitch %.1f", yaw * 180.f / 3.14159265f,
+                g_player.pitch * 180.f / 3.14159265f);
+}
+
+// ---- items / tools ----------------------------------------------------------
+void cmdGive(int argc, char** argv) {
+    if (argc < 2) {
+        consoleLog("usage: give <material> [slot 1-9] [block|sphere]", 1);
+        return;
+    }
+    uint8_t mat;
+    if (!strcmp(argv[1], "empty") || !strcmp(argv[1], "air")) {
+        mat = MAT_EMPTY;
+    } else {
+        mat = matIdByName(argv[1]);
+        if (mat == 0) {
+            consoleLogf(1, "give: unknown material '%s' (Tab completes)", argv[1]);
+            return;
+        }
+    }
+    int slot = uiSelectedSlot();
+    if (argc >= 3) {
+        int s = atoi(argv[2]);
+        if (s < 1 || s > 9) { consoleLog("give: slot is 1..9", 1); return; }
+        slot = s - 1;
+    }
+    int shape = SHAPE_BLOCK;
+    if (argc >= 4) {
+        if (!strcmp(argv[3], "sphere")) shape = SHAPE_SPHERE;
+        else if (strcmp(argv[3], "block")) {
+            consoleLog("give: shape is block|sphere", 1);
+            return;
+        }
+    }
+    Item slots[9];
+    uiGetSlots(slots);
+    slots[slot] = Item{ mat, shape };
+    uiSetSlots(slots);
+    uiSelectSlot(slot);
+    consoleLogf(3, "slot %d: %s", slot + 1,
+                mat == MAT_EMPTY ? "EMPTY" : matDefName(mat));
+}
+
+void cmdSlot(int argc, char** argv) {
+    if (argc != 2) { consoleLogf(0, "selected slot %d", uiSelectedSlot() + 1); return; }
+    int s = atoi(argv[1]);
+    if (s < 1 || s > 9) { consoleLog("usage: slot <1..9>", 1); return; }
+    uiSelectSlot(s - 1);
+    consoleLogf(3, "slot %d: %s", s, uiSelectedLabel());
+}
+
+void cmdClearSlotCmd(int, char**) {
+    uiClearSlot();
+    consoleLogf(3, "slot %d cleared", uiSelectedSlot() + 1);
+}
+
+void cmdTool(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "single"))        g_tool = TOOL_SINGLE;
+        else if (!strcmp(argv[1], "brush"))    g_tool = TOOL_BRUSH;
+        else if (!strcmp(argv[1], "define"))   g_tool = TOOL_DEFINE;
+        else if (!strcmp(argv[1], "next"))     g_tool = (g_tool + 1) % TOOL_COUNT;
+        else { consoleLog("usage: tool [single|brush|define|next]", 1); return; }
+    } else {
+        g_tool = (g_tool + 1) % TOOL_COUNT;
+    }
+    consoleLogf(3, "tool %s", toolName(g_tool));
+}
+
+void cmdBrush(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "free") || !strcmp(argv[1], "blob"))
+            g_brushKind = BRUSH_FREE;
+        else if (!strcmp(argv[1], "shape") || !strcmp(argv[1], "sphere"))
+            g_brushKind = BRUSH_SHAPE;
+        else { consoleLog("usage: brush [free|shape]", 1); return; }
+    } else {
+        g_brushKind = 1 - g_brushKind;
+    }
+    consoleLogf(3, "brush %s (size %d)", brushKindName(g_brushKind), g_brushSize);
+}
+
+void cmdBrushSize(int argc, char** argv) {
+    if (argc >= 2) {
+        int s = atoi(argv[1]);
+        if (s < 1 || s > 8) { consoleLog("brushsize is 1..8", 1); return; }
+        g_brushSize = s;
+    }
+    consoleLogf(3, "brush size %d", g_brushSize);
+}
+
+void cmdDefine(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "cursor"))      g_defineKind = DEFINE_CURSOR;
+        else if (!strcmp(argv[1], "hand"))   g_defineKind = DEFINE_HAND;
+        else { consoleLog("usage: define [cursor|hand]", 1); return; }
+    } else {
+        g_defineKind = 1 - g_defineKind;
+    }
+    consoleLogf(3, "define tool: %s", defineKindName(g_defineKind));
+}
+
+void cmdSize(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "small") || !strcmp(argv[1], "0"))
+            g_blockSize = BSIZE_SMALL;
+        else if (!strcmp(argv[1], "medium") || !strcmp(argv[1], "1"))
+            g_blockSize = BSIZE_MEDIUM;
+        else if (!strcmp(argv[1], "large") || !strcmp(argv[1], "2"))
+            g_blockSize = BSIZE_LARGE;
+        else { consoleLog("usage: size [small|medium|large]", 1); return; }
+    }
+    consoleLogf(3, "placement size %s", blockSizeName(g_blockSize));
+}
+
+void cmdRadius(int argc, char** argv) {
+    if (argc >= 2) {
+        float r = (float)atof(argv[1]);
+        if (r < 0.125f || r > 2.0f) {
+            consoleLog("radius is 0.125..2.0 (what Shift+wheel sets)", 1);
+            return;
+        }
+        g_sphereRadius = r;
+    }
+    consoleLogf(3, "sphere radius %.3f", g_sphereRadius);
+}
+
+// ---- world editing ----------------------------------------------------------
+// parse a material token (name, or "empty"/"air" to clear); false when unknown
+bool parseMaterial(const char* tok, uint8_t& out) {
+    if (!strcmp(tok, "empty") || !strcmp(tok, "air")) { out = MAT_EMPTY; return true; }
+    out = matIdByName(tok);
+    return out != 0;
+}
+
+bool cmdMatArg(int argc, char** argv, int idx, uint8_t& out, const char* cmd) {
+    if (argc <= idx || !parseMaterial(argv[idx], out)) {
+        consoleLogf(1, "%s: expected a material name (Tab completes)", cmd);
+        return false;
+    }
+    return true;
+}
+
+void cmdSet(int argc, char** argv) {
+    if (argc != 5) {
+        consoleLog("usage: set <x> <y> <z> <material>   (absolute block coords)", 1);
+        return;
+    }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("set: bad coordinate", 1);
+        return;
+    }
+    uint8_t mat;
+    if (!cmdMatArg(argc, argv, 4, mat, "set")) return;
+    if (y < GEN_MIN_Y || y >= GEN_MAX_Y) {
+        consoleLogf(1, "set: y %lld is outside the generated range [%d, %d]",
+                    (long long)y, GEN_MIN_Y, GEN_MAX_Y);
+        return;
+    }
+    if (!g_world.setLargeAbs(x, y, z, mat)) {
+        consoleLog("set: the cell holds sub-voxels; clear them first or use setsmall", 1);
+        return;
+    }
+    save_journal_large(x, y, z, mat);
+    worldEdited();
+    consoleLogf(3, "set %lld %lld %lld -> %s", (long long)x, (long long)y,
+                (long long)z, mat == MAT_EMPTY ? "EMPTY" : matDefName(mat));
+}
+
+void cmdSetSmall(int argc, char** argv) {
+    if (argc != 5) {
+        consoleLog("usage: setsmall <sx> <sy> <sz> <material>   (absolute SMALL coords, 8 per block)", 1);
+        return;
+    }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx * SUB_SCALE, x, fx) ||
+        !consoleParseCoord(argv[2], cby * SUB_SCALE, y, fy) ||
+        !consoleParseCoord(argv[3], cbz * SUB_SCALE, z, fz)) {
+        consoleLog("setsmall: bad coordinate", 1);
+        return;
+    }
+    uint8_t mat;
+    if (!cmdMatArg(argc, argv, 4, mat, "setsmall")) return;
+    if (y < GEN_MIN_Y * SUB_SCALE || y >= GEN_MAX_Y * SUB_SCALE) {
+        consoleLog("setsmall: y is outside the generated range", 1);
+        return;
+    }
+    if (!g_world.setSmallAbs(x, y, z, mat)) {
+        consoleLog("setsmall: refused (the target cell is subdivided)", 1);
+        return;
+    }
+    save_journal_small(x, y, z, mat);
+    worldEdited();
+    consoleLogf(3, "setsmall %lld %lld %lld -> %s", (long long)x, (long long)y,
+                (long long)z, mat == MAT_EMPTY ? "EMPTY" : matDefName(mat));
+}
+
+void cmdFill(int argc, char** argv) {
+    if (argc != 8) {
+        consoleLog("usage: fill <x1 y1 z1> <x2 y2 z2> <material>", 1);
+        return;
+    }
+    int64_t cbx, cby, cbz;
+    gameAbsBlock(cbx, cby, cbz);
+    int64_t c[3][2];
+    double f;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 2; ++j)
+            if (!consoleParseCoord(argv[1 + i * 2 + j],
+                                   i == 0 ? cbx : i == 1 ? cby : cbz,
+                                   c[i][j], f)) {
+                consoleLog("fill: bad coordinate", 1);
+                return;
+            }
+    uint8_t mat;
+    if (!cmdMatArg(argc, argv, 7, mat, "fill")) return;
+    int64_t x0 = std::min(c[0][0], c[0][1]), x1 = std::max(c[0][0], c[0][1]);
+    int64_t y0 = std::min(c[1][0], c[1][1]), y1 = std::max(c[1][0], c[1][1]);
+    int64_t z0 = std::min(c[2][0], c[2][1]), z1 = std::max(c[2][0], c[2][1]);
+    y0 = std::max(y0, (int64_t)GEN_MIN_Y);
+    y1 = std::min(y1, (int64_t)GEN_MAX_Y - 1);
+    int64_t dx = x1 - x0 + 1, dy = y1 - y0 + 1, dz = z1 - z0 + 1;
+    if (dx * dy * dz > 32768) {
+        consoleLogf(1, "fill: %lld blocks is over the 32768 cap (32^3)",
+                    (long long)(dx * dy * dz));
+        return;
+    }
+    int64_t written = 0;
+    for (int64_t z = z0; z <= z1; ++z)
+        for (int64_t y = y0; y <= y1; ++y)
+            for (int64_t x = x0; x <= x1; ++x)
+                if (g_world.setLargeAbs(x, y, z, mat)) {
+                    save_journal_large(x, y, z, mat);
+                    ++written;
+                }
+    worldEdited();
+    consoleLogf(3, "filled %lld blocks (%lld %lld %lld)..(%lld %lld %lld) -> %s",
+                (long long)written, (long long)x0, (long long)y0, (long long)z0,
+                (long long)x1, (long long)y1, (long long)z1,
+                mat == MAT_EMPTY ? "EMPTY" : matDefName(mat));
+}
+
+void cmdSpherePlace(int argc, char** argv) {
+    if (argc < 5 || argc > 6) {
+        consoleLog("usage: sphere <x> <y> <z> <radius> [material]", 1);
+        return;
+    }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("sphere: bad coordinate", 1);
+        return;
+    }
+    float r = (float)atof(argv[4]);
+    if (r < 0.05f || r > 16.f) { consoleLog("sphere: radius is 0.05..16", 1); return; }
+    uint8_t mat = MAT_QUARTZ;
+    if (argc == 6 && !cmdMatArg(argc, argv, 5, mat, "sphere")) return;
+    SphereD s{ (double)x + fx, (double)y + fy, (double)z + fz, r, mat };
+    if (!g_world.addSphereAbs(s.x, s.y, s.z, s.r, s.mat)) {
+        consoleLog("sphere: rejected by the world", 1);
+        return;
+    }
+    save_journal_sphere_add(s);
+    worldEdited();
+    consoleLogf(3, "sphere at %.2f %.2f %.2f  r %.3f  %s",
+                s.x, s.y, s.z, s.r, matDefName((uint8_t)s.mat));
+}
+
+void cmdSpheres(int argc, char** argv) {
+    int limit = argc >= 2 ? atoi(argv[1]) : 16;
+    if (limit <= 0 || limit > 64) limit = 16;
+    consoleLogf(0, "%d spheres (nearest first, use `delsphere <i>` to remove)",
+                (int)g_world.spheres.size());
+    // nearest to the player first: sort indices by distance
+    int64_t pbx, pby, pbz;
+    gameAbsBlock(pbx, pby, pbz);
+    std::vector<int> order(g_world.spheres.size());
+    for (int i = 0; i < (int)order.size(); ++i) order[(size_t)i] = i;
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const SphereD& sa = g_world.spheres[(size_t)a];
+        const SphereD& sb = g_world.spheres[(size_t)b];
+        double da = (sa.x - (double)pbx) * (sa.x - (double)pbx) +
+                    (sa.y - (double)pby) * (sa.y - (double)pby) +
+                    (sa.z - (double)pbz) * (sa.z - (double)pbz);
+        double db = (sb.x - (double)pbx) * (sb.x - (double)pbx) +
+                    (sb.y - (double)pby) * (sb.y - (double)pby) +
+                    (sb.z - (double)pbz) * (sb.z - (double)pbz);
+        return da < db;
+    });
+    for (int k = 0; k < (int)order.size() && k < limit; ++k) {
+        const SphereD& s = g_world.spheres[(size_t)order[(size_t)k]];
+        consoleLogf(0, "  [%d] %.1f %.1f %.1f  r %.2f  %s", order[(size_t)k],
+                    s.x, s.y, s.z, s.r, matDefName((uint8_t)s.mat));
+    }
+}
+
+void cmdDelSphere(int argc, char** argv) {
+    if (argc != 2) { consoleLog("usage: delsphere <index (see spheres)>", 1); return; }
+    int i = atoi(argv[1]);
+    if (i < 0 || i >= (int)g_world.spheres.size()) {
+        consoleLogf(1, "delsphere: no sphere %d (0..%d)", i,
+                    (int)g_world.spheres.size() - 1);
+        return;
+    }
+    SphereD s = g_world.spheres[(size_t)i];
+    g_world.removeSphere(i);
+    save_journal_sphere_remove(s);
+    worldEdited();
+    consoleLogf(3, "removed sphere %d (%.1f %.1f %.1f r %.2f)", i, s.x, s.y, s.z, s.r);
+}
+
+void cmdWater(int argc, char** argv) {
+    if (argc != 4) { consoleLog("usage: water <x> <y> <z>   (adds a fluid source)", 1); return; }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("water: bad coordinate", 1);
+        return;
+    }
+    if (!g_world.addWaterSourceAbs(x, y, z)) {
+        consoleLog("water: refused (cell not free?)", 1);
+        return;
+    }
+    save_journal_water_source(x, y, z, true);
+    worldEdited();
+    consoleLogf(3, "water source at %lld %lld %lld", (long long)x, (long long)y,
+                (long long)z);
+}
+
+void cmdDewater(int argc, char** argv) {
+    if (argc != 4) { consoleLog("usage: dewater <x> <y> <z>", 1); return; }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("dewater: bad coordinate", 1);
+        return;
+    }
+    g_world.removeWaterSourceAbs(x, y, z);
+    save_journal_water_source(x, y, z, false);
+    worldEdited();
+    consoleLogf(3, "water source removed at %lld %lld %lld", (long long)x,
+                (long long)y, (long long)z);
+}
+
+// ---- selection (the define tool's box) --------------------------------------
+void cmdSel(int argc, char** argv) {
+    if (argc < 2 || !strcmp(argv[1], "info")) {
+        if (!g_sel.active) { consoleLog("no selection (drag one with the define-cursor tool)", 0); return; }
+        int64_t ox = g_world.originBlockX(), oy = g_world.originBlockY(),
+                oz = g_world.originBlockZ();
+        consoleLogf(0, "selection %d..%d %d..%d %d..%d  (window-local; %dx%dx%d blocks)",
+                    g_sel.x0, g_sel.x1, g_sel.y0, g_sel.y1, g_sel.z0, g_sel.z1,
+                    g_sel.sx(), g_sel.sy(), g_sel.sz());
+        consoleLogf(0, "absolute %lld..%lld %lld..%lld %lld..%lld",
+                    (long long)(ox + g_sel.x0), (long long)(ox + g_sel.x1),
+                    (long long)(oy + g_sel.y0), (long long)(oy + g_sel.y1),
+                    (long long)(oz + g_sel.z0), (long long)(oz + g_sel.z1));
+        return;
+    }
+    const char* sub = argv[1];
+    if (!strcmp(sub, "clear")) {
+        g_sel.active = false;
+        consoleLog("selection cleared", 3);
+        return;
+    }
+    if (!g_sel.active) { consoleLog("sel: no active selection", 1); return; }
+    if (!strcmp(sub, "translate") || !strcmp(sub, "stamp")) {
+        if (argc != 5) {
+            consoleLogf(1, "usage: sel %s <dx> <dy> <dz>   (window-local blocks)", sub);
+            return;
+        }
+        int dx = atoi(argv[2]), dy = atoi(argv[3]), dz = atoi(argv[4]);
+        bool ok = selectionTransform(g_world,
+                                     !strcmp(sub, "translate") ? SEL_TRANSLATE : SEL_STAMP,
+                                     dx, dy, dz);
+        consoleLogf(ok ? 3 : 1, "%s %s by %d %d %d", sub, ok ? "done" : "FAILED",
+                    dx, dy, dz);
+        if (ok) worldEdited();
+        return;
+    }
+    if (!strcmp(sub, "rotate")) {
+        int axis = argc >= 3 ? (argv[2][0] == 'x' ? 0 : argv[2][0] == 'y' ? 1 : 2) : 1;
+        int turns = argc >= 4 ? atoi(argv[3]) : 1;
+        bool ok = selectionTransform(g_world, SEL_ROTATE, axis, turns);
+        consoleLogf(ok ? 3 : 1, "rotate %s around %c by %d quarter-turn(s)",
+                    ok ? "done" : "FAILED", "xyz"[axis], turns);
+        if (ok) worldEdited();
+        return;
+    }
+    if (!strcmp(sub, "mirror")) {
+        if (argc != 3) { consoleLog("usage: sel mirror <x|y|z>", 1); return; }
+        int axis = argv[2][0] == 'x' ? 0 : argv[2][0] == 'y' ? 1 : 2;
+        bool ok = selectionTransform(g_world, SEL_MIRROR, axis);
+        consoleLogf(ok ? 3 : 1, "mirror %s across %c", ok ? "done" : "FAILED",
+                    "xyz"[axis]);
+        if (ok) worldEdited();
+        return;
+    }
+    if (!strcmp(sub, "scale")) {
+        bool ok = selectionTransform(g_world, SEL_SCALE, 0, 0, 0, 2);
+        consoleLogf(ok ? 3 : 1, "scale %s (x2)", ok ? "done" : "FAILED");
+        if (ok) worldEdited();
+        return;
+    }
+    if (!strcmp(sub, "fill")) {
+        uint8_t mat;
+        if (!cmdMatArg(argc, argv, 2, mat, "sel fill")) return;
+        bool ok = selectionTransform(g_world, SEL_FILL, 0, 0, 0, mat);
+        consoleLogf(ok ? 3 : 1, "fill %s -> %s", ok ? "done" : "FAILED",
+                    mat == MAT_EMPTY ? "EMPTY" : matDefName(mat));
+        if (ok) worldEdited();
+        return;
+    }
+    consoleLog("usage: sel [info|translate|rotate|mirror|scale|stamp|fill|clear]", 1);
+}
+
+// ---- time & weather ---------------------------------------------------------
+double dayClockMinutes(double t) { return t / 600.0 * 24.0 * 60.0; }
+
+void cmdTime(int argc, char** argv) {
+    if (argc == 1) {
+        int mins = (int)dayClockMinutes(g_dayTime) % (24 * 60);
+        consoleLogf(0, "day %02d:%02d   clock %.1f/600 s   speed %.2fx",
+                    mins / 60, mins % 60, g_dayTime, g_cfg.timeSpeed);
+        return;
+    }
+    if (!strcmp(argv[1], "speed")) {
+        if (argc != 3) { consoleLog("usage: time speed <0..64>   (0 freezes the sun)", 1); return; }
+        float sp = (float)atof(argv[2]);
+        if (sp < 0.f || sp > 64.f) { consoleLog("time speed is 0..64", 1); return; }
+        g_cfg.timeSpeed = sp;
+        config_save();
+        consoleLogf(3, "time speed %.2fx%s", sp, sp < 0.01f ? "  (time frozen)" : "");
+        return;
+    }
+    if (!strcmp(argv[1], "set")) {
+        if (argc != 3) { consoleLog("usage: time set <0..600 | hh:mm | day|noon|night>", 1); return; }
+        double t = -1.0;
+        if (!strcmp(argv[2], "dawn") || !strcmp(argv[2], "morning")) t = 30.0;
+        else if (!strcmp(argv[2], "noon") || !strcmp(argv[2], "day")) t = 150.0;
+        else if (!strcmp(argv[2], "dusk") || !strcmp(argv[2], "evening")) t = 290.0;
+        else if (!strcmp(argv[2], "night")) t = 420.0;
+        else if (!strcmp(argv[2], "midnight")) t = 450.0;
+        int hh, mm;
+        if (t < 0 && sscanf(argv[2], "%d:%d", &hh, &mm) == 2)
+            t = (double)((hh * 60 + mm) % (24 * 60)) / 1440.0 * 600.0;
+        if (t < 0) {
+            char* end = nullptr;
+            double v = strtod(argv[2], &end);
+            if (end && !*end && v >= 0.f && v < 600.f) t = v;
+        }
+        if (t < 0) { consoleLog("time set: expected 0..600, hh:mm or day/noon/night", 1); return; }
+        g_dayTime = t;
+        consoleLogf(3, "time set to %02d:%02d",
+                    ((int)dayClockMinutes(g_dayTime) / 60) % 24,
+                    (int)dayClockMinutes(g_dayTime) % 60);
+        return;
+    }
+    consoleLog("usage: time [set <0..600|hh:mm|name>] [speed <x>]", 1);
+}
+
+void cmdWeather(int argc, char** argv) {
+    if (argc == 1) {
+        consoleLogf(0, "weather %s -> %s (%d%% blended)  clouds %.2fx towers %.2f  fog %.4f  overcast %.2f  wind %.2fx",
+                    g_weather.name(), g_weather.name(g_weather.next),
+                    (int)(g_weather.blend * 100.f), g_weather.cloudMul,
+                    g_weather.cloudTowers, g_weather.fog, g_weather.overcast,
+                    g_weather.windMul);
+        return;
+    }
+    if (!strcmp(argv[1], "list")) {
+        for (int i = 0; i < W_COUNT; ++i)
+            consoleLogf(0, "  %d %s%s", i, weatherName(i),
+                        i == g_weather.cur ? "  (current)" : "");
+        return;
+    }
+    if (!strcmp(argv[1], "auto")) {
+        g_weather.hold = 0.5f;   // release the pin; the machine re-rolls soon
+        consoleLog("weather released (the biome picks again)", 3);
+        return;
+    }
+    for (int i = 0; i < W_COUNT; ++i) {
+        if (!strcmp(argv[1], weatherName(i))) {
+            g_weather.cur = i;
+            g_weather.next = i;
+            g_weather.blend = 1.f;
+            g_weather.hold = 1e9f;    // pinned until `weather auto`
+            consoleLogf(3, "weather pinned: %s", weatherName(i));
+            return;
+        }
+    }
+    consoleLogf(1, "weather: no such kind '%s' (try: weather list)", argv[1]);
+}
+
+// ---- table-driven config commands -------------------------------------------
+// kind: 0 int, 1 float, 2 bool. Bare command prints the value; an argument
+// sets it (clamped). The frame loop applies render options live and resets
+// the accumulation on its own (it diffs the config every frame).
+struct CfgNum {
+    const char* name;
+    const char* args;
+    const char* help;
+    int kind;
+    void* ptr;
+    float lo, hi;
+};
+const CfgNum CFGS[] = {
+    { "samples", "<1..16>", "paths per pixel per frame", 0, &g_cfg.renderSamples, 1, 16 },
+    { "bounces", "<1..16>", "max path bounce depth", 0, &g_cfg.renderBounces, 1, 16 },
+    { "trace", "<blocks>", "GPU ray trace distance", 1, &g_cfg.traceDist, 16, 1024 },
+    { "shadows", "[on|off]", "sun shadow rays", 2, &g_cfg.shadowsEnabled, 0, 1 },
+    { "gi", "[on|off]", "indirect ambient light", 2, &g_cfg.giEnabled, 0, 1 },
+    { "ao", "[on|off]", "contact occlusion sampling", 2, &g_cfg.aoEnabled, 0, 1 },
+    { "denoise", "[on|off]", "ATrous edge-aware denoiser", 2, &g_cfg.renderDenoise, 0, 1 },
+    { "denoisestrength", "<0.4..2>", "denoiser edge sigma scale", 1, &g_cfg.denoiseStrength, 0.4f, 2.f },
+    { "denoiseradius", "<0..4>", "denoiser ATrous iterations", 0, &g_cfg.denoiseRadius, 0, 4 },
+    { "clouddensity", "<0.2..1.6>", "cloud density multiplier", 1, &g_cfg.cloudDensity, 0.2f, 1.6f },
+    { "wind", "<0..3>", "cloud wind speed multiplier", 1, &g_cfg.windSpeed, 0, 3 },
+    { "brightness", "<0.1..4>", "tonemap exposure multiplier", 1, &g_cfg.brightness, 0.1f, 4.f },
+    { "contrast", "<0.5..2>", "tonemap contrast (1 = neutral)", 1, &g_cfg.contrast, 0.5f, 2.f },
+    { "fov", "<30..120>", "camera field of view (degrees)", 1, &g_cfg.fov, 30, 120 },
+    { "accum", "<10..2000>", "max accumulated samples before the frame settles", 1, &g_cfg.maxAccumFrames, 10, 2000 },
+    { "burst", "<0..4096>", "burst samples before the EMA (temporal FAST)", 0, &g_cfg.renderBurst, 0, 4096 },
+    { "freeze", "[on|off]", "freeze the frame once converged", 2, &g_cfg.renderFreeze, 0, 1 },
+    { "seed", "<n>", "RNG seed (0 = animated per frame)", 0, &g_cfg.rngSeed, 0, 4294967295.f },
+    { "dist", "<8..128>", "render window radius, in chunks", 1, &g_cfg.renderDistChunks, 8, MAX_CHUNKS_XZ },
+    { "lodstart", "<2..64>", "full-detail radius before the LOD steps", 1, &g_cfg.lodStartChunks, 2, 64 },
+    { "lodfar", "<16..1024>", "outer coarse LOD radius", 1, &g_cfg.farDistChunks, 16, 1024 },
+    { "pool", "<32768..524288>", "sub-grid pool slots", 1, &g_cfg.subdivPoolSlots, 32768, 524288 },
+    { "adaptive", "[on|off]", "adaptive resolution controller", 2, &g_cfg.adaptiveRes, 0, 1 },
+    { "lod", "[on|off]", "the whole far-LOD system", 2, &g_cfg.lodEnabled, 0, 1 },
+    { "reprojection", "[on|off]", "temporal history reprojection", 2, &g_cfg.historyReprojection, 0, 1 },
+    { "cloudcache", "[on|off]", "angular cloud cache", 2, &g_cfg.cloudCache, 0, 1 },
+    { "vsync", "[on|off]", "wait for vblank on present", 2, &g_cfg.vsync, 0, 1 },
+};
+constexpr int CFG_COUNT = (int)(sizeof(CFGS) / sizeof(CFGS[0]));
+
+void cfgNumCmd(int argc, char** argv) {
+    const CfgNum* c = nullptr;
+    for (int i = 0; i < CFG_COUNT; ++i)
+        if (!strcmp(argv[0], CFGS[i].name)) { c = &CFGS[i]; break; }
+    if (!c) return;
+    auto fmt = [&](char* buf, size_t n) {
+        if (c->kind == 2)
+            snprintf(buf, n, "%s = %s", c->name, *(int*)c->ptr ? "ON" : "OFF");
+        else if (c->kind == 0)
+            snprintf(buf, n, "%s = %d", c->name, *(int*)c->ptr);
+        else if (!strcmp(c->name, "pool"))
+            snprintf(buf, n, "%s = %d", c->name, (int)*(float*)c->ptr);
+        else
+            snprintf(buf, n, "%s = %.3g", c->name, (double)*(float*)c->ptr);
+    };
+    if (argc == 1) {
+        char buf[96];
+        fmt(buf, sizeof(buf));
+        consoleLog(buf, 0);
+        return;
+    }
+    char buf[96];
+    if (c->kind == 2) {
+        int v;
+        if (!parseOnOff(argv[1], *(int*)c->ptr, v)) {
+            consoleLogf(1, "usage: %s [on|off|toggle]", c->name);
+            return;
+        }
+        *(int*)c->ptr = v;
+    } else if (c->kind == 0) {
+        long v = atol(argv[1]);
+        if (v < (long)c->lo) v = (long)c->lo;
+        if (v > (long)c->hi) v = (long)c->hi;
+        *(int*)c->ptr = (int)v;
+    } else {
+        float v = (float)atof(argv[1]);
+        if (v < c->lo) v = c->lo;
+        if (v > c->hi) v = c->hi;
+        *(float*)c->ptr = v;
+    }
+    fmt(buf, sizeof(buf));
+    consoleLog(buf, 3);
+    config_save();
+}
+
+// ---- enum-valued commands ---------------------------------------------------
+void cmdTonemap(int argc, char** argv) {
+    bool set = false;
+    if (argc >= 2) {
+        int v = -1;
+        for (int i = 0; i < TM_COUNT; ++i)
+            if (!strcmp(argv[1], tonemapCurveName(i))) v = i;
+        if (v < 0) { consoleLog("usage: tonemap [reinhard|aces|agx]", 1); return; }
+        g_cfg.tonemapCurve = v;
+        config_save();
+        set = true;
+    }
+    consoleLogf(set ? 3 : 0, "tonemap %s", tonemapCurveName(g_cfg.tonemapCurve));
+}
+
+void cmdClouds(int argc, char** argv) {
+    bool set = false;
+    if (argc >= 2) {
+        int v = -1;
+        for (int i = 0; i < CQ_COUNT; ++i)
+            if (!strcmp(argv[1], cloudQualityName(i))) v = i;
+        if (v < 0) { consoleLog("usage: clouds [off|planar|volume]", 1); return; }
+        g_cfg.cloudQuality = v;
+        config_save();
+        set = true;
+    }
+    consoleLogf(set ? 3 : 0, "clouds %s", cloudQualityName(g_cfg.cloudQuality));
+}
+
+void cmdTemporal(int argc, char** argv) {
+    bool set = false;
+    if (argc >= 2) {
+        int v = -1;
+        for (int i = 0; i < TEMP_COUNT; ++i)
+            if (!strcmp(argv[1], renderTemporalName(i))) v = i;
+        if (v < 0) { consoleLog("usage: temporal [classic|fast]", 1); return; }
+        g_cfg.renderTemporal = v;
+        config_save();
+        set = true;
+    }
+    consoleLogf(set ? 3 : 0, "temporal %s", renderTemporalName(g_cfg.renderTemporal));
+}
+
+void cmdPreset(int argc, char** argv) {
+    if (argc >= 2) {
+        int v = -1;
+        for (int i = 0; i < RP_CUSTOM; ++i)
+            if (!strcmp(argv[1], renderPresetName(i))) v = i;
+        if (v < 0) {
+            consoleLog("usage: preset [low|medium|high|xhigh|max|ultra]", 1);
+            return;
+        }
+        renderPresetApply(v);
+        config_save();
+    }
+    consoleLogf(3, "preset %s  spp %d  denoise %s  temporal %s",
+                renderPresetName(g_cfg.renderPreset), g_cfg.renderSamples,
+                g_cfg.renderDenoise ? "on" : "off",
+                renderTemporalName(g_cfg.renderTemporal));
+}
+
+void cmdBackend(int argc, char** argv) {
+    if (argc >= 2) {
+        int v = -1;
+        if (!strcmp(argv[1], "dda")) v = RT_BACKEND_DDA;
+        else if (!strcmp(argv[1], "optix")) v = RT_BACKEND_OPTIX;
+        else if (!strcmp(argv[1], "rt3")) v = RT_BACKEND_RT3;
+        if (v < 0) { consoleLog("usage: backend [dda|optix|rt3]", 1); return; }
+        g_cfg.renderBackend = v;   // picked up on the next start (like the UI)
+        config_save();
+        consoleLogf(3, "backend %s - takes effect on restart", argv[1]);
+        return;
+    }
+    consoleLogf(0, "backend %s",
+                g_cfg.renderBackend == RT_BACKEND_OPTIX ? "OptiX" :
+                g_cfg.renderBackend == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA");
+}
+
+void cmdGpu(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "0") || !strcmp(argv[1], "single"))
+            g_cfg.gpuMode = 0;
+        else if (!strcmp(argv[1], "1")) g_cfg.gpuMode = 1;
+        else if (!strcmp(argv[1], "dual") || !strcmp(argv[1], "split"))
+            g_cfg.gpuMode = 2;
+        else { consoleLog("usage: gpu [0|1|dual]   gpusplit <0.05..0.95>", 1); return; }
+        config_save();
+    }
+    consoleLogf(3, "gpu mode %s  split %.2f",
+                g_cfg.gpuMode == 2 ? "DUAL" : (g_cfg.gpuMode == 1 ? "GPU1" : "GPU0"),
+                g_cfg.gpuSplit);
+}
+
+void cmdGpuSplit(int argc, char** argv) {
+    if (argc >= 2) {
+        float v = (float)atof(argv[1]);
+        if (v < 0.05f || v > 0.95f) { consoleLog("gpusplit is 0.05..0.95", 1); return; }
+        g_cfg.gpuSplit = v;
+        config_save();
+    }
+    consoleLogf(3, "gpu split %.2f", g_cfg.gpuSplit);
+}
+
+void cmdLightCache(int argc, char** argv) {
+    if (argc >= 2) {
+        int v;
+        if (!parseOnOff(argv[1], g_cfg.lightCache, v)) {
+            consoleLog("usage: lightcache [on|off]", 1);
+            return;
+        }
+        g_cfg.lightCache = v;
+        rt_enable_light_cache(v != 0);
+        config_save();
+    }
+    consoleLogf(3, "light cache %s (%zu probes)",
+                g_cfg.lightCache ? "ON" : "OFF", g_world.probeCacheSize());
+}
+
+void cmdMaxFps(int argc, char** argv) {
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "off") || !strcmp(argv[1], "unlimited")) {
+            g_cfg.maxFps = 0;
+        } else {
+            int v = atoi(argv[1]);
+            if (v < 10 || v > 1000) { consoleLog("maxfps is 10..1000 or off", 1); return; }
+            g_cfg.maxFps = v;
+        }
+        config_save();
+    }
+    if (g_cfg.maxFps > 0) consoleLogf(3, "max fps %d", g_cfg.maxFps);
+    else consoleLog("max fps unlimited", 3);
+}
+
+void cmdScale(int argc, char** argv) {
+    if (argc >= 2) {
+        float v = (float)atof(argv[1]);
+        if (v < 0.1f || v > 1.f) { consoleLog("scale is 0.1..1.0", 1); return; }
+        // adaptive ON: RENDER SCALE is the controller's ceiling; OFF: the
+        // manual multiplier is the whole scale
+        if (g_cfg.adaptiveRes) g_cfg.renderScale = v;
+        else                   g_cfg.resMultiplier = v;
+        config_save();
+    }
+    consoleLogf(3, "scale %.2f (%s %.2f%s)", g_appliedScale,
+                g_cfg.adaptiveRes ? "renderScale" : "resMultiplier",
+                g_cfg.adaptiveRes ? g_cfg.renderScale : g_cfg.resMultiplier,
+                g_cfg.adaptiveRes ? "  adaptive ON" : "");
+}
+
+// ---- system -----------------------------------------------------------------
+void cmdSave(int, char**) {
+    save_flush(g_world, collectState());
+    config_save();
+    consoleLog("world + config saved", 3);
+}
+
+void cmdScreenshot(int, char**) { takeScreenshot(); }
+
+void cmdQuit(int, char**) {
+    save_flush(g_world, collectState());
+    config_save();
+    g_running = false;
+    consoleLog("quitting...", 0);
+}
+
+void cmdReset(int, char**) {
+    g_needReset = true;
+    g_frozen = false;
+    g_accumSamples = 0;
+    g_menuAccum = 1;
+    consoleLog("accumulation reset", 3);
+}
+
+void cmdProbes(int argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "reset")) {
+        g_world.resetProbes();
+        consoleLog("light probes reset (they re-accumulate)", 3);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "info")) {
+        // one-shot readback of the LIVE device probe sums: total sample
+        // weight (is the cache re-accumulating?), how many probes have
+        // reached the trust threshold, and the mean cached radiance.
+        const int chunkCount = g_world.probesEnabled()
+            ? g_world.winChunksX * g_world.winChunksY * g_world.winChunksZ : 0;
+        size_t bytes = (size_t)chunkCount * PROBES_PER_CHUNK * sizeof(float4);
+        if (chunkCount <= 0 || bytes > ((size_t)1 << 29)) {
+            consoleLogf(1, "probeinfo: mirror %d chunks (%.0f MB) - out of budget or disabled",
+                        chunkCount, (double)bytes * 1e-6);
+            return;
+        }
+        std::vector<float4> buf((size_t)chunkCount * PROBES_PER_CHUNK);
+        rt_read_probes(buf.data(), chunkCount);
+        double wsum = 0, rsum = 0, gsum = 0, bsum = 0;
+        float wmax = 0;
+        long informed = 0, lit = 0;
+        for (const float4& p : buf) {
+            wsum += p.w;
+            if (p.w > wmax) wmax = p.w;
+            if (p.w >= 12.f) ++informed;
+            if (p.w > 0.f) {
+                rsum += p.x; gsum += p.y; bsum += p.z;
+                if (p.x + p.y + p.z > 0.01f) ++lit;
+            }
+        }
+        consoleLogf(0, "probes: %d chunks, weight sum %.0f (max %.0f, mean %.3f)",
+                    chunkCount, wsum, (double)wmax, wsum / fmax(1.0, (double)buf.size()));
+        consoleLogf(0, "probes: %ld/%d trusted (w>=12), %ld carry light, mean rgb %.4f %.4f %.4f",
+                    informed, (int)buf.size(), lit,
+                    rsum / fmax(1.0, wsum), gsum / fmax(1.0, wsum),
+                    bsum / fmax(1.0, wsum));
+        // the same lines on stderr: the command is a diagnostic, and the
+        // game's stderr log is where everything else reports too
+        fprintf(stderr, "probes: %d chunks weight %.0f max %.0f trusted %ld/%d lit %ld mean rgb %.4f %.4f %.4f\n",
+                chunkCount, wsum, (double)wmax, informed, (int)buf.size(), lit,
+                rsum / fmax(1.0, wsum), gsum / fmax(1.0, wsum),
+                bsum / fmax(1.0, wsum));
+        return;
+    }
+    consoleLogf(0, "%zu cached light probes (usage: probes reset|info)",
+                g_world.probeCacheSize());
+}
+
+void cmdBodies(int argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "clear")) {
+        size_t n = entityCount();
+        entitiesClear();
+        worldEdited();
+        consoleLogf(3, "cleared %d rigid bodies", (int)n);
+        return;
+    }
+    consoleLogf(0, "%d rigid bodies", (int)entityCount());
+    for (size_t i = 0; i < entityCount() && i < 16; ++i) {
+        const VoxelBody* b = entityGet(i);
+        consoleLogf(0, "  [%d] mass %.1f  at %.1f %.1f %.1f  v %.1f %.1f %.1f %s",
+                    (int)i, b->mass, b->px, b->py, b->pz,
+                    b->vel.x, b->vel.y, b->vel.z,
+                    b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"));
+    }
+}
+
+void cmdFluid(int, char**) {
+    consoleLogf(0, "fluid: %d cells, %d sources, %d ticks%s",
+                (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
+                (int)g_fluid.ticksDone(), g_fluid.active() ? "" : "  (idle)");
+}
+
+void cmdStats(int, char**) {
+    int64_t bx, by, bz;
+    gameAbsBlock(bx, by, bz);
+    consoleLogf(0, "scene '%s'  player %lld %lld %lld", save_current_scene(),
+                (long long)bx, (long long)by, (long long)bz);
+    consoleLogf(0, "world: %d chunks cached, %d sets touched, %d spheres, %d probes",
+                (int)g_world.cache().size(), (int)g_world.touchedSets.size(),
+                (int)g_world.spheres.size(), (int)g_world.probeCacheSize());
+    consoleLogf(0, "window: origin %lld %lld %lld, %d^3 chunks, pool %d slots",
+                (long long)g_world.winCX, (long long)g_world.winCY,
+                (long long)g_world.winCZ, g_world.winChunksX,
+                g_world.poolSlots());
+    consoleLogf(0, "lod %s  far grid %d^3  bands %d  radius %lld  ready %s",
+                g_world.lodEnabled() ? "on" : "off", g_world.farLOD().size,
+                g_world.farLOD().bandCount, (long long)g_world.farLOD().radius,
+                g_world.farLODReady() ? "yes" : "building");
+    consoleLogf(0, "sim: %d bodies, %d fluid cells (%d sources), %d/%d particles",
+                (int)entityCount(), (int)g_fluid.cellCount(),
+                (int)g_fluid.sourceCount(), g_particles.activeCount(),
+                ParticleSystem::MAX_PARTICLES);
+    int mins = (int)dayClockMinutes(g_dayTime) % (24 * 60);
+    int ph = (int)(g_playSeconds / 3600.0);
+    int pm = ((int)(g_playSeconds / 60.0)) % 60;
+    consoleLogf(0, "day %02d:%02d  play %dh%02dm  weather %s", mins / 60,
+                mins % 60, ph, pm, g_weather.name());
+}
+
+void cmdPerf(int, char**) {
+    consoleLogf(0, "frame %.1f ms (work %.1f)  res %dx%d  scale %.2f (adaptive %.2f%s)",
+                g_frameMs, g_frameWorkMs, rt_width(), rt_height(),
+                g_appliedScale, g_adaptiveScale,
+                g_cfg.adaptiveRes ? "" : ", controller off");
+    consoleLogf(0, "samples %u  accum cap %.0f  %s  budget %.1f ms",
+                g_accumSamples, (double)g_cfg.maxAccumFrames,
+                g_frozen ? "FROZEN" : "rendering", (double)adaptiveBudgetMs());
+    if (g_costModel.a >= 0.f)
+        consoleLogf(0, "cost model a %.1f + b %.1f*scale^2  host floor %.1f  -> %.1f ms at current scale",
+                    (double)g_costModel.a, (double)g_costModel.b,
+                    (double)g_costFloor, (double)g_costModel.at(g_appliedScale));
+    else
+        consoleLogf(0, "cost model: not learned yet (needs two settled sizes)");
+    consoleLogf(0, "backend %s  gpu mode %d  vsync %d  cap %d",
+                rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
+                rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                rt_gpu_mode(), g_cfg.vsync, g_cfg.maxFps);
+}
+
+// ---- registration -----------------------------------------------------------
+void reg(const char* name, const char* alias, const char* args,
+         const char* help, ConsoleCmdFn run, ConsoleArgFn complete = nullptr) {
+    consoleAddCommand(name, alias, args, help, run, complete);
+}
+
+void registerConsoleCommands() {
+    // player
+    reg("mv", "tp", "self <x> <y> <z>", "teleport (~ = relative)", cmdMv);
+    reg("pos", "where", "", "print the exact absolute block position", cmdPos);
+    reg("fly", nullptr, "[on|off|toggle]", "toggle flight", cmdFly, completeOnOff);
+    reg("look", nullptr, "<yaw> <pitch>", "set the view angles (degrees, 0 = north)", cmdLook);
+    reg("give", nullptr, "<material> [slot] [block|sphere]", "put a material in a hotbar slot", cmdGive, completeMat);
+    reg("slot", nullptr, "<1..9>", "select a hotbar slot", cmdSlot);
+    reg("clearslot", nullptr, "", "empty the selected slot", cmdClearSlotCmd);
+    reg("tool", nullptr, "[single|brush|define|next]", "select the edit tool", cmdTool, completeTool);
+    reg("brush", nullptr, "[free|shape]", "brush paint mode", cmdBrush, completeBrush);
+    reg("brushsize", nullptr, "<1..8>", "brush size", cmdBrushSize);
+    reg("define", nullptr, "[cursor|hand]", "define-tool mode", cmdDefine, completeDefine);
+    reg("size", nullptr, "[small|medium|large]", "block placement size", cmdSize, completeSize);
+    reg("radius", nullptr, "<0.125..2>", "sphere placement radius", cmdRadius);
+    // world editing
+    reg("set", nullptr, "<x> <y> <z> <material>", "set one absolute block", cmdSet, completeMat);
+    reg("setsmall", nullptr, "<sx> <sy> <sz> <material>", "set one absolute small block (1/8)", cmdSetSmall, completeMat);
+    reg("fill", nullptr, "<x1 y1 z1> <x2 y2 z2> <material>", "fill a box of blocks (cap 32^3)", cmdFill, completeMat);
+    reg("sphere", nullptr, "<x> <y> <z> <r> [material]", "place a decorative sphere", cmdSpherePlace, completeMat);
+    reg("spheres", nullptr, "[limit]", "list spheres, nearest first", cmdSpheres);
+    reg("delsphere", nullptr, "<index>", "remove a sphere", cmdDelSphere);
+    reg("water", nullptr, "<x> <y> <z>", "add a fluid source", cmdWater);
+    reg("dewater", nullptr, "<x> <y> <z>", "remove a fluid source", cmdDewater);
+    // selection
+    reg("sel", nullptr, "info|translate|rotate|mirror|scale|stamp|fill|clear", "selection transforms", cmdSel, completeSelSub);
+    // time & weather
+    reg("time", nullptr, "[set <v>] [speed <x>]", "query/set the world clock", cmdTime, completeTime);
+    reg("weather", nullptr, "[<name>|auto|list]", "pin or release the weather", cmdWeather, completeWeather);
+    // config (table-driven)
+    for (int i = 0; i < CFG_COUNT; ++i)
+        consoleAddCommand(CFGS[i].name, nullptr, CFGS[i].args, CFGS[i].help,
+                          cfgNumCmd, CFGS[i].kind == 2 ? completeOnOff : nullptr);
+    reg("tonemap", nullptr, "[reinhard|aces|agx]", "tonemap curve", cmdTonemap);
+    reg("clouds", nullptr, "[off|planar|volume]", "cloud rendering quality", cmdClouds);
+    reg("temporal", nullptr, "[classic|fast]", "temporal filtering strategy", cmdTemporal);
+    reg("preset", nullptr, "[low|medium|high|xhigh|max|ultra]", "render quality preset", cmdPreset);
+    reg("backend", nullptr, "[dda|optix|rt3]", "render backend (restarts)", cmdBackend, completeBackends);
+    reg("gpu", nullptr, "[0|1|dual]", "GPU strategy", cmdGpu);
+    reg("gpusplit", nullptr, "<0.05..0.95>", "dual-GPU frame split", cmdGpuSplit);
+    reg("lightcache", nullptr, "[on|off]", "stable-light probe cache", cmdLightCache, completeOnOff);
+    reg("maxfps", nullptr, "<10..1000|off>", "frame cap", cmdMaxFps);
+    reg("scale", nullptr, "<0.1..1>", "internal render scale", cmdScale);
+    // system
+    reg("save", nullptr, "", "flush the world + config now", cmdSave);
+    reg("screenshot", nullptr, "", "save the frame (like F2)", cmdScreenshot);
+    reg("stats", nullptr, "", "world / window / sim summary", cmdStats);
+    reg("perf", nullptr, "", "frame timing + cost model + adaptive state", cmdPerf);
+    reg("reset", nullptr, "", "restart the path-trace accumulation", cmdReset);
+    reg("probes", nullptr, "[reset|info]", "irradiance probe cache (+ live readback)", cmdProbes);
+    reg("bodies", nullptr, "[clear]", "rigid bodies (hand tool)", cmdBodies);
+    reg("fluid", nullptr, "", "fluid simulation status", cmdFluid);
+    reg("quit", "exit", "", "save and close the game", cmdQuit);
 }
 
 } // namespace
@@ -3174,8 +4579,8 @@ int VOXELRT_MAIN() {
 
     if (!createWindowGL()) return 1;
     const float startScale = g_cfg.adaptiveRes ? g_cfg.renderScale : g_cfg.resMultiplier;
-    int rw = (int)(WIN_W * startScale);
-    int rh = (int)(WIN_H * startScale);
+    int rw = (int)(g_winW * startScale);
+    int rh = (int)(g_winH * startScale);
     g_appliedScale = startScale;
     // ---- splash first, before any CUDA allocation
     // Everything below (device init, texture upload, the demo world) takes a
@@ -3212,11 +4617,12 @@ int VOXELRT_MAIN() {
     };
     {
         const double fadeT0 = nowSeconds();
+        g_splashActive = true;   // clicks/keys skip the card from here on
         for (;;) {
             const float t = (float)(nowSeconds() - fadeT0);
             splashClock(t, 0.f);
             processEvents();          // so a close click still works
-            if (t >= 0.85f) break;
+            if (t >= 0.85f || g_splashSkip) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
         }
     }
@@ -3236,9 +4642,10 @@ int VOXELRT_MAIN() {
     splashPump(0.f);
     tex_load_all();               // textures -> materials for the catalog
     splashPump(0.f);
-    uiInit(WIN_W, WIN_H);
+    uiInit(g_winW, g_winH);
     consoleInit();
-    mapInit(WIN_W, WIN_H);
+    registerConsoleCommands();   // the game's command set (see above)
+    mapInit(g_winW, g_winH);
     tex_upload_gpu();             // upload the texture table to every device
     splashPump(0.f);
 
@@ -3250,12 +4657,15 @@ int VOXELRT_MAIN() {
     titleIntroStart();
 
     // ---- the card's contract: at least SPLASH_MIN seconds on screen and a
-    // real dissolve out, however fast the device happened to start up
+    // real dissolve out, however fast the device happened to start up. A
+    // click (or any key) skips the remaining hold and fades at once.
     {
         constexpr double SPLASH_MIN = 4.0;      // minimum time on screen
-        constexpr double FADE_OUT   = 0.75;     // the dissolve itself
+        const bool skipped = g_splashSkip; // clicked earlier in the card's run
+        double fadeOut = skipped ? 0.40 : 0.75;       // the dissolve itself
+        g_splashSkip = false;
         const double t0 = nowSeconds();
-        while (nowSeconds() - splashT0 < SPLASH_MIN) {
+        while (!skipped && nowSeconds() - splashT0 < SPLASH_MIN && !g_splashSkip) {
             splashPump(0.f);
             std::this_thread::sleep_for(std::chrono::milliseconds(9));
             processEvents();
@@ -3263,13 +4673,14 @@ int VOXELRT_MAIN() {
         const double fadeStart = nowSeconds();
         (void)t0;
         for (;;) {
-            const double p = (nowSeconds() - fadeStart) / FADE_OUT;
+            const double p = (nowSeconds() - fadeStart) / fadeOut;
             if (p >= 1.0) { splashPump(1.f); break; }
             splashPump((float)p);
             std::this_thread::sleep_for(std::chrono::milliseconds(9));
             processEvents();
         }
     }
+    g_splashActive = false;
     if (splashFrames > 0) {
         const double avg = splashBusyMs / (double)splashFrames;
         fprintf(stderr, "splash: %d card frames, %.1f ms of draw each\n",
@@ -3323,7 +4734,7 @@ int VOXELRT_MAIN() {
 
     auto tPrev = std::chrono::steady_clock::now();
     double fpsAccum = 0, saveAccum = 0;
-    int fpsCount = 0, fpsShown = 0;
+    int fpsCount = 0;
 
     int smokeFrames=0;const char* smoke=std::getenv("VOXELRT_SMOKE_FRAMES");
     const int smokeLimit=smoke?std::max(1,atoi(smoke)):0;
@@ -3390,7 +4801,7 @@ int VOXELRT_MAIN() {
         g_frameMs = frameDt * 1000.f;
         dt = (smokeLimit||gameFrameLimit)?1.f/60.f:fminf(dt,0.033f);
         fpsAccum += frameDt; fpsCount++;
-        if (fpsAccum >= 0.5) { fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
+        if (fpsAccum >= 0.5) { g_fpsShown = (int)(fpsCount / fpsAccum); fpsAccum = 0; fpsCount = 0; }
         // smoke runs report the real frame time so the measurements are not
         // distorted by the forced simulation step
         if (smokeLimit || gameFrameLimit) {
@@ -3465,10 +4876,23 @@ int VOXELRT_MAIN() {
         const float wantScale = g_cfg.adaptiveRes
                                     ? g_cfg.renderScale * g_adaptiveScale
                                     : g_cfg.resMultiplier;
-        if (fabsf(wantScale - g_appliedScale) > 1e-4f) {
+        // A window resize (F11 fullscreen) retargets the tracer as well: the
+        // internal resolution is always window * scale, so the camera aspect
+        // stays exact and the HUD keeps its proportions.
+        const bool resized = g_windowResized;
+        g_windowResized = false;
+        if (resized) {
+            glViewport(0, 0, g_winW, g_winH);
+            // keep the captured pointer on the new centre, otherwise the
+            // first frame after going fullscreen sees a large phantom delta
+            if (g_grabbed && !std::getenv("VOXELRT_HIDDEN_WINDOW"))
+                XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0,
+                             g_winW / 2, g_winH / 2);
+        }
+        if (resized || fabsf(wantScale - g_appliedScale) > 1e-4f) {
             g_appliedScale = wantScale;
-            int nrw = (int)(WIN_W * g_appliedScale);
-            int nrh = (int)(WIN_H * g_appliedScale);
+            int nrw = (int)(g_winW * g_appliedScale);
+            int nrh = (int)(g_winH * g_appliedScale);
             if (nrw > 64 && nrh > 64 && (nrw != rt_width() || nrh != rt_height())) {
                 rt_resize(nrw, nrh);
                 ensureTexture(nrw, nrh);
@@ -3580,6 +5004,7 @@ int VOXELRT_MAIN() {
                     }
                     consoleTextKey(XK_Return, nullptr);
                     consoleSetOpen(false);
+                    consoleDumpLogStderr();  // headless runs read the feedback
                     int64_t abx, aby, abz;
                     gameAbsBlock(abx, aby, abz);
                     fprintf(stderr, "smoke: player now at %lld %lld %lld\n",
@@ -3593,6 +5018,17 @@ int VOXELRT_MAIN() {
         if (!smokeMapDone && !g_loading) {
             smokeMapDone = true;
             if (std::getenv("VOXELRT_SMOKE_MAP")) mapSetFullscreen(true);
+            // headless screenshots for the F1 / Shift+F3 overlay states
+            if (std::getenv("VOXELRT_SMOKE_UI_HIDDEN")) {
+                g_uiHidden = true;
+                snprintf(g_uiToast, sizeof(g_uiToast),
+                         "UI hidden  -  press F1 to show it again");
+                g_uiToastT = 2.2f;
+            }
+            if (std::getenv("VOXELRT_SMOKE_DEBUG_ALL")) {
+                g_showHud = g_dbgFrame = g_dbgWorld = g_dbgSim = true;
+                if (!mapMinimapEnabled()) mapToggleMinimap();
+            }
         }
 
         // A fullscreen overlay (pause / options) stops the world: the camera
@@ -3934,26 +5370,36 @@ int VOXELRT_MAIN() {
         blitFrame(scenePixels);
         blitSceneDepth(sceneDepth, displayedSerial);
         drawParticles(cam);
+        // F1 hides every gameplay overlay: crosshair, outlines, previews,
+        // tool overlay, HUD, hotbar, minimap. Menus (pause / options /
+        // catalog) and the console stay - they are surfaces the player
+        // explicitly opened, and hiding them would strand the input.
+        const bool hideUi = g_uiHidden && !uiAnyOverlayOpen() &&
+                            !mapFullscreenOpen();
+        g_gameUiHidden = hideUi;   // the hotbar/alt column (ui_game.cpp)
         if (!suspended) {
             Pick pk;
-            if (worldRaycast(g_world, eye, cfwd, PICK_DIST, pk)) {
+            if (!hideUi && worldRaycast(g_world, eye, cfwd, PICK_DIST, pk)) {
                 drawVoxelOutline(cam, pk);
                 drawPlacementPreview(cam, pk);
             }
-            drawToolOverlay(cam);
-            drawCrosshair();
+            if (!hideUi) drawToolOverlay(cam);
+            if (!hideUi) drawCrosshair();
         }
-        drawToolHud();
-        if (g_showHud) drawHud(fpsShown);
+        if (!hideUi) drawToolHud();
+        if (g_showHud) drawHud(g_fpsShown);
+        if (g_dbgFrame || g_dbgWorld || g_dbgSim) drawDebugPanels();
         uiDraw();
         // the maps + the console draw over the game HUD (each sets up its
         // own ortho space and no-ops when closed); they must not smear over
         // the pause/options menus, which uiDraw just painted
         if (!uiPauseOpen() && !uiOptionsOpen()) {
-            mapDrawMinimap();
+            if (!hideUi) mapDrawMinimap();
             mapDrawFullscreen();
             consoleDraw();
+            if (g_uiToastT > 0.f) drawUiToast();
         }
+        g_uiToastT = fmaxf(0.f, g_uiToastT - frameDt);
         if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();
         else if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
         glXSwapBuffers(g_dpy,g_win);
