@@ -56,7 +56,7 @@ static void titleSceneVeil(float dim) {
     rect(0.f, 0.f, (float)g_winW, (float)g_winH, 0.055f, 0.060f, 0.075f, dim);
 }
 
-static void drawTitleSequence() {
+static void drawTitleSequence(float mul) {
     const TitleIntroLayout L = titleIntroLayout();
 
     // ---- the four words, one per line, with their first letters highlighted
@@ -69,7 +69,7 @@ static void drawTitleSequence() {
 
         // the tail of the word (everything after the first letter)
         if (word[1]) {
-            setCol(0.58f, 0.61f, 0.68f, wa);
+            setCol(0.58f, 0.61f, 0.68f, wa * mul);
             drawText(L.wordX[i] + (float)LP_ADV[g0] * s, L.wordY[i], s, word + 1);
         }
     }
@@ -90,7 +90,7 @@ static void drawTitleSequence() {
                     const float d = (float)r * 2.f * s;
                     drawTextCenteredF(L.letterCx[i] + cosf(ang) * d,
                                       L.letterCy[i] + sinf(ang) * d, s, buf,
-                                      0.30f, 0.86f, 0.72f, 0.09f * glow * a);
+                                      0.30f, 0.86f, 0.72f, 0.09f * glow * a * mul);
                 }
             }
         }
@@ -101,14 +101,14 @@ static void drawTitleSequence() {
                           mixf(0.74f, 0.62f, mixf(0.80f, 0.98f, mix)),
                           mixf(0.76f, 0.95f, mixf(0.86f, 1.00f, mix)),
                           mixf(0.82f, 0.88f, mixf(0.90f, 0.92f, mix)),
-                          a);
+                          a * mul);
     }
 
     // ---- the merged mark
     if (L.markAlpha > 0.002f) {
         const float s = L.markScale;
         drawTextCenteredF(L.markCx, L.markCy, s, MENU_TITLE,
-                          0.96f, 0.97f, 0.99f, L.markAlpha);
+                          0.96f, 0.97f, 0.99f, L.markAlpha * mul);
         // a fading halo while it is still gathering, so the landing reads
         if (L.markPop > 0.004f) {
             for (int k = 0; k < 8; ++k) {
@@ -116,7 +116,7 @@ static void drawTitleSequence() {
                 drawTextCenteredF(L.markCx + cosf(ang) * 3.f * L.markPop,
                                   L.markCy + sinf(ang) * 3.f * L.markPop,
                                   s, MENU_TITLE, 0.72f, 0.95f, 0.92f,
-                                  0.10f * L.markPop * L.markAlpha);
+                                  0.10f * L.markPop * L.markAlpha * mul);
             }
         }
     }
@@ -131,7 +131,7 @@ static void drawTitleSequence() {
 // their slot, so every neighbour overlapped by a pixel and the overlap was
 // blended twice - a dark seam ran down every slat boundary and the moving
 // shadow behind the title was cut into strips.
-static void drawBlinds(float progress) {
+static void drawBlinds(float progress, float mul) {
     if (progress <= 0.001f || progress >= 0.999f) return;
     const int N = 14;                                 // slats across
     const float w = (float)g_winW / (float)N;
@@ -139,7 +139,7 @@ static void drawBlinds(float progress) {
     for (int i = 0; i < N; ++i) {
         const float front = (float)i / (float)N * 0.55f;  // stagger
         const float p = clamp01((progress - front) / 0.45f);
-        const float a = (1.f - p) * env * 0.96f;
+        const float a = (1.f - p) * env * 0.96f * mul;
         if (a <= 0.003f) continue;
         // exact edges: the slat ends where the next one starts
         rect((float)i * w, 0.f, w, (float)g_winH, 0.f, 0.f, 0.f, a);
@@ -161,6 +161,38 @@ static void menuScrim(float alpha) {
     scrimGradient(0.f, 0.f, w, (float)g_winH, alpha);
 }
 
+// The resting main menu (after the intro, or under a skip cross-fade).
+// This has to be the intro's final frame exactly: the same veil and the same
+// scrim. The old code swapped to a flat menuScrimLight() here, which made the
+// hand-over pop.
+static void drawRestingMenu(float alpha) {
+    if (alpha <= 0.002f) return;
+    titleSceneVeil(0.13f * alpha);
+    menuScrim(alpha);
+    setCol(1.f, 1.f, 1.f, alpha);
+    drawText((float)pauseBtnX(),
+             pauseBtnY(0) + PBTN_GAP + 60.f - LP_EM * 2.f,
+             menuTitleScale(), MENU_TITLE);
+    setCol(0.75f, 0.75f, 0.80f, alpha);
+    drawText((float)pauseBtnX(),
+             pauseBtnY(0) + PBTN_GAP + 24.f - LP_EM * 0.5f, 1.0f,
+             "infinite voxel path tracing");
+    const char* labels[4] = { "Continue", "Scenes", "Options", "Quit" };
+    for (int i = 0; i < 4; ++i) {
+        const float* tint = (i == 0) ? GLASS_TEAL : GLASS_CLEAR;
+        const float a = alpha * staggerAlpha(i);
+        if (i == 0 && !g_lastScene[0])
+            glassButtonDisabled((float)pauseBtnX(), (float)pauseBtnY(i),
+                                PBTN_W, PBTN_H, labels[i], 1.5f, a);
+        else
+            glassButton((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W,
+                        PBTN_H, labels[i], g_mx, g_my, tint, 1.5f, a);
+    }
+    setCol(0.55f, 0.55f, 0.60f, alpha);
+    drawText((float)pauseBtnX(), 40.f, 1.0f,
+             "WASD move   double-tap Space fly   E items   F3 HUD");
+}
+
 } // namespace
 
 // ---- main menu (left-docked column, glass buttons)
@@ -171,8 +203,18 @@ void uiMainDraw() {
     titleFeedMetrics();
     if (titleIntroRunning()) {
         const TitleIntroLayout L = titleIntroLayout();
-        titleSceneVeil(L.dim);
-        drawTitleSequence();
+        // Click-to-skip dissolves the frozen intro frame into the resting
+        // menu instead of cutting to it: the menu is drawn first (under the
+        // veil) and every title element is faded by `keep`.
+        const float skip = titleIntroSkipFade();
+        const float keep = 1.f - skip;
+        if (skip > 0.f) drawRestingMenu(skip);
+        titleSceneVeil(L.dim * keep);
+        drawTitleSequence(keep);
+        if (skip > 0.f) {           // the menu underneath already has chrome
+            drawBlinds(L.blinds, keep);
+            return;
+        }
         const float chrome = L.chrome;
         if (chrome <= 0.002f) return; // not yet: no menu chrome at all
 
@@ -202,38 +244,12 @@ void uiMainDraw() {
                  "WASD move   double-tap Space fly   E items   F3 HUD");
         // the louver wipe runs last, on top of the settled menu, so the hand
         // -over is a wipe and not a cut
-        drawBlinds(L.blinds);
+        drawBlinds(L.blinds, 1.f);
         return;
     }
 
-    // ---- resting main menu (after the intro, or after coming back).
-    // This has to be the intro's final frame exactly: the same veil and the
-    // same scrim. The old code swapped to a flat menuScrimLight() here,
-    // which made the hand-over pop.
-    titleSceneVeil(0.13f);
-    menuScrim(1.f);
-    setCol(1.f, 1.f, 1.f, 1.f);
-    drawText((float)pauseBtnX(),
-             pauseBtnY(0) + PBTN_GAP + 60.f - LP_EM * 2.f,
-             menuTitleScale(), MENU_TITLE);
-    setCol(0.75f, 0.75f, 0.80f, 1.f);
-    drawText((float)pauseBtnX(),
-             pauseBtnY(0) + PBTN_GAP + 24.f - LP_EM * 0.5f, 1.0f,
-             "infinite voxel path tracing");
-    const char* labels[4] = { "Continue", "Scenes", "Options", "Quit" };
-    for (int i = 0; i < 4; ++i) {
-        const float* tint = (i == 0) ? GLASS_TEAL : GLASS_CLEAR;
-        const float a = staggerAlpha(i);
-        if (i == 0 && !g_lastScene[0])
-            glassButtonDisabled((float)pauseBtnX(), (float)pauseBtnY(i),
-                                PBTN_W, PBTN_H, labels[i], 1.5f, a);
-        else
-            glassButton((float)pauseBtnX(), (float)pauseBtnY(i), PBTN_W,
-                        PBTN_H, labels[i], g_mx, g_my, tint, 1.5f, a);
-    }
-    setCol(0.55f, 0.55f, 0.60f, 1.f);
-    drawText((float)pauseBtnX(), 40.f, 1.0f,
-             "WASD move   double-tap Space fly   E items   F3 HUD");
+    // ---- resting main menu (after the intro, or after coming back)
+    drawRestingMenu(1.f);
 }
 
 void uiMainClick(int x, int y) {

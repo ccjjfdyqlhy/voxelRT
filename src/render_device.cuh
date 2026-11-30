@@ -1151,9 +1151,14 @@ __device__ inline float4* probeOwner(const WorldGPU& w, float3 pos) {
 // adjacent air block cleanly. Nodes without samples (open sky above a
 // surface, solid blocks, outside the window) are skipped and the tent
 // weights renormalised over the informed ones; the cache is trusted once
-// 75% of the interpolation weight is informed. The stored value is the mean
-// downstream radiance of fresh paths attributed to the probe -- sky tails
-// and multi-bounce light included -- so terminating on it is unbiased.
+// 75% of the interpolation weight is informed. Informed means the node has
+// kProbeReadyWeight samples: a single-sample estimate is pure noise, and
+// trusting it right after a reset (daylight change, emissive edit) would
+// terminate 15/16 of the paths on that noise and starve the very
+// accumulation that is supposed to rebuild the cache.
+// The stored value is the mean downstream radiance of fresh paths attributed
+// to the probe -- sky tails and multi-bounce light included -- so
+// terminating on it is unbiased.
 __device__ inline bool probeGI(const WorldGPU& w, float3 pos, float3& out) {
     if (!w.probes) return false;
     float3 g = pos - f3(0.5f, 0.5f, 0.5f);   // node centres at +0.5
@@ -1167,7 +1172,7 @@ __device__ inline bool probeGI(const WorldGPU& w, float3 pos, float3& out) {
         const float4* p = probeNode(w, bx + ix, by + iy, bz + iz);
         if (!p) continue;
         float4 pr = *p;
-        if (pr.w > 0.f) {
+        if (pr.w >= kProbeReadyWeight) {
             informed += wt;
             acc = acc + f3(pr.x, pr.y, pr.z) * (wt / pr.w);
         }

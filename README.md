@@ -390,6 +390,7 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 | `V` (hold) | Zoom (telescope); wheel adjusts zoom depth |
 | `Shift` + wheel | Sphere radius when a sphere is held; block placement size (large 1.0 / medium 0.5 / small 0.125) when a block is held |
 | `F3` | Toggle the info HUD (absolute coordinates, FPS, day time, play time) |
+| `F11` | Toggle fullscreen (the render target follows the window size) |
 | `T` or `/` | Command console (`help`, `mv self X Y Z` to teleport, `~` = relative) |
 | `Enter` | Toggle the fullscreen map (wheel zooms, WASD/drag pans, `R` recenters) |
 | `M` | Toggle the corner minimap (north-up, live heading arrow) |

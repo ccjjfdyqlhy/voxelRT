@@ -414,7 +414,9 @@ void uiGameMouseUp(int x, int y) {
 void uiGameDraw() {
     // The hotbar. The selection frame slides from slot to slot instead of
     // jumping, and the item of the selected slot pops when the selection
-    // changes.
+    // changes. F1 hides it (main.cpp sets g_gameUiHidden); the catalog
+    // below still draws so an open catalog is never blanked out.
+    if (!g_gameUiHidden || uiGameCatalogOpen())
     for (int i = 0; i < 9; ++i) {
         int x, y; slotRect(i, x, y);
         rect((float)x, (float)y, slotPx(), slotPx(), 0.02f, 0.02f, 0.03f, 0.55f);
@@ -430,7 +432,7 @@ void uiGameDraw() {
         }
     }
     // the sliding selection frame
-    {
+    if (!g_gameUiHidden || uiGameCatalogOpen()) {
         const float fx = (float)lroundf(g_hotSelX);
         const float fy = (float)lroundf(g_hotSelY);
         borderRect(fx, fy, slotPx(), slotPx(), 3.f, 1.f, 1.f, 1.f, 0.95f);
@@ -442,7 +444,7 @@ void uiGameDraw() {
     // ---- the Alt column: the four inventory cells above the selected slot
     // lift out of it, staggered from the bottom; the cursor rides the wheel
     // and releasing Alt swaps the cell under it with the hotbar slot
-    if (g_invAnim > 0.002f) {
+    if (g_invAnim > 0.002f && !g_gameUiHidden) {
         int colX, colY;
         slotRect(g_sel, colX, colY);
         for (int k = 0; k < 4; ++k) {

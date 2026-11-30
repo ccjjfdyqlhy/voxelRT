@@ -1,6 +1,7 @@
-// The in-game command console (see console.h). This file owns the state,
-// the key handling, the parsing and the drawing; the actual game actions
-// live in main.cpp behind the gameAbsBlock / gameTeleportAbs hooks.
+// The in-game command console (see console.h). This file owns the engine:
+// state, key handling, parsing, completion, scrolling and drawing. The
+// command REGISTRY is filled by the game (main.cpp registers its handlers at
+// startup); only help and clear are built in here.
 
 #include "console.h"
 #include "ui_engine.h"        // g_winW/g_winH, g_uiTick/g_dt, rect/drawText/setCol
@@ -11,6 +12,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <cstdarg>
+#include <vector>
 
 namespace {
 
@@ -22,7 +25,7 @@ int     g_caret = 0;          // insertion index (0..g_len)
 bool    g_open = false;
 
 // ------------------------------------------------------------ history
-constexpr int HIST_CAP = 32;
+constexpr int HIST_CAP = 64;
 char    g_hist[HIST_CAP][IN_CAP + 1];
 int     g_histCount = 0;
 int     g_histView = -1;      // -1 = the live input (not walking history)
@@ -30,11 +33,13 @@ char    g_draft[IN_CAP + 1];  // the input as it was when Up was first pressed
 int     g_draftLen = 0;
 
 // ------------------------------------------------------------ log
-constexpr int LOG_CAP = 96;
-struct LogLine { char s[168]; unsigned char kind; };
+constexpr int LOG_CAP = 160;
+constexpr int LOG_LINE = 200;
+struct LogLine { char s[LOG_LINE]; unsigned char kind; };
 LogLine g_log[LOG_CAP];
 int     g_logCount = 0;       // lines in the ring (<= LOG_CAP)
 int     g_logNext = 0;        // next write index
+int     g_logScroll = 0;      // newest lines hidden (0 = stick to the bottom)
 
 // open animation: 0 = closed, eases to 1 while open
 float   g_anim = 0.f;
@@ -51,6 +56,27 @@ void logPush(const char* s, int kind) {
     l.kind = (unsigned char)kind;
     g_logNext = (g_logNext + 1) % LOG_CAP;
     if (g_logCount < LOG_CAP) ++g_logCount;
+    // a new line only matters when the view sticks to the newest; a scrolled
+    // -back log keeps its position (the content under it stays stable)
+}
+
+// ------------------------------------------------------------ registry
+struct Cmd {
+    char name[24];
+    char alias[24];        // empty = none
+    char args[48];
+    char help[96];
+    ConsoleCmdFn run;
+    ConsoleArgFn completeArgs;
+};
+std::vector<Cmd> g_cmds;
+
+int findCmd(const char* word) {
+    for (int i = 0; i < (int)g_cmds.size(); ++i)
+        if (!strcmp(g_cmds[i].name, word) ||
+            (g_cmds[i].alias[0] && !strcmp(g_cmds[i].alias, word)))
+            return i;
+    return -1;
 }
 
 void historyPush(const char* line) {
@@ -82,11 +108,196 @@ int tokenize(char* line, char** argv, int maxArgv) {
     return argc;
 }
 
+// ------------------------------------------------------------ built-ins
+
+void cmdHelp(int argc, char** argv) {
+    if (argc >= 2) {
+        int idx = findCmd(argv[1]);
+        if (idx < 0) {
+            char buf[LOG_LINE];
+            snprintf(buf, sizeof(buf), "help: no such command: %s", argv[1]);
+            logPush(buf, 1);
+            return;
+        }
+        const Cmd& c = g_cmds[(size_t)idx];
+        char buf[LOG_LINE];
+        if (c.alias[0])
+            snprintf(buf, sizeof(buf), "%s (%s) %s", c.name, c.alias,
+                     c.args);
+        else
+            snprintf(buf, sizeof(buf), "%s %s", c.name, c.args);
+        logPush(buf, 3);
+        logPush(c.help, 0);
+        return;
+    }
+    char buf[LOG_LINE];
+    snprintf(buf, sizeof(buf), "commands (%d):", (int)g_cmds.size());
+    logPush(buf, 0);
+    for (int i = 0; i < (int)g_cmds.size(); ++i) {
+        const Cmd& c = g_cmds[(size_t)i];
+        if (c.alias[0])
+            snprintf(buf, sizeof(buf), "  %s (%s) %s - %s",
+                     c.name, c.alias, c.args, c.help);
+        else
+            snprintf(buf, sizeof(buf), "  %s %s - %s",
+                     c.name, c.args, c.help);
+        logPush(buf, 0);
+    }
+}
+
+void cmdClear(int argc, char** argv) {
+    (void)argc; (void)argv;
+    g_logCount = 0;
+    g_logNext = 0;
+    g_logScroll = 0;
+}
+
+void cmdEcho(int argc, char** argv) {
+    // reconstructed with single spaces (the tokenizer's spacing is lost)
+    char buf[LOG_LINE];
+    size_t used = 0;
+    for (int i = 1; i < argc && used < sizeof(buf) - 2; ++i)
+        used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s",
+                                 i > 1 ? " " : "", argv[i]);
+    logPush(buf, 0);
+}
+
+// ------------------------------------------------------------ execution
+void execute(char* line) {
+    logPush(line, 2);
+    while (*line == '/') ++line;   // tolerate a leading slash
+    char* argv[16];
+    int argc = tokenize(line, argv, 16);
+    if (argc == 0) return;
+    int idx = findCmd(argv[0]);
+    if (idx >= 0) {
+        g_logScroll = 0;           // executed: back to the newest
+        g_cmds[(size_t)idx].run(argc, argv);
+        return;
+    }
+    char buf[LOG_LINE];
+    snprintf(buf, sizeof(buf), "unknown command: %s (try help)", argv[0]);
+    logPush(buf, 1);
+}
+
+// The hint line: what the input is about to run. One command word ->
+// its usage (+help, truncated); a prefix -> the matching command names.
+void hintForInput(char* out, size_t n) {
+    out[0] = 0;
+    // the first word of the input (up to the first space or the caret)
+    char word[24];
+    int wlen = 0;
+    for (int i = 0; i < g_len && g_in[i] != ' ' && g_in[i] != '\t' &&
+                     wlen < (int)sizeof(word) - 1; ++i)
+        word[wlen++] = g_in[i];
+    word[wlen] = 0;
+    if (wlen == 0) return;
+    if (wlen > 0 && (strchr(g_in, ' ') || strchr(g_in, '\t'))) {
+        // arguments are being typed: show the matched command's usage
+        int idx = findCmd(word);
+        if (idx < 0) return;
+        const Cmd& c = g_cmds[(size_t)idx];
+        snprintf(out, n, "%s%s%s - %s", c.name,
+                 c.alias[0] ? " (" : "", c.alias[0] ? c.alias : "",
+                 c.help);
+        return;
+    }
+    // still typing the command word: prefix matches
+    const char* match[12];
+    int nm = 0;
+    for (int i = 0; i < (int)g_cmds.size() && nm < 12; ++i) {
+        if (!strncmp(g_cmds[(size_t)i].name, word, (size_t)wlen))
+            match[nm++] = g_cmds[(size_t)i].name;
+        else if (g_cmds[(size_t)i].alias[0] &&
+                 !strncmp(g_cmds[(size_t)i].alias, word, (size_t)wlen))
+            match[nm++] = g_cmds[(size_t)i].alias;
+    }
+    if (nm == 0 || nm > 8) return;   // no hint for nothing or for everything
+    size_t used = 0;
+    for (int i = 0; i < nm && used < n - 2; ++i)
+        used += (size_t)snprintf(out + used, n - used, "%s%s",
+                                 i ? "  " : "", match[i]);
+}
+
+// ------------------------------------------------------------ completion
+// Tab completes the token the caret sits in: the first word completes from
+// the command registry, later tokens from the matched command's argument
+// completer.
+void tabComplete() {
+    if (g_caret == 0) return;
+    // the word under the caret
+    int start = 0;
+    for (int i = 0; i < g_caret; ++i)
+        if (g_in[i] == ' ' || g_in[i] == '\t') start = i + 1;
+    const bool firstWord = (start == 0);
+    char word[IN_CAP + 1];
+    int wlen = g_caret - start;
+    memcpy(word, g_in + start, (size_t)wlen);
+    word[wlen] = 0;
+
+    const char* match[16];
+    int n = 0;
+    if (firstWord) {
+        for (int i = 0; i < (int)g_cmds.size() && n < 16; ++i) {
+            if (!strncmp(g_cmds[(size_t)i].name, word, (size_t)wlen))
+                match[n++] = g_cmds[(size_t)i].name;
+            if (g_cmds[(size_t)i].alias[0] &&
+                !strncmp(g_cmds[(size_t)i].alias, word, (size_t)wlen) && n < 16)
+                match[n++] = g_cmds[(size_t)i].alias;
+        }
+    } else {
+        // arguments: the COMMAND word (the input's first token) decides who
+        // completes, whatever token sits before the one being completed
+        char cmd[24];
+        int clen = 0;
+        for (int i = 0; i < g_len && g_in[i] != ' ' && g_in[i] != '\t' &&
+                         clen < (int)sizeof(cmd) - 1; ++i)
+            cmd[clen++] = g_in[i];
+        cmd[clen] = 0;
+        int idx = findCmd(cmd);
+        if (idx < 0 || !g_cmds[(size_t)idx].completeArgs) return;
+        n = g_cmds[(size_t)idx].completeArgs(word, match, 16);
+    }
+    if (n == 0) return;
+    if (n == 1) {
+        int repl = (int)strlen(match[0]);
+        if (start + repl >= IN_CAP) return;
+        for (int i = 0; i < repl; ++i) g_in[start + i] = match[0][i];
+        g_len = start + repl;
+        g_in[g_len++] = ' ';
+        g_in[g_len] = 0;
+        g_caret = g_len;
+        return;
+    }
+    // several: extend by the common prefix, then list the candidates
+    int common = (int)strlen(match[0]);
+    for (int i = 1; i < n; ++i) {
+        int c = 0;
+        while (c < common && match[i][c] == match[0][c]) ++c;
+        common = c;
+    }
+    if (common > wlen) {
+        if (start + common > IN_CAP) common = IN_CAP - start;
+        for (int i = wlen; i < common; ++i) g_in[start + i] = match[0][i];
+        g_len = g_caret = start + common;
+        g_in[g_len] = 0;
+    }
+    char buf[LOG_LINE] = "";
+    size_t used = 0;
+    for (int i = 0; i < n && used < sizeof(buf) - 2; ++i)
+        used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s",
+                                 i ? "  " : "", match[i]);
+    logPush(buf, 0);
+}
+
+} // namespace
+
+// One coordinate: exported for the game's own commands (main.cpp).
 // One coordinate: [~][+-]digits[.digits]. `~` makes it relative to the
 // player's current BLOCK (the sub-block fraction is not part of the base).
 // Splits the result into an integer block (int64, exact) and a fraction in
 // [0,1) so a teleport keeps arbitrary-precision coordinates all the way.
-bool parseCoord(const char* tok, int64_t cur, int64_t& outB, double& outF) {
+bool consoleParseCoord(const char* tok, int64_t cur, int64_t& outB, double& outF) {
     const char* p = tok;
     bool rel = *p == '~';
     if (rel) ++p;
@@ -117,158 +328,34 @@ bool parseCoord(const char* tok, int64_t cur, int64_t& outB, double& outF) {
     return true;
 }
 
-// ------------------------------------------------------------ commands
-void cmdHelp(int argc, char** argv);
 
-void cmdPos(int argc, char** argv) {
-    (void)argc; (void)argv;
-    int64_t bx, by, bz;
-    gameAbsBlock(bx, by, bz);
-    char buf[168];
-    snprintf(buf, sizeof(buf), "position %lld %lld %lld   chunk %lld %lld %lld",
-             (long long)bx, (long long)by, (long long)bz,
-             (long long)floorDivI64(bx, CHUNK),
-             (long long)floorDivI64(by, CHUNK),
-             (long long)floorDivI64(bz, CHUNK));
-    logPush(buf, 0);
-}
-
-void cmdClear(int argc, char** argv) {
-    (void)argc; (void)argv;
-    g_logCount = 0;
-    g_logNext = 0;
-}
-
-void cmdMv(int argc, char** argv) {
-    // mv self X Y Z  |  mv X Y Z  (self is the only target for now)
-    char** a = argv + 1;
-    int n = argc - 1;
-    if (n >= 1 && (!strcmp(a[0], "self") || !strcmp(a[0], "player"))) {
-        ++a; --n;
-    }
-    if (n != 3) {
-        logPush("usage: mv self <x> <y> <z>   (~ = relative, e.g. ~ ~10 ~)", 1);
-        return;
-    }
-    int64_t cbx, cby, cbz;
-    gameAbsBlock(cbx, cby, cbz);
-    int64_t bx, by, bz;
-    double fx, fy, fz;
-    if (!parseCoord(a[0], cbx, bx, fx) || !parseCoord(a[1], cby, by, fy) ||
-        !parseCoord(a[2], cbz, bz, fz)) {
-        logPush("mv: bad coordinate (expected 128, -3.5, ~, ~10, ~-4.5)", 1);
-        return;
-    }
-    if (gameTeleportAbs(bx, by, bz, fx, fy, fz)) {
-        auto blk = [](char* o, size_t n, int64_t b, double f) {
-            if (f > 1e-9) snprintf(o, n, "%lld%+.2f", (long long)b, f);
-            else          snprintf(o, n, "%lld", (long long)b);
-        };
-        char xs[40], ys[40], zs[40], buf[168];
-        blk(xs, sizeof(xs), bx, fx);
-        blk(ys, sizeof(ys), by, fy);
-        blk(zs, sizeof(zs), bz, fz);
-        snprintf(buf, sizeof(buf), "moved to %s %s %s", xs, ys, zs);
-        logPush(buf, 0);
-    }
-}
-
-struct Cmd {
-    const char* name;
-    const char* alias;     // or nullptr
-    const char* args;
-    const char* help;
-    void (*run)(int, char**);
-};
-const Cmd CMDS[] = {
-    { "help",  "?",     "",                 "list the commands",              cmdHelp },
-    { "mv",    "tp",    "self <x> <y> <z>", "teleport (self is optional; ~ = relative)", cmdMv },
-    { "pos",   nullptr, "",                 "print the exact absolute block position", cmdPos },
-    { "clear", nullptr, "",                 "clear the console log",          cmdClear },
-};
-constexpr int CMD_COUNT = (int)(sizeof(CMDS) / sizeof(CMDS[0]));
-
-void cmdHelp(int argc, char** argv) {
-    (void)argc; (void)argv;
-    logPush("commands:", 0);
-    for (int i = 0; i < CMD_COUNT; ++i) {
-        char buf[168];
-        if (CMDS[i].alias)
-            snprintf(buf, sizeof(buf), "  %s (%s) %s - %s",
-                     CMDS[i].name, CMDS[i].alias, CMDS[i].args, CMDS[i].help);
-        else
-            snprintf(buf, sizeof(buf), "  %s %s - %s",
-                     CMDS[i].name, CMDS[i].args, CMDS[i].help);
-        logPush(buf, 0);
-    }
-}
-
-void execute(char* line) {
-    logPush(line, 2);
-    while (*line == '/') ++line;   // tolerate a leading slash
-    char* argv[8];
-    int argc = tokenize(line, argv, 8);
-    if (argc == 0) return;
-    for (int i = 0; i < CMD_COUNT; ++i)
-        if (!strcmp(argv[0], CMDS[i].name) ||
-            (CMDS[i].alias && !strcmp(argv[0], CMDS[i].alias))) {
-            CMDS[i].run(argc, argv);
+// ---------------------------------------------------------------- public
+void consoleAddCommand(const char* name, const char* alias, const char* args,
+                       const char* help, ConsoleCmdFn run,
+                       ConsoleArgFn completeArgs) {
+    Cmd c{};
+    snprintf(c.name, sizeof(c.name), "%s", name);
+    snprintf(c.alias, sizeof(c.alias), "%s", alias ? alias : "");
+    snprintf(c.args, sizeof(c.args), "%s", args ? args : "");
+    snprintf(c.help, sizeof(c.help), "%s", help ? help : "");
+    c.run = run;
+    c.completeArgs = completeArgs;
+    for (int i = 0; i < (int)g_cmds.size(); ++i)
+        if (!strcmp(g_cmds[(size_t)i].name, c.name)) {
+            g_cmds[(size_t)i] = c;     // replace an existing registration
             return;
         }
-    char buf[168];
-    snprintf(buf, sizeof(buf), "unknown command: %s (try help)", argv[0]);
-    logPush(buf, 1);
+    g_cmds.push_back(c);
 }
 
-// Tab completion over the command words (first token only)
-void tabComplete() {
-    if (g_caret == 0) return;
-    int start = 0;   // where the word being completed starts
-    for (int i = 0; i < g_caret; ++i)
-        if (g_in[i] == ' ') start = i + 1;
-    if (start != 0) return;   // only complete the command word itself
-    char word[IN_CAP + 1];
-    int wlen = g_caret - start;
-    memcpy(word, g_in + start, (size_t)wlen);
-    word[wlen] = 0;
-    if (wlen == 0) return;
-    const char* match[CMD_COUNT * 2];
-    int n = 0;
-    for (int i = 0; i < CMD_COUNT; ++i) {
-        if (!strncmp(CMDS[i].name, word, wlen)) match[n++] = CMDS[i].name;
-        if (CMDS[i].alias && !strncmp(CMDS[i].alias, word, wlen)) match[n++] = CMDS[i].alias;
-    }
-    if (n == 0) return;
-    if (n == 1) {
-        int repl = (int)strlen(match[0]);
-        for (int i = 0; i < repl; ++i) g_in[start + i] = match[0][i];
-        g_len = start + repl;
-        g_in[g_len++] = ' ';
-        g_in[g_len] = 0;
-        g_caret = g_len;
-        return;
-    }
-    // several: extend by the common prefix, then list the candidates
-    int common = (int)strlen(match[0]);
-    for (int i = 1; i < n; ++i) {
-        int c = 0;
-        while (c < common && match[i][c] == match[0][c]) ++c;
-        common = c;
-    }
-    if (common > wlen) {
-        for (int i = wlen; i < common; ++i) g_in[start + i] = match[0][i];
-        g_len = g_caret = start + common;
-        g_in[g_len] = 0;
-    }
-    char buf[168] = "";
-    size_t used = 0;
-    for (int i = 0; i < n && used < sizeof(buf) - 2; ++i)
-        used += (size_t)snprintf(buf + used, sizeof(buf) - used, "%s%s",
-                                 i ? "  " : "", match[i]);
-    logPush(buf, 0);
+void consoleLogf(int kind, const char* fmt, ...) {
+    char buf[LOG_LINE];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    logPush(buf, kind);
 }
-
-} // namespace
 
 void consoleInit() {
     g_len = g_caret = 0;
@@ -279,10 +366,20 @@ void consoleInit() {
     g_histView = -1;
     g_logCount = 0;
     g_logNext = 0;
-    logPush("V2 console - T or / opens, Enter runs, Escape closes. Try: help", 0);
+    g_logScroll = 0;
+    g_cmds.clear();
+    consoleAddCommand("help", "?", "[command]",
+                      "list the commands (or one command's usage)", cmdHelp,
+                      nullptr);
+    consoleAddCommand("clear", nullptr, "", "clear the console log", cmdClear,
+                      nullptr);
+    consoleAddCommand("echo", nullptr, "<text...>", "print the text back",
+                      cmdEcho, nullptr);
+    logPush("V2 console - T or / opens, Enter runs, Escape closes. Try: help",
+            0);
 }
 
-void consoleShutdown() {}
+void consoleShutdown() { g_cmds.clear(); }
 
 bool consoleIsOpen() { return g_open; }
 
@@ -293,10 +390,32 @@ void consoleSetOpen(bool open) {
         g_len = g_caret = 0;
         g_in[0] = 0;
         g_histView = -1;
+        g_logScroll = 0;
     }
 }
 
 void consoleLog(const char* line, int kind) { logPush(line, kind); }
+
+void consoleDumpLogStderr() {
+    for (int i = 0; i < g_logCount; ++i) {
+        int idx = (g_logNext - g_logCount + i + LOG_CAP * 4) % LOG_CAP;
+        fprintf(stderr, "console: %s\n", g_log[idx].s);
+    }
+}
+
+void consoleWheel(int dir) {
+    const int em = LP_EM;
+    const float scale = 1.3f;
+    const int lineH = (int)(em * scale) + 5;
+    int maxShown = (int)(((float)g_winH * 0.52f) / (float)lineH);
+    if (maxShown < 4) maxShown = 4;
+    if (maxShown > 18) maxShown = 18;
+    g_logScroll += dir;
+    int maxScroll = g_logCount - maxShown;
+    if (maxScroll < 0) maxScroll = 0;
+    if (g_logScroll > maxScroll) g_logScroll = maxScroll;
+    if (g_logScroll < 0) g_logScroll = 0;
+}
 
 bool consoleTextKey(int keysym, const char* text) {
     if (!g_open) return false;
@@ -341,6 +460,12 @@ bool consoleTextKey(int keysym, const char* text) {
         case XK_Tab:
             tabComplete();
             return true;
+        case XK_Page_Up:
+            consoleWheel(6);
+            return true;
+        case XK_Page_Down:
+            consoleWheel(-6);
+            return true;
         case XK_Up: {
             if (g_histCount == 0) return true;
             if (g_histView < 0) {           // stash the draft
@@ -379,6 +504,7 @@ bool consoleTextKey(int keysym, const char* text) {
             g_in[g_caret++] = c;
             ++g_len;
         }
+        g_logScroll = 0;                // typing: back to the newest
         return true;
     }
     // non-printable, non-editing keys are swallowed while typing
@@ -403,34 +529,53 @@ void consoleDraw() {
     const int em = LP_EM;
     const float scale = 1.3f;
     const int lineH = (int)(em * scale) + 5;
-    constexpr int maxLines = 9;
-    const int shown = g_logCount < maxLines ? g_logCount : maxLines;
+    int maxLines = (int)(((float)g_winH * 0.52f) / (float)lineH);
+    if (maxLines < 4) maxLines = 4;
+    if (maxLines > 18) maxLines = 18;
+    const int hintH = lineH;
     const int inH = lineH + 12;
+    // visible log lines: scrolled-back view shows a shorter window from an
+    // older slice of the ring
+    int avail = g_logCount - g_logScroll;
+    if (avail < 0) avail = 0;
+    const int shown = avail < maxLines ? avail : maxLines;
     const int logH = shown > 0 ? shown * lineH + 6 : 0;
     const float x = 10.f;
     const float w = (float)g_winW - 20.f;
     const float yIn = 10.f + (1.f - a) * 12.f;  // slides up while opening
-    const float yLog = yIn + inH;
+    const float yHint = yIn + inH - 2.f;
+    const float yLog = yIn + inH + hintH;
 
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     glOrtho(0, g_winW, 0, g_winH, -1, 1);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glDisable(GL_TEXTURE_2D);
 
-    // backdrop: one panel behind the log + the input line
-    rect(x, yIn, w, (float)(inH + logH), 0.02f, 0.03f, 0.04f, 0.78f * a);
-    rect(x, yIn, 2.f, (float)(inH + logH), 0.10f, 0.72f, 0.62f, 0.90f * a);
+    // backdrop: one panel behind the hint + log + the input line
+    rect(x, yIn, w, (float)(inH + hintH + logH), 0.02f, 0.03f, 0.04f,
+         0.78f * a);
+    rect(x, yIn, 2.f, (float)(inH + hintH + logH), 0.10f, 0.72f, 0.62f,
+         0.90f * a);
 
-    // the log, newest at the bottom, right above the input
+    // the log, newest at the bottom, right above the hint line
     for (int i = 0; i < shown; ++i) {
-        int idx = (g_logNext - 1 - i + LOG_CAP * 4) % LOG_CAP;
+        int idx = (g_logNext - 1 - g_logScroll - i + LOG_CAP * 4) % LOG_CAP;
         const LogLine& l = g_log[idx];
         float r = 0.86f, g = 0.90f, b = 0.92f;
         if (l.kind == 1) { r = 1.f; g = 0.45f; b = 0.42f; }
         else if (l.kind == 2) { r = 0.55f; g = 0.85f; b = 0.78f; }
+        else if (l.kind == 3) { r = 0.35f; g = 0.92f; b = 0.80f; }
         setCol(r, g, b, a);
         drawText(x + 14.f, yLog + (float)(shown - 1 - i) * lineH + 3.f,
                  scale, l.s);
+    }
+
+    // the hint line: usage of the command being typed (dim, no backdrop)
+    char hint[240];
+    hintForInput(hint, sizeof(hint));
+    if (hint[0]) {
+        setCol(0.52f, 0.58f, 0.62f, 0.85f * a);
+        drawText(x + 14.f, yHint + 3.f, 1.0f, hint);
     }
 
     // the input line: prompt + text + blinking caret

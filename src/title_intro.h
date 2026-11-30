@@ -25,7 +25,11 @@ void  titleIntroStart();               // (re)start the sequence from t = 0
 void  titleIntroUpdate(float dt);      // advance the clock (called every frame)
 float titleIntroTime();                // seconds since start
 bool  titleIntroRunning();             // false once the sequence has finished
-void  titleIntroSkip();                // jump straight to the resting state
+void  titleIntroSkip();                // start a short cross-fade to the menu
+// 0..1 progress of the skip cross-fade (0 while the sequence plays normally).
+// The intro keeps drawing its current frame and fades it out over this, while
+// the resting menu fades in underneath.
+float titleIntroSkipFade();
 
 // The full name, one word per line (index 0 = topmost word). The first
 // letter of each word spells the mark, "V2RT".

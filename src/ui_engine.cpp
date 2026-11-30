@@ -22,6 +22,7 @@ char g_openScene[64] = "";
 char g_lastScene[64] = "";  // cached CONTINUE target
 int  g_mx = 0, g_my = 0;
 unsigned g_uiTick = 0;      // frame counter (text caret blink)
+bool g_gameUiHidden = false; // F1: the game screen skips its hotbar/Alt column
 // ---------------------------------------------------------------- transition
 // The screens do not swap: the outgoing one fades out while the incoming one
 // fades in and slides into place. g_trans runs from 0 (old screen) to 1 (new

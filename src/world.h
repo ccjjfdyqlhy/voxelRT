@@ -239,6 +239,9 @@ public:
     // chunks and significant daylight changes invalidate the probes (see
     // resetProbes).
     void resetProbes();  // zero every probe (daylight changed / scene reset)
+    // false when the window is too big for the host probe mirror (the
+    // stable-light cache runs fully fresh then; see PROBE_MIRROR_BUDGET)
+    bool probesEnabled() const { return m_probesEnabled; }
     // Ownership of the cached light: a probe's stored radiance includes
     // emissive spill gathered by the paths that fed it, so adding, breaking
     // or relighting an emissive block must invalidate every probe in its
