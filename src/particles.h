@@ -12,7 +12,7 @@
 // (mirror / gold / glass / acrylic) spawn plain tinted particles WITHOUT
 // their optical properties.
 
-#include "renderer.h"
+#include "core_types.h"
 #include <cstdint>
 
 struct World; // voxel collision queries (defined in world.h)

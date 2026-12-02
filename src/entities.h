@@ -12,7 +12,6 @@
 // correctly (a corner hit spins the body). Between bodies the impulse
 // exchange conserves momentum exactly.
 
-#include "renderer.h"
 #include "world.h"
 #include "physics.h"
 #include "tools.h"

@@ -19,7 +19,7 @@
 //
 // Chunks are cubic: CHUNK x CHUNK x CHUNK large blocks (height == width).
 
-#include "renderer.h"
+#include "core_types.h"
 #include <cstdint>
 #include <cstring>
 #include <memory>
