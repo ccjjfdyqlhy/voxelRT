@@ -300,6 +300,11 @@ struct DevCtx {
     cudaEvent_t mirrorReady = nullptr; // recorded after async mirror scatters:
                                        // readers on OTHER streams (the RT3
                                        // default-stream mesher) wait on it
+    // pass timing markers: start, after trace, after history, after post.
+    // Recorded only while rt_pass_timing_enabled(), but allocated with the
+    // frame buffers so enabling the profiler never touches a live stream.
+    cudaEvent_t prof[4] = {nullptr, nullptr, nullptr, nullptr};
+    bool        profPending = false;
     int       id = -1;             // CUDA device index
     // frame buffers: fb/depth are full-frame sized (absolute row indexing in
     // the kernels); the accum/feature buffers are tile-local
@@ -349,6 +354,18 @@ uint64_t g_worldEpoch=0;
 float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 int       g_poolSlots = DEFAULT_SUBDIV; // sub-grid pool slots (subdiv_pool_slots)
 
+// ------------------------------------------------------------- pass timing
+// One record per rendered frame, averaged over a short window. The profiler
+// synchronizes on the frame's last marker, so it stalls the CPU pipeline; it
+// is a measuring tool, not something to leave on while playing.
+bool  g_passTiming = false;
+struct ProfSample { float trace, history, denoise, present, cpu; };
+static constexpr int kProfWindow = 120;
+ProfSample g_profRing[kProfWindow]{};
+int        g_profAt = 0, g_profCount = 0;
+cudaEvent_t g_profPresent[2] = {nullptr, nullptr}; // on the GL stream
+bool        g_profPresentPending = false;
+
 #define CUDA_CHECK(x)                                                          \
     do { cudaError_t e = (x);                                                  \
          if (e != cudaSuccess) {                                               \
@@ -362,6 +379,8 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
     if(!d.done)CUDA_CHECK(cudaEventCreateWithFlags(&d.done,cudaEventDisableTiming));
     if(!d.uploaded)CUDA_CHECK(cudaEventCreateWithFlags(&d.uploaded,cudaEventDisableTiming));
     if(!d.mirrorReady)CUDA_CHECK(cudaEventCreateWithFlags(&d.mirrorReady,cudaEventDisableTiming));
+    for (auto& ev : d.prof)
+        if (!ev) CUDA_CHECK(cudaEventCreate(&ev)); // timing enabled
     CUDA_CHECK(cudaMalloc(&d.fb,    (size_t)w * h * sizeof(uchar4))); // full
     CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
     size_t tile = (size_t)w * d.tileH;                                // local
@@ -530,8 +549,11 @@ bool configureDevices() {
         if(g_devs[i].done)cudaEventDestroy(g_devs[i].done);
         if(g_devs[i].uploaded)cudaEventDestroy(g_devs[i].uploaded);
         if(g_devs[i].mirrorReady)cudaEventDestroy(g_devs[i].mirrorReady);
+        for(auto& e:g_devs[i].prof){if(e)cudaEventDestroy(e);e=nullptr;}
+        g_devs[i].profPending=false;
         g_devs[i].stream=nullptr;g_devs[i].done=g_devs[i].uploaded=g_devs[i].mirrorReady=nullptr;
     }
+    g_profPresentPending=false;
     int eff = effectiveGpuMode(g_gpuMode);
     g_devs[0].id = (eff == 1) ? 1 : 0;
     g_devs[1].id = 1;
@@ -642,6 +664,8 @@ int rt_apply_gpu_config(int mode,float split) {
 }
 bool rt_init(int w,int h) {
     g_w=w;g_h=h;g_frameSerial=0;g_hostSerial=~uint64_t(0);
+    // every frontend (game, voxelbench, voxelshot) honours the same switch
+    if(std::getenv("VOXELRT_PASS_TIMING")) rt_set_pass_timing(true);
     CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
     if(!configureDevices())return false;
@@ -729,6 +753,8 @@ void rt_shutdown() {
         if(d.stream){cudaSetDevice(d.id);cudaStreamDestroy(d.stream);}
         if(d.done)cudaEventDestroy(d.done);if(d.uploaded)cudaEventDestroy(d.uploaded);
         if(d.mirrorReady)cudaEventDestroy(d.mirrorReady);
+        for(auto& e:d.prof){if(e)cudaEventDestroy(e);e=nullptr;}
+        d.profPending=false;
         d.stream=nullptr;d.done=d.uploaded=d.mirrorReady=nullptr;d.id=-1;
     }
     cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
@@ -1135,6 +1161,51 @@ void hostReadback() {
     }
     for(int i=0;i<g_ndev;++i){cudaSetDevice(g_devs[i].id);gpuCheck(cudaStreamSynchronize(g_devs[i].stream),"frame completion");}
 }
+// Read the markers of the frame that just finished. This synchronizes, so it
+// only runs while the profiler is on; it never touches the normal path.
+void collectPassTimes(double cpuMs) {
+    if(!g_passTiming) return;
+    float trace=0.f,history=0.f,denoise=0.f,present=0.f;
+    bool any=false;
+    for(int i=0;i<g_ndev;++i) {
+        auto& d=g_devs[i];
+        if(!d.profPending) continue;
+        cudaSetDevice(d.id);
+        if(cudaEventSynchronize(d.prof[3])!=cudaSuccess){cudaGetLastError();d.profPending=false;continue;}
+        float a=0.f,b=0.f,c=0.f;
+        cudaEventElapsedTime(&a,d.prof[0],d.prof[1]);
+        cudaEventElapsedTime(&b,d.prof[1],d.prof[2]);
+        cudaEventElapsedTime(&c,d.prof[2],d.prof[3]);
+        // the frame waits for the slowest device, so report the maximum
+        trace=fmaxf(trace,a);history=fmaxf(history,b);denoise=fmaxf(denoise,c);
+        d.profPending=false;any=true;
+    }
+    if(g_profPresentPending&&g_profPresent[1]) {
+        cudaSetDevice(g_glDevice>=0?g_glDevice:g_devs[0].id);
+        if(cudaEventSynchronize(g_profPresent[1])==cudaSuccess) {
+            float p=0.f;
+            cudaEventElapsedTime(&p,g_profPresent[0],g_profPresent[1]);
+            present=p;any=true;
+        } else cudaGetLastError();
+        g_profPresentPending=false;
+    }
+    if(!any) return;
+    g_profRing[g_profAt]=ProfSample{trace,history,denoise,present,(float)cpuMs};
+    g_profAt=(g_profAt+1)%kProfWindow;
+    if(g_profCount<kProfWindow)++g_profCount;
+    if(g_profCount==kProfWindow&&g_profAt==0) {
+        // one line per window, so offline runs (voxelbench) get a result too
+        double tr=0,hi=0,dn=0,pr=0,cp=0;
+        for(int i=0;i<kProfWindow;++i) {
+            tr+=g_profRing[i].trace;hi+=g_profRing[i].history;
+            dn+=g_profRing[i].denoise;pr+=g_profRing[i].present;
+            cp+=g_profRing[i].cpu;
+        }
+        const double n=(double)kProfWindow;
+        fprintf(stderr,"pass timing: trace %.2f  history %.2f  denoise %.2f  present %.2f  cpu %.2f ms (avg %d frames)\n",
+                tr/n,hi/n,dn/n,pr/n,cp/n,kProfWindow);
+    }
+}
 bool presentGL() {
     if(!g_glActive)return false;
     cudaSetDevice(g_glDevice);
@@ -1143,9 +1214,23 @@ bool presentGL() {
     cudaError_t error=cudaGraphicsResourceGetMappedPointer(&color,&colorBytes,g_glResources[0]);
     if(error==cudaSuccess)error=cudaGraphicsResourceGetMappedPointer(&depth,&depthBytes,g_glResources[1]);
     if(error==cudaSuccess&&(colorBytes<(size_t)g_w*g_h*4||depthBytes<(size_t)g_w*g_h*4))error=cudaErrorInvalidValue;
+    // wait on every device before the copies so the present timing marker
+    // measures the copy, not the render it was waiting for
+    for(int i=0;i<g_ndev&&error==cudaSuccess;++i)
+        error=cudaStreamWaitEvent(g_glStream,g_devs[i].done,0);
+    bool prof=g_passTiming;
+    if(prof&&(!g_profPresent[0]||!g_profPresent[1])) {
+        if(cudaEventCreate(&g_profPresent[0])!=cudaSuccess||
+           cudaEventCreate(&g_profPresent[1])!=cudaSuccess) {
+            cudaGetLastError();
+            if(g_profPresent[0]){cudaEventDestroy(g_profPresent[0]);g_profPresent[0]=nullptr;}
+            if(g_profPresent[1]){cudaEventDestroy(g_profPresent[1]);g_profPresent[1]=nullptr;}
+            prof=false;
+        }
+    }
+    if(prof&&error==cudaSuccess)cudaEventRecord(g_profPresent[0],g_glStream);
     for(int i=0;i<g_ndev&&error==cudaSuccess;++i) {
         const auto& d=g_devs[i];size_t bytes=(size_t)(d.ownY1-d.ownY0)*g_w*4;
-        error=cudaStreamWaitEvent(g_glStream,d.done,0);if(error!=cudaSuccess)break;
         void* cd=(uchar4*)color+(size_t)d.ownY0*g_w;void* dd=(float*)depth+(size_t)(g_h-d.ownY1)*g_w;
         if(d.id==g_glDevice) {
             error=cudaMemcpyAsync(cd,d.fb+(size_t)d.ownY0*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
@@ -1154,6 +1239,10 @@ bool presentGL() {
             error=cudaMemcpyPeerAsync(cd,g_glDevice,d.fb+(size_t)d.ownY0*g_w,d.id,bytes,g_glStream);
             if(error==cudaSuccess)error=cudaMemcpyPeerAsync(dd,g_glDevice,d.depth+(size_t)(g_h-d.ownY1)*g_w,d.id,bytes,g_glStream);
         }
+    }
+    if(prof&&error==cudaSuccess) {
+        cudaEventRecord(g_profPresent[1],g_glStream);
+        g_profPresentPending=true;
     }
     cudaError_t unmap=cudaGraphicsUnmapResources(2,g_glResources,g_glStream);
     if(error!=cudaSuccess||unmap!=cudaSuccess){cudaStreamSynchronize(g_glStream);cudaGetLastError();g_glActive=false;return false;}
@@ -1193,6 +1282,8 @@ void rt_gl_unregister_buffers() {
     cudaSetDevice(g_glDevice);if(g_glStream)cudaStreamSynchronize(g_glStream);
     for(auto& resource:g_glResources){if(resource)cudaGraphicsUnregisterResource(resource);resource=nullptr;}
     if(g_glDone)cudaEventDestroy(g_glDone);if(g_glStream)cudaStreamDestroy(g_glStream);
+    for(auto& e:g_profPresent){if(e)cudaEventDestroy(e);e=nullptr;}
+    g_profPresentPending=false;
     g_glDone=nullptr;g_glStream=nullptr;g_glDevice=-1;g_glActive=g_glHasFrame=false;
 }
 bool rt_gl_register_buffers(unsigned color,unsigned depth) {
@@ -1216,6 +1307,8 @@ bool rt_gl_register_buffers(unsigned color,unsigned depth) {
     g_glActive=true;return true;
 }
 void rt_render(const CamParams& cam) {
+    auto profStart = g_passTiming ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
     if((cam.width!=g_w||cam.height!=g_h)&&cam.width>0&&cam.height>0) {
         // the per-device tile buffers are sized w*tileH: rendering with a
         // camera whose width differs from the frame indexes them out of
@@ -1229,7 +1322,9 @@ void rt_render(const CamParams& cam) {
         gpuCheck(cudaEventRecord(d.uploaded,0),"upload event");
         gpuCheck(cudaStreamWaitEvent(d.stream,d.uploaded,0),"upload dependency");
         if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"presentation dependency");
-        CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;updateCloudCache(d,c);WorldGPU w=deviceWorld(d,c);
+        CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;
+        if(g_passTiming)cudaEventRecord(d.prof[0],d.stream); // trace (with the cloud cache) starts here
+        updateCloudCache(d,c);WorldGPU w=deviceWorld(d,c);
         if(g_backend==RT_BACKEND_OPTIX) {
             if(!rt_optix_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
         } else if(g_backend==RT_BACKEND_RT3) {
@@ -1239,11 +1334,18 @@ void rt_render(const CamParams& cam) {
             renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);
             gpuCheck(cudaPeekAtLastError(),"path trace launch");
         }
-        updateHistory(d,c);postDevice(d,c);
+        if(g_passTiming)cudaEventRecord(d.prof[1],d.stream);
+        updateHistory(d,c);
+        if(g_passTiming)cudaEventRecord(d.prof[2],d.stream);
+        postDevice(d,c);
+        if(g_passTiming){cudaEventRecord(d.prof[3],d.stream);d.profPending=true;}
     }
     bool direct=presentGL();
     if(!direct)hostReadback();
     ++g_frameSerial;if(!direct)g_hostSerial=g_frameSerial;
+    if(g_passTiming)
+        collectPassTimes(std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-profStart).count());
 }
 void rt_postprocess(const CamParams& cam) {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"postprocess presentation dependency");postDevice(d,cam);}
@@ -1261,3 +1363,27 @@ const float* rt_depth(){
 }
 int rt_width()  { return g_w; }
 int rt_height() { return g_h; }
+
+void rt_set_pass_timing(bool on) {
+    if(on==g_passTiming) return;
+    g_passTiming=on;
+    g_profAt=g_profCount=0;
+    g_profPresentPending=false;
+    for(int i=0;i<2;++i)g_devs[i].profPending=false;
+}
+bool rt_pass_timing_enabled() { return g_passTiming; }
+RtPassTimes rt_pass_times() {
+    RtPassTimes t{};
+    if(g_profCount<=0) return t;
+    double trace=0,history=0,denoise=0,present=0,cpu=0;
+    for(int i=0;i<g_profCount;++i) {
+        trace+=g_profRing[i].trace;history+=g_profRing[i].history;
+        denoise+=g_profRing[i].denoise;present+=g_profRing[i].present;
+        cpu+=g_profRing[i].cpu;
+    }
+    const double n=(double)g_profCount;
+    t.trace=(float)(trace/n);t.history=(float)(history/n);
+    t.denoise=(float)(denoise/n);t.present=(float)(present/n);
+    t.cpu=(float)(cpu/n);t.frames=g_profCount;
+    return t;
+}
