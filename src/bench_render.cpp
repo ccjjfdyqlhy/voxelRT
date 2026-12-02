@@ -17,14 +17,16 @@ using Clock=std::chrono::steady_clock;
 static double elapsed(Clock::time_point t){return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 static void ppm(const char* path,const unsigned char* p,int w,int h) {
     FILE* f=fopen(path,"wb");if(!f){perror(path);return;}fprintf(f,"P6\n%d %d\n255\n",w,h);
-    for(int i=0;i<w*h;++i)fwrite(p+i*4,1,3,f);fclose(f);
+    for(int i=0;i<w*h;++i) fwrite(p+i*4,1,3,f);
+    fclose(f);
 }
 int main(int argc,char** argv) {
     int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0,farRadius=96,clouds=2,shadows=1,ao=0,bounces=6;
     const char* workload="demo";const char* image=nullptr;float dayTime=210.f,fog=0.f;
     for(int i=1;i<argc;++i) {
         const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --image FILE.ppm --fog DENSITY --far-radius CHUNKS");return 0;}
-        if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}const char* v=argv[++i];
+        if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}
+        const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--cloud"))clouds=atoi(v);else if(!strcmp(key,"--shadows"))shadows=atoi(v);else if(!strcmp(key,"--ao"))ao=atoi(v);else if(!strcmp(key,"--bounces"))bounces=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
         else if(!strcmp(key,"--height"))height=atoi(v);else if(!strcmp(key,"--frames"))frames=atoi(v);
         else if(!strcmp(key,"--spp"))spp=atoi(v);else if(!strcmp(key,"--gi"))gi=atoi(v);
@@ -37,7 +39,8 @@ int main(int argc,char** argv) {
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
     materials_load();   // keep the benchmark on the game's table
     rt_set_backend(rt3?RT_BACKEND_RT3:(optix?RT_BACKEND_OPTIX:RT_BACKEND_DDA));rt_apply_gpu_config(gpu,.7f);
-    if(!rt_init(width,height))return 1;rt_set_trace_dist(192);
+    if(!rt_init(width,height))return 1;
+    rt_set_trace_dist(192);
     World w;w.init();w.setWindowChunks(!strcmp(workload,"far")?16:48);
     CamParams c{};c.pos=f3(64,9,88);float3 target=f3(52,1,40);
     c.width=width;c.height=height;c.aspect=float(width)/height;c.tanHalfFov=tanf(.61086524f);

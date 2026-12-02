@@ -54,7 +54,7 @@ int opContentW() { return OP_W - OP_SIDE - 48; }
 float g_optScroll = 0.f;       // pixels actually applied this frame
 float g_optScrollTarget = 0.f; // where the wheel wants to be
 float g_optScrollMax = 0.f;    // content height - viewport height
-int   g_optScrollDrag = -1;    // dragging the scrollbar: 0 none, 1 active
+[[maybe_unused]] int g_optScrollDrag = -1;    // dragging the scrollbar: 0 none, 1 active
 
 int   opScroll() { return (int)lroundf(g_optScroll); }
 int   opViewTop() { return opY() + OP_H - 96; }              // clip: top edge
@@ -241,7 +241,7 @@ int poolSlotsIndex(float v) {
     return 3; // 262144, the default
 }
 
-int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }  // i == 5 (LOD) is ON/OFF
+[[maybe_unused]] int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }  // i == 5 (LOD) is ON/OFF
 
 int cycleValue(int i) {
     if (i == 0) return g_cfg.adaptiveRes ? 1 : 0;

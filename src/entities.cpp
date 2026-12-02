@@ -438,7 +438,7 @@ bool entityIsGrabbed(int idx) {
     return idx >= 0 && idx < (int)g_bodies.size() && g_bodies[idx].grabbed;
 }
 
-void entitiesTick(World& w, const Player& p, float dt, float3 eye, float3 fwd) {
+void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fwd) {
     static const bool prof = std::getenv("VOXELRT_ENT_PROF") != nullptr;
     auto profT0 = std::chrono::steady_clock::now();
     const double ox = w.originX(), oy = w.originY(), oz = w.originZ();

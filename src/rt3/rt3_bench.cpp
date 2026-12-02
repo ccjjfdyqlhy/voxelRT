@@ -848,7 +848,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- LOD swap: coarse per-cell GAS swapped into the cluster IAS
-        double lodIasMs = -1, lodTlasMs = -1;
+        double lodIasMs = -1;
         if (cfg.doLod) {
             auto lt = Clock::now();
             for (size_t ci = 0; ci < scene.cells.size(); ++ci) {
@@ -991,10 +991,11 @@ int main(int argc, char** argv) {
         }
 
         if (csv) {
-            fprintf(csv, "%llu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.2f,%.3f,%u,%u,%.3f\n",
+            fprintf(csv, "%llu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.2f,%.3f,%llu,%llu,%.3f\n",
                     scene.triCount, cfg.bounces, gx * gz, scene.clusterX * scene.clusterZ,
                     gasMs, iasMs, tlasMs, flatGasMs, multi.medianMs, directMs, flatMs,
-                    multi.mrayPerS, multi.nsPerRay, multi.hits, multi.checksum, lodIasMs);
+                    multi.mrayPerS, multi.nsPerRay, (unsigned long long)multi.hits,
+                    (unsigned long long)multi.checksum, lodIasMs);
         }
 
         freeScene(scene);

@@ -54,8 +54,7 @@ OptixModule         g_module = nullptr;
 OptixPipeline       g_pipeline = nullptr;
 OptixPipelineCompileOptions g_pc{};
 OptixProgramGroup   g_raygen = nullptr, g_miss = nullptr;
-OptixProgramGroup   g_hitVoxel = nullptr, g_hitSphere = nullptr,
-                    g_intSphere = nullptr;
+OptixProgramGroup   g_hitVoxel = nullptr, g_hitSphere = nullptr;
 
 // frame buffers (full window, single device for now)
 int        g_w = 0, g_h = 0;
@@ -447,7 +446,7 @@ bool uploadSbt(const std::vector<int>* changed=nullptr) {
     return true;
 }
 
-bool uploadTextures() {
+[[maybe_unused]] bool uploadTextures() {
     std::vector<unsigned char> data;
     std::vector<int> offset, size;
     tex_build_gpu(data, offset, size);
@@ -719,13 +718,15 @@ bool rt_optix_sync(World& w) {
             if(i<0||i>=nc) continue;
             if(!voxelChanged[i] && !forcedMesh[i] &&
                g_chunks[i].lod==w.chunkLODLevel(i)) continue;
-            if(!rebuildChunk(w,i))return false;changed.push_back(i);
+            if(!rebuildChunk(w,i))return false;
+            changed.push_back(i);
             // rebuildChunk released and re-allocated the BLAS buffers: the
             // SBT record must be refreshed and the TLAS rebuilt, exactly like
             // the LOD-only rebuilds below.
         }
         for(int i=0;i<nc;++i)if(g_chunks[i].lod!=w.chunkLODLevel(i)) {
-            if(!rebuildChunk(w,i))return false;changed.push_back(i);
+            if(!rebuildChunk(w,i))return false;
+            changed.push_back(i);
             // Its SBT geometry pointers changed even though voxel data did not.
             // Rebuild the small record upload list without repacking voxels.
         }

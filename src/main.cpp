@@ -1668,30 +1668,6 @@ void stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
 
 }
 
-// Test hook: replay a scripted timeline through the controller state machine.
-// Each entry is one frame: {rendered, converged, moving, frameMs}. Returns the
-// adaptive scale after the last frame, or -1 when it ever went out of the
-// clamp range (a walk outside [0.35, 1] is always a bug). Lives in the same
-// translation unit because the controller's state is file-local.
-float adaptiveSimulate(const int* rendered, const int* converged,
-                       const int* moving, const float* frameMs, int frames) {
-    const int savedDisabled = g_cfg.adaptiveRes;
-    const int savedApp = g_app;
-    // reset the file-local controller state through the public interface
-    g_cfg.adaptiveRes = 0; g_app = APP_MENU; stepAdaptiveResolution(true, false, false, 0.f);
-    g_cfg.adaptiveRes = 1; g_app = APP_GAME;
-    float out = 1.f;
-    for (int i = 0; i < frames; ++i) {
-        stepAdaptiveResolution(rendered[i] != 0, converged[i] != 0, moving[i] != 0,
-                               frameMs[i]);
-        out = g_adaptiveScale;
-        if (out < 0.3499f || out > 1.0001f) { out = -1.f; break; }
-    }
-    g_cfg.adaptiveRes = savedDisabled ? 1 : 0;
-    g_app = (AppState)savedApp;
-    return out;
-}
-
 // ------------------------------------------------------------------ editing
 void worldEdited() {
     g_world.syncGPU();
@@ -2018,8 +1994,8 @@ void brushTick() {
     Pick pk;
     if (!worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST + 3.f, pk))
         return;
-    uint8_t mat = g_paintHeld == 2 ? MAT_EMPTY
-                : (item && item->shape != SHAPE_SPHERE ? item->mat : MAT_EMPTY);
+    uint8_t mat = g_paintHeld == 2 ? (uint8_t)MAT_EMPTY
+                : (item && item->shape != SHAPE_SPHERE ? item->mat : (uint8_t)MAT_EMPTY);
     if (mat == MAT_EMPTY && g_paintHeld == 1) return; // no block item held
     if (brushDab(g_world, pk, mat)) worldEdited();
 }
@@ -3530,13 +3506,6 @@ int completeSize(const char* word, const char** out, int maxOut) {
 }
 int completeBrush(const char* word, const char** out, int maxOut) {
     const char* opts[] = { "free", "shape" };
-    int k = 0;
-    for (const char* o : opts)
-        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
-    return k;
-}
-int completeAxis(const char* word, const char** out, int maxOut) {
-    const char* opts[] = { "x", "y", "z" };
     int k = 0;
     for (const char* o : opts)
         if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
@@ -5407,7 +5376,6 @@ int VOXELRT_MAIN() {
         // This frame's accumulation is capped: its picture is settled, either
         // frozen (time paused) or a small EMA around a converged image (time
         // flowing). The adaptive resolution decides only on such frames.
-        bool convergedNow = false;
 
         if (moved) {
             g_accumFrame = 1;
@@ -5431,10 +5399,8 @@ int VOXELRT_MAIN() {
                 // Time flows, but once the accumulation is capped the picture
                 // is settled (a small EMA tracks the sun): that is the frame
                 // whose cost describes the view, so report it as converged.
-                if (g_accumSamples >= maxAccum) convergedNow = true;
             } else {
                 blend = (float)spp / (float)g_accumSamples;
-                if (g_accumSamples >= maxAccum) convergedNow = true;
                 // The freeze is ONE-WAY per view: g_frozen is only cleared by a
                 // new view or a scene edit (the moved branch and the
                 // invalidations above), never by a slow frame - so the converged

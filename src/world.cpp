@@ -613,7 +613,7 @@ void World::buildMeta(int slot, const Chunk* c) {
             if(pool>=0) sub=&winPool[(size_t)pool*SUB_CELLS];
             else if(c&&c->cells[i]==MAT_SUBDIV&&c->subdiv[i]>=0)
                 sub=&c->sub[(size_t)c->subdiv[i]*SUB_CELLS];
-            materials[i]=sub?lodSubMaterial(sub):MAT_EMPTY;
+            materials[i]=sub?lodSubMaterial(sub):(uint8_t)MAT_EMPTY;
             occupied[i]=sub&&dominant(sub,SUB_CELLS)!=MAT_EMPTY;
         }
         meta.nonempty |= occupied[i];
@@ -973,7 +973,7 @@ static void buildBand(FarBand& b,bool sky) {
                 const Col& c=cols[(size_t)z*size+x];
                 const int top=std::min(rowHi,bandRowOf(c.top,oby,cb));
                 for(int r=rowLo;r<=top;++r)
-                    b.set(x,r,z,r==top?c.surf:MAT_STONE);
+                    b.set(x,r,z,r==top?c.surf:(uint8_t)MAT_STONE);
                 if(c.water) {
                     const int sea=bandRowOf(0,oby,cb);
                     for(int r=top+1;r<=std::min(sea,rowHi);++r)

@@ -635,9 +635,10 @@ void uiGameAnimStep() {
     if (g_hotPrevSel != g_sel) { g_hotPrevSel = g_sel; g_hotPop = 1.f; }
     // the content of the slots: a new item pops as well
     uint32_t sig = 0;
-    for (int i = 0; i < 9; ++i)
+    for (int i = 0; i < 9; ++i) {
         sig = sig * 131u + (uint32_t)g_slots[i].mat * 4u +
               (uint32_t)g_slots[i].shape;
+    }
         if (sig != g_hotSig) { g_hotSig = sig; g_hotPop = 1.f; }
         g_hotPop = smoothTo(g_hotPop, 0.f, 0.085f, g_dt);
         if (g_hotPop < 0.002f) g_hotPop = 0.f;
