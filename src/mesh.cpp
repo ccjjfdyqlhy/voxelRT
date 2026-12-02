@@ -99,7 +99,6 @@ void meshSmallGrid(const World&,ChunkMesh&,int,int,int,int,int,int,const uint8_t
 
 static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
     out.clear();
-    const int cX = w.winChunksX, cY = w.winChunksY, cZ = w.winChunksZ;
     int wx,wy,wz;w.windowChunkCoords(wci,wx,wy,wz);
     // chunk-local origin (blocks). Vertices are stored CHUNK-LOCAL so a mesh
     // stays valid when the render window slides: only the TLAS instance
@@ -125,7 +124,6 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
             const uint8_t* sub = &w.winPool[(size_t)slot * SUB_CELLS];
             meshSmallGrid(w,out,x,y,z,lx,ly,lz,sub);
         } else if (m != MAT_EMPTY) {
-            const float ox = (float)lx, oy = (float)ly, oz = (float)lz; // chunk-local
             for (int f = 0; f < 6; ++f) {
                 const int axis = f >> 1;
                 const int sign = (f & 1) ? 1 : -1;

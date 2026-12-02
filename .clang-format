@@ -1,0 +1,16 @@
+# Baseline for new and touched code. The existing sources predate this file
+# and are not reformatted wholesale: a mass reformat would bury real changes.
+# Keep the settings close to what the tree already looks like.
+BasedOnStyle: LLVM
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 0
+BreakBeforeBraces: Attach
+PointerAlignment: Left
+SpaceBeforeParens: ControlStatements
+AllowShortIfStatementsOnASingleLine: true
+AllowShortLoopsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortBlocksOnASingleLine: true
+SortIncludes: false

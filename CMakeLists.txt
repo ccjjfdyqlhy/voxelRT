@@ -36,6 +36,19 @@ else()
 endif()
 set(VOXELRT_CUDA_OPT $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 
+# Compiler warnings. The project's own code is expected to stay clean; the
+# third-party OptiX/GMP headers are included as normal headers, so a warning
+# coming from them is a signal to wrap that include in -isystem rather than to
+# silence the whole target.
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W3>)
+else()
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall>
+        $<$<COMPILE_LANGUAGE:CXX>:-Wextra>
+        $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>)
+endif()
+
 if(NOT CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 75)
 endif()

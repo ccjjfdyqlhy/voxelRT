@@ -180,6 +180,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    (void)infoOnly; // --info is accepted but has no effect yet
+
     if (width < 16 || width > 4096 || height < 16 || height > 2160 ||
         frames < 1 || frames > 4096 || spp < 1 || spp > 64 ||
         dist < 4 || dist > 128) {

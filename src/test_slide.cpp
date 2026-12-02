@@ -43,7 +43,7 @@ static CamParams baseCam(const World& w, float3 posLocal, float3 targetLocal) {
     return c;
 }
 
-static void converge(World& w, CamParams& c, int frames) {
+static void converge(World& /*w*/, CamParams& c, int frames) {
     // A single frame is 2-spp path noise, and two independent runs never
     // agree pixel for pixel. Converge to the MEAN instead: a short burst
     // (replace) then an EMA phase, so both worlds settle on the same image
