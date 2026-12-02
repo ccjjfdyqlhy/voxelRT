@@ -2,7 +2,7 @@
 // Player physics: gravity, jumping, AABB collision against the voxel world
 // (both large and small blocks, sampled at small-block resolution) and spheres.
 
-#include "renderer.h"
+#include "core_types.h"
 #include "world.h"
 
 struct Player {

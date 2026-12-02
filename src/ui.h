@@ -12,7 +12,7 @@
 // ui_pause / ui_options) on top of a shared engine (ui_engine.h/.cpp -
 // animation kernel, primitives, screen manager, input dispatch).
 
-#include "renderer.h"
+#include "core_types.h"
 #include <cstddef>
 
 // Item shapes. All block materials are ONE item (SHAPE_BLOCK); the placement

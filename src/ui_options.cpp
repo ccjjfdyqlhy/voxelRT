@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "ui_engine.h"
 #include "config.h"
+#include "rt_api.h"
 #include "hwinfo.h"
 #include "third_party_notices.h" // generated from THIRD_PARTY_NOTICES.md
 #include <GL/gl.h>

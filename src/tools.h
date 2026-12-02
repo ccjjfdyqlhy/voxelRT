@@ -13,7 +13,7 @@
 //                rigid body (see entities.h), hold LMB to grab and drag a
 //                body, tap LMB to give it a shove at the hit point.
 
-#include "renderer.h"
+#include "core_types.h"
 #include "world.h"
 
 #include <vector>

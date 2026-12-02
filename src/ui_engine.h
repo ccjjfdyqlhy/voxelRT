@@ -7,7 +7,7 @@
 // engine (screen management, input dispatch, HUD helpers) and the screen
 // files (the hotbar / catalog in ui_game.cpp).
 
-#include "renderer.h"       // rt_gpu_count (infra tab) + int64 world types
+#include "core_types.h"       // int64 world types + shared math
 #include "lanapixel_font.h" // LP_EM / LP_ADV (every screen lays out text)
 #include <cstdint>
 
