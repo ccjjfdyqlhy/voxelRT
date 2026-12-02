@@ -34,7 +34,7 @@ procedurally generated world and arbitrary-precision coordinates.
   caves, tiny standalone blocks and plants may be simplified or omitted.
   Analytic spheres outside the fine window are not yet represented by LOD;
   collision and picking still use exact near-world data. Configure LOD start/radius
-  under OPTIONS → GRAPHICS; set the far radius to 0 to disable it.
+  under OPTIONS → RENDER; set the far radius to 0 to disable it.
 - **Earth-like biome system**: temperature and humidity fields drive a
   Whittaker-style classification - polar ice, tundra, taiga, temperate
   grassland / forest / rainforest, desert, savanna, tropical seasonal forest
@@ -251,27 +251,33 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 
 ## Frame rate, resolution and render engine
 
-The **GRAPHICS** tab is ordered "what you see first": the internal resolution,
-then the render view, then the world view, and finally the frame pacing and
-the engine that needs a restart. Every row is saved instantly.
+The **RENDER** tab groups everything that changes the render pipeline,
+ordered from the largest change to the smallest:
 
-| # | Row | What it does |
-|---|-----|--------------|
-| 0 | **RESOLUTION MULT** | Manual internal resolution (50%..100% of the window). Only adjustable while **ADAPTIVE RES** is off |
-| 1 | **ADAPTIVE RES** | ON/OFF: the controller owns the resolution (default ON) |
-| 2 | **RENDER SCALE** | Ceiling of the adaptive resolution (35%..150%); shows `AUTO` while ADAPTIVE RES is on |
-| 3 | **FOV** | Camera field of view |
-| 4 | **BRIGHTNESS** | Exposure |
-| 5 | **CONTRAST** | Shadow strength |
-| 6 | **RENDER DISTANCE** | Near render window (chunks) |
-| 7 | **LOD START** | Full-detail radius before 2/4-block LOD |
-| 8 | **FAR LOD RADIUS** | Coarse distant proxy radius, up to 1024 chunks (0 disables) |
-| 9 | **TIME SPEED** | Day/night cycle (0 pauses time, which enables the freeze) |
-| 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX`, applies on the next start |
-| 11 | **MAX FPS** | `UNLIMITED` (default) or 300 down to 24 |
-| 12 | **VSYNC** | Locks to the display refresh (off by default) |
+- **TRACE MODE** - `CLEAN` (one deterministic sample per frame, no temporal
+  history) or `RANDOM` (path-traced accumulation).
+- **QUALITY PRESET** - samples / denoiser / temporal scheme.
+- **Resolution** - RENDER SCALE, ADAPTIVE RES, RESOLUTION MULT.
+- **Ray budget** - TRACE DIST, SAMPLES, BOUNCES.
+- **Lighting** - SHADOWS, GI, AO, LIGHT CACHE.
+- **Post** - DENOISER, strength/radius, TEMPORAL, REPROJECT, BURST, FREEZE,
+  MAX ACCUM, RNG SEED.
+- **SKY & CLOUDS** - atmosphere model and scattering, cloud quality, cache
+  and the four cloud layers.
+- **SUN, MOON, STARS** - blackbody temperatures, moon orbit, star mode,
+  aurora.
+- **FOG & RAINBOW** - volumetric fog, aerial haze, time-of-day fog, rainbow.
+- **WORLD & GEOMETRY** - RENDER DISTANCE, LOD, LOD START, FAR LOD RADIUS,
+  SUBDIV POOL.
+- **OUTPUT & PACING** - TONEMAP, FOV, BRIGHTNESS, CONTRAST, TIME SPEED,
+  MAX FPS, VSYNC, RENDER ENGINE.
+
+The other tabs are **INTERFACE** (crosshair, voxel outline, placement
+preview), **HARDWARE** (GPU strategy and the live hardware monitor),
+**CONTROLS** (key bindings) and **LEGAL**.
 
 Click the left half of a cycling box to step down, the right half to step up.
+Every row is saved instantly.
 
 The third backend, RT3 (cell GAS → cluster IAS → TLAS), left the options UI
 — it crashed for players and OptiX covers the hardware path. It stays
@@ -348,7 +354,7 @@ is drawn from concentric bands of cells that get coarser with the distance:
 | chunk band | 8 blocks (one cell per chunk) | up to 256 chunks |
 | coarse shell | 16 blocks, doubled as the radius grows | out to **FAR LOD RADIUS** |
 
-Set **LOD START** and **FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far
+Set **LOD START** and **FAR LOD RADIUS** under OPTIONS → RENDER; a zero far
 radius disables both. The far radius now goes up to **1024 chunks**; each
 band only stores the Y rows that carry something (the air above the terrain
 is not stored at all), and the coarse shell keeps its cell count at 512 per
@@ -386,7 +392,7 @@ unsupported hardware or when `VOXELRT_NO_INTEROP=1`.
 
 ## Controls
 
-Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
+Defaults, rebindable in `ESC → OPTIONS → CONTROLS`.
 
 | Key | Action |
 | --- | --- |

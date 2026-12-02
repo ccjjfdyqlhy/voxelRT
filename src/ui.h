@@ -2,7 +2,7 @@
 // Screen-space UI: 9-slot hotbar + 36-slot backpack (Alt lifts the column
 // above the selected slot), item catalog (E, drag into slots), pause menu
 // (ESC), main menu + scene-select screens, and an options screen (graphics
-// sliders with tooltips + renderer tab + infra hardware/multi-GPU tab +
+// sliders with tooltips + the render/interface/hardware tabs +
 // key bindings). The main menu and pause screen are docked to the LEFT
 // screen edge with borderless translucent "glass" buttons (the Continue /
 // Resume entries are teal, everything else colourless; hover adds white).
