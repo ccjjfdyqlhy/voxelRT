@@ -1,4 +1,5 @@
 #include "savegame.h"
+#include "platform.h"   // platPid
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -249,7 +250,7 @@ bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
     // A far-LOD worker may read this set concurrently. Write a complete
     // replacement, then atomically expose it without truncating the old one.
     char temporary[576];
-    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,platPid());
     FILE* f=fopen(temporary,"wb");
     if(!f)return false;
     fwrite(&SET_MAGIC, 4, 1, f);
@@ -296,7 +297,7 @@ bool writeAllCachedSets(World& w) {
 bool truncateJournal() {
     char path[320],temporary[352];
     scenePath(path,sizeof(path),"journal.bin");
-    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,platPid());
     FILE* f=fopen(temporary,"wb");
     if(!f)return false;
     bool complete=fwrite(&JRN_MAGIC,4,1,f)==1 && fflush(f)==0;

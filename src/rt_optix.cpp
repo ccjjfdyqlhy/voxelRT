@@ -21,13 +21,13 @@
 #include <optix_function_table_definition.h>
 #include <cuda_runtime.h>
 
+#include "platform.h"   // platExecutableDir: the PTX sits next to the exe
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
-#include <unistd.h>
-#include <limits.h>
 #include <chrono>
 
 namespace {
@@ -161,16 +161,10 @@ double elapsedMs(std::chrono::steady_clock::time_point start) {
 // ------------------------------------------------------------------ helpers
 std::string findPtx() {
     std::vector<std::string> dirs;
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        std::string p = exe;
-        size_t s = p.rfind('/');
-        if (s != std::string::npos) {
-            dirs.push_back(p.substr(0, s));          // build/ (next to exe)
-            dirs.push_back(p.substr(0, s) + "/..");  // project root
-        }
+    const std::string exeDir = platExecutableDir();
+    if (!exeDir.empty() && exeDir != ".") {
+        dirs.push_back(exeDir);          // build/ (next to exe)
+        dirs.push_back(exeDir + "/..");  // project root
     }
     dirs.push_back(".");
     for (const auto& d : dirs) {
