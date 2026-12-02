@@ -51,7 +51,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 
+#include "platform.h"     // platLocalTime, platMkdir (Windows port groundwork)
 #include "renderer.h"
 #include "materials.h"
 #include "water.h"
@@ -2079,10 +2082,13 @@ void takeScreenshot() {
     std::vector<unsigned char> pixels((size_t)g_winW * g_winH * 3);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, g_winW, g_winH, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-    if (system("mkdir -p screenshots") != 0) {}
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("screenshots", ec);
+    }
     time_t now = time(nullptr);
     struct tm tmNow{};
-    localtime_r(&now, &tmNow);
+    platLocalTime(now, tmNow);
     char path[128];
     snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
              tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,

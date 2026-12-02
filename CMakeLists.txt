@@ -9,6 +9,33 @@ project(voxelRT2 LANGUAGES CXX CUDA)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
 
+# ------------------------------------------------------------- platform
+# Linux is the reference platform. The Windows/NVIDIA port is in progress;
+# see docs/windows-port.md for the inventory and the milestone plan.
+if(WIN32)
+    set(VOXELRT_PLATFORM "windows")
+    add_compile_definitions(VOXELRT_PLATFORM_WINDOWS=1)
+    message(STATUS "Windows target: port in progress (see docs/windows-port.md)")
+elseif(APPLE)
+    set(VOXELRT_PLATFORM "macos")
+    add_compile_definitions(VOXELRT_PLATFORM_MACOS=1)
+else()
+    set(VOXELRT_PLATFORM "linux")
+    add_compile_definitions(VOXELRT_PLATFORM_LINUX=1)
+endif()
+
+# Optimisation flags. MSVC rejects the GNU flags; nvcc keeps its own set.
+if(MSVC)
+    set(VOXELRT_CXX_O3     $<$<COMPILE_LANGUAGE:CXX>:/O2>)
+    set(VOXELRT_CXX_O2     $<$<COMPILE_LANGUAGE:CXX>:/O2>)
+    set(VOXELRT_CXX_NATIVE $<$<COMPILE_LANGUAGE:CXX>:/O2 /arch:AVX2>)
+else()
+    set(VOXELRT_CXX_O3     $<$<COMPILE_LANGUAGE:CXX>:-O3>)
+    set(VOXELRT_CXX_O2     $<$<COMPILE_LANGUAGE:CXX>:-O2>)
+    set(VOXELRT_CXX_NATIVE $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native>)
+endif()
+set(VOXELRT_CUDA_OPT $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
 if(NOT CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 75)
 endif()
@@ -25,10 +52,16 @@ if(NOT EXISTS "${OPTIX_INCLUDE_DIR}/optix.h")
         "OptiX headers not found in ${OPTIX_INCLUDE_DIR}.\n"
         "Initialize the vendored submodule: git submodule update --init --recursive third_party/optix")
 endif()
-find_library(NVOPTIX_LIBRARY NAMES nvoptix.so.1 libnvoptix.so.1
-    PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
-if(NOT NVOPTIX_LIBRARY)
-    message(WARNING "libnvoptix not found - hardware ray tracing (OptiX) disabled")
+if(WIN32)
+    # optix_stubs.h loads nvoptix_7.dll from the driver at runtime; there is
+    # no import library to link on Windows.
+    set(NVOPTIX_LIBRARY "")
+else()
+    find_library(NVOPTIX_LIBRARY NAMES nvoptix.so.1 libnvoptix.so.1
+        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
+    if(NOT NVOPTIX_LIBRARY)
+        message(WARNING "libnvoptix not found - hardware ray tracing (OptiX) disabled")
+    endif()
 endif()
 
 # ------------------------------------------------- third-party notices header
@@ -57,6 +90,14 @@ endif()
 # links the vendored archives instead (offline/air-gapped builds); if you
 # ship such a binary you must satisfy the LGPL relink rule yourself.
 # See THIRD_PARTY_NOTICES.md.
+if(WIN32)
+    # The vendored archives are Linux objects. A Windows build needs a native
+    # gmp.lib/gmp-10.dll (MSYS2/vcpkg) or the portable bignum replacement
+    # described in docs/windows-port.md (milestone M1).
+    message(STATUS "GMP: Windows needs a native gmp library (TODO, docs/windows-port.md)")
+    set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
+    set(GMP_LIBS "")
+else()
 set(VOXELRT_GMP_MODE "dynamic" CACHE STRING "GMP linkage: dynamic (default, LGPL friendly) or static (vendored archives)")
 set_property(CACHE VOXELRT_GMP_MODE PROPERTY STRINGS dynamic static)
 
@@ -83,6 +124,7 @@ if(NOT GMP_LIBS)
     set(GMP_LIBS ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmp.a)
     message(STATUS "GMP: static (vendored) - LGPL relink obligation applies to redistributed binaries")
 endif()
+endif()  # WIN32
 
 # PTX for the OptiX device programs. Must be compiled standalone (the main
 # renderer.cu is built as a CUDA runtime object; OptiX loads its kernels from
@@ -147,15 +189,20 @@ target_include_directories(voxelrt PRIVATE src third_party/gmp/include
 # GMP: see the VOXELRT_GMP_MODE block above (dynamic by default, LGPL)
 # Xrandr: the adaptive resolution reads the display refresh rate when MAX FPS
 # is UNLIMITED (the refresh is the frame budget in that case)
-find_library(XRANDR_LIBRARY NAMES Xrandr
-    PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
-if(XRANDR_LIBRARY)
-    target_compile_definitions(voxelrt PRIVATE VOXELRT_HAVE_XRANDR=1)
-    target_link_libraries(voxelrt PRIVATE ${XRANDR_LIBRARY})
+if(WIN32)
+    set(XRANDR_LIBRARY "")
+    target_link_libraries(voxelrt PRIVATE CUDA::cudart opengl32 ${GMP_LIBS})
 else()
-    message(WARNING "libXrandr not found - the adaptive resolution assumes 60 Hz")
+    find_library(XRANDR_LIBRARY NAMES Xrandr
+        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
+    if(XRANDR_LIBRARY)
+        target_compile_definitions(voxelrt PRIVATE VOXELRT_HAVE_XRANDR=1)
+        target_link_libraries(voxelrt PRIVATE ${XRANDR_LIBRARY})
+    else()
+        message(WARNING "libXrandr not found - the adaptive resolution assumes 60 Hz")
+    endif()
+    target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS} ${GMP_LIBS})
 endif()
-target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS} ${GMP_LIBS})
 if(NVOPTIX_LIBRARY)
     target_link_libraries(voxelrt PRIVATE ${NVOPTIX_LIBRARY})
 endif()
@@ -171,13 +218,13 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(voxeltest voxelrt_optix_ptx)
 target_compile_options(voxeltest PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT}
 )
 
 target_compile_options(voxelrt PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3 -march=native>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+    ${VOXELRT_CXX_NATIVE}
+    ${VOXELRT_CUDA_OPT}
 )
 
 # offline renderer for a save scene (no X11): agent-facing camera control.
@@ -192,8 +239,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(voxelshot voxelrt_optix_ptx)
 target_compile_options(voxelshot PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT}
 )
 
 # window-slide equivalence probe: sliding the fine window must show the same
@@ -205,8 +252,8 @@ target_include_directories(slideprobe PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(slideprobe PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(slideprobe voxelrt_optix_ptx)
 target_compile_options(slideprobe PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME slide_equivalence COMMAND slideprobe 4 0
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(slide_equivalence PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
@@ -223,8 +270,8 @@ target_include_directories(voxelregress PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelregress PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelregress voxelrt_optix_ptx)
 target_compile_options(voxelregress PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 enable_testing()
 add_test(NAME render_regression COMMAND voxelregress)
 
@@ -237,8 +284,8 @@ target_include_directories(voxelwatertest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelwatertest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelwatertest voxelrt_optix_ptx)
 target_compile_options(voxelwatertest PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME water_physics COMMAND voxelwatertest)
 set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
 
@@ -251,8 +298,8 @@ target_include_directories(entitytest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(entitytest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(entitytest voxelrt_optix_ptx)
 target_compile_options(entitytest PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME entity_physics COMMAND entitytest)
 set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
 # Adaptive-resolution controller state machine (CPU only: it links main.cpp
@@ -276,15 +323,20 @@ target_sources(adaptivetest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cp
 set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp PROPERTIES
     COMPILE_DEFINITIONS "VOXELRT_TEST_MAIN=1")
 target_include_directories(adaptivetest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
-target_link_libraries(adaptivetest PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
-    ${GMP_LIBS} ${XRANDR_LIBRARY})
+if(WIN32)
+    target_link_libraries(adaptivetest PRIVATE CUDA::cudart opengl32
+        ${GMP_LIBS} ${XRANDR_LIBRARY})
+else()
+    target_link_libraries(adaptivetest PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
+        ${GMP_LIBS} ${XRANDR_LIBRARY})
+endif()
 if(XRANDR_LIBRARY)
     target_compile_definitions(adaptivetest PRIVATE VOXELRT_HAVE_XRANDR=1)
 endif()
 add_dependencies(adaptivetest voxelrt_optix_ptx)
 target_compile_options(adaptivetest PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O2>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O2}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME adaptive_controller COMMAND adaptivetest)
 set_tests_properties(adaptive_controller PROPERTIES TIMEOUT 60)
 
@@ -302,8 +354,8 @@ target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelbench voxelrt_optix_ptx)
 target_compile_options(voxelbench PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 
 # ------------------------------------------------------------- RT3 (M0 spike)
 # Device programs for the VoxelRT3 spike: a minimal camera-ray pipeline used
@@ -330,8 +382,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(rt3bench rt3_optix_ptx)
 target_compile_options(rt3bench PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 # GPU mesher: turns the device voxel mirror into triangle meshes. The bench
 # compares it against the CPU mesher in src/mesh.cpp.
 add_executable(rt3meshbench src/rt3/rt3_mesh_bench.cpp src/rt3/rt3_mesh.cu
@@ -345,8 +397,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(rt3meshbench voxelrt_optix_ptx)
 target_compile_options(rt3meshbench PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 
 # Small-block (MAT_SUBDIV) regression: the RT3 backend meshes large blocks on
 # the GPU and appends the small-block geometry on the CPU. This checks that
@@ -361,8 +413,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(rt3_subdiv_test voxelrt_optix_ptx)
 target_compile_options(rt3_subdiv_test PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME rt3_subdiv COMMAND rt3_subdiv_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 set_tests_properties(rt3_subdiv PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
@@ -380,8 +432,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(rt3_regress_test voxelrt_optix_ptx)
 target_compile_options(rt3_regress_test PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME rt3_regress COMMAND rt3_regress_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 set_tests_properties(rt3_regress PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
@@ -400,8 +452,8 @@ if(NVOPTIX_LIBRARY)
 endif()
 add_dependencies(rt3_material_test voxelrt_optix_ptx)
 target_compile_options(rt3_material_test PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:-O3>
-    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+    ${VOXELRT_CXX_O3}
+    ${VOXELRT_CUDA_OPT})
 add_test(NAME rt3_material COMMAND rt3_material_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(rt3_material PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
