@@ -240,6 +240,7 @@ extern Config g_cfg;
 
 void config_load();    // load config.cfg (defaults when missing)
 void config_save();    // rewrite config.cfg with current values
+void config_set_path(const char* path); // tests: use an alternate file
 const char* actionName(int a);
 
 // apply a preset's values to the render options (also sets renderPreset)
