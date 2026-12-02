@@ -179,6 +179,8 @@ target_compile_options(voxel_core PRIVATE ${VOXELRT_CXX_O3})
 
 add_executable(voxelrt
     src/main.cpp
+    src/adaptive.cpp
+    src/app_state.cpp
     src/rt3/rt3_backend.cu
     src/rt3/rt3_mesh.cu
     src/physics.cpp
@@ -342,41 +344,15 @@ target_compile_options(configtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME config_roundtrip COMMAND configtest
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(config_roundtrip PROPERTIES TIMEOUT 60)
-# Adaptive-resolution controller state machine (CPU only: it links main.cpp
-# for the controller and drives it through the adaptiveSimulate hook - no
-# window, no world, no GPU work).
-# main.cpp is compiled with VOXELRT_TEST_MAIN so its main() is renamed out of
-# the way and the test provides its own entry point
-add_executable(adaptivetest src/test_adaptive.cpp src/ui_engine.cpp
-    src/ui_game.cpp src/ui_main.cpp src/ui_scenes.cpp src/ui_pause.cpp src/ui_options.cpp
-    src/console.cpp src/mapui.cpp
-    src/title_intro.cpp src/splash.cpp
-    src/config.cpp src/hwinfo.cpp src/physics.cpp src/tools.cpp src/entities.cpp src/weather.cpp src/particles.cpp src/fluid.cpp src/rt_optix.cpp src/renderer.cu
-    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+# Adaptive-resolution controller state machine (CPU only). The controller
+# lives in adaptive.cpp now, so the test links it directly instead of a
+# private copy of main.cpp.
+add_executable(adaptivetest src/test_adaptive.cpp src/adaptive.cpp src/app_state.cpp
+    src/config.cpp)
 target_link_libraries(adaptivetest PRIVATE voxel_core)
-
-# (source-file properties are directory-wide, which would rename main() in
-# the game too, so the test compiles a private copy of the file)
-configure_file(${CMAKE_SOURCE_DIR}/src/main.cpp
-    ${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp COPYONLY)
-target_sources(adaptivetest PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp)
-set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/adaptive_main.cpp PROPERTIES
-    COMPILE_DEFINITIONS "VOXELRT_TEST_MAIN=1")
 target_include_directories(adaptivetest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
-if(WIN32)
-    target_link_libraries(adaptivetest PRIVATE CUDA::cudart opengl32
-        ${GMP_LIBS} ${XRANDR_LIBRARY})
-else()
-    target_link_libraries(adaptivetest PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS}
-        ${GMP_LIBS} ${XRANDR_LIBRARY})
-endif()
-if(XRANDR_LIBRARY)
-    target_compile_definitions(adaptivetest PRIVATE VOXELRT_HAVE_XRANDR=1)
-endif()
-add_dependencies(adaptivetest voxelrt_optix_ptx)
-target_compile_options(adaptivetest PRIVATE
-    ${VOXELRT_CXX_O2}
-    ${VOXELRT_CUDA_OPT})
+target_link_libraries(adaptivetest PRIVATE CUDA::cudart)
+target_compile_options(adaptivetest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME adaptive_controller COMMAND adaptivetest)
 set_tests_properties(adaptive_controller PROPERTIES TIMEOUT 60)
 
