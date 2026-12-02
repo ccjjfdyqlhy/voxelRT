@@ -171,7 +171,9 @@ struct ChunkMeta {
     uint8_t lod8 = 0;   // whole-chunk dominant material: the 4th LOD level
                         // (the DDA renders the outer window shell at 8-unit
                         // steps, matching the far grid beyond the window)
-    uint8_t reserved[5]{};
+    uint8_t occupied4 = 0; // one bit per 4x4x4 large-cell group: lets the DDA
+                           // skip 4-unit empty space before falling back to 2
+    uint8_t reserved[4]{};
 };
 // ---------------------------------------------------------------- math
 HD inline float3 f3(float x, float y, float z) { return make_float3(x, y, z); }

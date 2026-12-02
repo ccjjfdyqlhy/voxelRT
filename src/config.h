@@ -122,6 +122,7 @@ struct Config {
     int   renderDenoise;    // 0/1 ATrous edge-aware denoiser
     int   renderBurst;      // burst samples before EMA (TEMP_FAST); 0 = off
     int   renderFreeze;     // 0/1 freeze frame when converged (TEMP_FAST)
+    int   cleanMode;        // 0/1 Plan B: deterministic 1-spp frames
     // ---- Atmosphere (Eclipse port, Atmosphere tab)
     int   atmoModel;             // 0 = Classic, 1 = Eclipse (default)
     float atmoSkyBrightness;     // 0.2..4.0

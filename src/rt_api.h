@@ -41,6 +41,7 @@ struct CamParams {
     // ---- multi-GPU frame split (set by rt_render per device; do not touch)
     int    reference = 0; // test-only: brute-force traversal and original launch layout
     int    reproject = 0; // retain validated history on camera motion
+    int    deterministic = 0; // Plan B: no stochastic shading, 1 spp clean frames
     int    cloudCache = 0; // optional lower-frequency directional cloud cache
     int    resetHistory = 0; // scene edits / lighting discontinuities
     int    tileY0 = 0;  // first absolute frame row rendered by this device
@@ -94,6 +95,10 @@ struct WorldGPU {
     float3           windowOrigin{};
     const float4* cloudMap = nullptr;
     int cloudMapW = 0, cloudMapH = 0;
+    // Directional clear-sky LUT: skyGradient is expensive per ray, so it is
+    // baked into this map and sampled like the cloud cache.
+    const float4* skyMap = nullptr;
+    int skyMapW = 0, skyMapH = 0;
     const ChunkMeta* meta = nullptr;
     int ringX = 0, ringY = 0, ringZ = 0;
     float3 lodCenter{};
