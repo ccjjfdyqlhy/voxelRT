@@ -2222,8 +2222,8 @@ void initGL(int rw, int rh) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glGenTextures(1, &g_tex);
     glBindTexture(GL_TEXTURE_2D, g_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ensureTexture(rw, rh);
 }
 
@@ -4130,6 +4130,18 @@ void cmdStats(int, char**) {
                 mins % 60, ph, pm, g_weather.name());
 }
 
+void cmdClean(int argc, char** argv) {
+    if (argc >= 2)
+        g_cfg.cleanMode = !strcmp(argv[1], "on") || !strcmp(argv[1], "1");
+    else
+        g_cfg.cleanMode = !g_cfg.cleanMode;
+    rt_set_trace_dist(g_cfg.cleanMode ? fminf(g_cfg.traceDist, 160.f)
+                                      : g_cfg.traceDist);
+    config_save();
+    consoleLogf(0, "clean mode %s (deterministic 1-spp frames)",
+                g_cfg.cleanMode ? "on" : "off");
+}
+
 void cmdPerf(int, char**) {
     consoleLogf(0, "frame %.1f ms (work %.1f)  res %dx%d  scale %.2f (adaptive %.2f%s)",
                 g_frameMs, g_frameWorkMs, rt_width(), rt_height(),
@@ -4214,6 +4226,7 @@ void registerConsoleCommands() {
     reg("screenshot", nullptr, "", "save the frame (like F2)", cmdScreenshot);
     reg("stats", nullptr, "", "world / window / sim summary", cmdStats);
     reg("perf", nullptr, "", "frame timing + cost model + adaptive state", cmdPerf);
+    reg("clean", nullptr, "[on|off]", "deterministic 1-spp clean frames (Plan B)", cmdClean);
     reg("reset", nullptr, "", "restart the path-trace accumulation", cmdReset);
     reg("probes", nullptr, "[reset|info]", "irradiance probe cache (+ live readback)", cmdProbes);
     reg("bodies", nullptr, "[clear]", "rigid bodies (hand tool)", cmdBodies);
@@ -5077,6 +5090,22 @@ int main() {
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
+        if (g_cfg.cleanMode) {
+            // Plan B: one deterministic sample, no history. Probes are read
+            // authoritatively (the loading screen warms them), refraction and
+            // clouds are deterministic, so this frame is complete as drawn.
+            cam.deterministic = 1;
+            cam.spp = 1;
+            cam.blend = 1.f;
+            cam.reproject = 0;
+            cam.resetHistory = 1;
+            cam.frame = 1;
+            cam.cloudCache = 1;
+            if (cam.denoiseRadius > 2) cam.denoiseRadius = 2;
+            // The far LOD covers beyond this, so the shorter fine budget does
+            // not show as a cutoff; it keeps the frame inside 70 fps.
+            rt_set_trace_dist(fminf(g_cfg.traceDist, 160.f));
+        }
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;
         if(rendering && !mapFullscreenOpen()){rt_render(cam);g_forceRender=false;}
@@ -5091,7 +5120,12 @@ int main() {
             const bool viewMovingNow = resetHistory ||
                 len3(eye - prevEyeBefore) > 1e-5f ||
                 len3(cfwd - prevFwdBefore) > 1e-5f;
-            stepAdaptiveResolution(rendering, g_frozen, viewMovingNow,
+            // clean frames are settled by construction: let the controller
+            // measure every one of them, and don't treat camera motion as a
+            // cheap sample (the cost does not depend on it any more)
+            stepAdaptiveResolution(rendering,
+                                   g_cfg.cleanMode ? true : g_frozen,
+                                   g_cfg.cleanMode ? false : viewMovingNow,
                                    rendering ? g_frameWorkMs : 0.f);
         }
 

@@ -123,6 +123,7 @@
     X(renderDenoise,        "render_denoise",         1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderBurst,          "render_burst",         256,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderFreeze,         "render_freeze",          1,    CFG_NO_I, CFG_NO_I, "%d") \
+    X(cleanMode,            "clean_mode",           1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(atmoModel,            "atmo_model",             1,    0,        1,       "%d") \
     X(atmoSkyGround,        "atmo_sky_ground",        1,    0,        1,       "%d") \
     X(atmoSkySteps,         "atmo_sky_steps",        10,    4,        24,      "%d") \

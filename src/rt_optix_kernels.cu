@@ -45,9 +45,17 @@ struct VoxelHitRecord {
 };
 
 extern "C" __global__ void __raygen__renderFrame() {
+    // OptiX raygen programs may not use shared memory / __syncthreads, so the
+    // sky is built per launch index here. The DDA kernel computes it per
+    // block instead (see renderKernel in renderer.cu).
     uint3 p=optixGetLaunchIndex();
+    SkyParams sky=makeSky(params.cam.dayTime,params.cam.atmo,params.cam.overcast,
+                          params.cam.pos.y+params.cam.originY);
+    sky.originX=params.cam.originX;
+    sky.originY=params.cam.originY;
+    sky.originZ=params.cam.originZ;
     renderPixel(params.cam,params.world,(int)p.x,(int)p.y,
-                params.accum,params.albedo,params.normal,params.depth);
+                params.accum,params.albedo,params.normal,params.depth,sky);
 }
 
 // voxel surfaces: built-in triangle intersection, closest hit writes payload

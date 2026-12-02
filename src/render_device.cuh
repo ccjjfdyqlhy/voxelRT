@@ -254,7 +254,12 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
             const ChunkMeta* meta = cachedMeta;
             int i2=(((cz&7)>>1)*4+((cy&7)>>1))*4+((cx&7)>>1);
             if(!meta->nonempty) {m=MAT_EMPTY;step=CHUNK;}
-            else if(!(meta->occupied2&(uint64_t(1)<<i2))) {m=MAT_EMPTY;step=2;}
+            else if(!(meta->occupied2&(uint64_t(1)<<i2))) {
+                // the 2-group is empty; skip the 4-group too when it is empty
+                int i4=(((cz&7)>>2)*2+((cy&7)>>2))*2+((cx&7)>>2);
+                step=(meta->occupied4&(uint8_t(1)<<i4))?2:4;
+                m=MAT_EMPTY;
+            }
             else if(cachedLodLevel == CHUNK) {step=CHUNK;m=meta->lod8;}
             else if(cachedLodLevel == 4) {step=4;m=meta->lod4[(((cz&7)>>2)*2+((cy&7)>>2))*2+((cx&7)>>2)];}
             else if(cachedLodLevel == 2) {step=2;m=meta->lod2[i2];}
@@ -1981,6 +1986,20 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
     return base * (1.f - cov) + lightCol * (powder * cov);
 }
 
+__device__ float4 skyLookup(const WorldGPU& w,float3 d) {
+    const float PI=3.14159265358979323846f;
+    float x=(atan2f(d.z,d.x)/(2*PI)+.5f)*w.skyMapW-.5f;
+    float y=acosf(clampf(d.y,-1,1))/PI*w.skyMapH-.5f;
+    int x0=(int)floorf(x),y0=(int)floorf(y);float tx=x-x0,ty=y-y0;
+    x0=(x0+w.skyMapW)%w.skyMapW;int x1=(x0+1)%w.skyMapW;
+    int y1=min(w.skyMapH-1,max(0,y0+1));y0=min(w.skyMapH-1,max(0,y0));
+    float4 a=w.skyMap[y0*w.skyMapW+x0],b=w.skyMap[y0*w.skyMapW+x1];
+    float4 c=w.skyMap[y1*w.skyMapW+x0],e=w.skyMap[y1*w.skyMapW+x1];
+    return make_float4(lerpf(lerpf(a.x,b.x,tx),lerpf(c.x,e.x,tx),ty),
+        lerpf(lerpf(a.y,b.y,tx),lerpf(c.y,e.y,tx),ty),
+        lerpf(lerpf(a.z,b.z,tx),lerpf(c.z,e.z,tx),ty),1.f);
+}
+
 __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
     const float PI=3.14159265358979323846f;
     float x=(atan2f(d.z,d.x)/(2*PI)+.5f)*w.cloudMapW-.5f;
@@ -1999,7 +2018,13 @@ __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
 __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
                            int quality,float density,float windSpeed,const WorldGPU* world=nullptr,
                            float towers=0.f) {
-    float3 col=skyGradient(s,d,&seed);
+    float3 col;
+    if (world && world->skyMap && world->skyMapW > 0) {
+        float4 sc = skyLookup(*world, d);
+        col = f3(sc.x, sc.y, sc.z);
+    } else {
+        col = skyGradient(s,d,&seed);
+    }
     if (s.atmo.model == ATMO_CLASSIC) {
         if(quality>=1)col=flatClouds(s,ro,d,col,windSpeed);
         if(quality>=2) {
@@ -2230,6 +2255,7 @@ struct RenderOpts {
     float cloudTowers;  // cumulonimbus development 0..1 (weather)
     float fogDensity;   // aerial fog extinction (weather)
     int   underwater;   // 1 = the eye is below the water surface
+    int   deterministic; // 1 = no stochastic shading (clean per-frame mode)
     // the camera and the size of one pixel at unit distance: the wave field
     // fades out the waves that are too short to be resolved
     float3 camPos;
@@ -2523,7 +2549,9 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         float pathLimit=bouncedDiffuse?fminf(w.traceDist,w.nearTraceDist):w.traceDist;
         if (!traceScene(w, ray, hit,pathLimit,medium)) {
             // volumetric clouds only for the first rays (cost control)
-            int cq = (b <= 1) ? opts.cloudQuality : 0;
+            int cq = opts.deterministic
+                         ? ((b == 0 && w.cloudMap) ? 2 : 0)
+                         : ((b <= 1) ? opts.cloudQuality : 0);
             float3 env = skyColor(sky, ray.o, ray.d, seed, cq,
                                   opts.cloudDensity, opts.windSpeed,&w,
                                   opts.cloudTowers);
@@ -2657,14 +2685,27 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 float ct = sqrtf(1.f - s2);
                 float r0 = (ior - 1.f) / (ior + 1.f); r0 *= r0;
                 float fr = r0 + (1.f - r0) * powf(1.f - ci, 5.f);
-                if (rnd(seed) < fr) doReflect = true;
+                const bool pickReflect = opts.deterministic ? (fr >= 0.5f)
+                                                            : (rnd(seed) < fr);
+                if (pickReflect) doReflect = true;
                 else {
                     doReflect = false;
                     rd = ray.d * eta + nl * (eta * ci - ct);
                     if (md->optical.y > 0.f) {
-                        // frost: jitter the refracted direction (acrylic, ice)
-                        rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
-                                     rnd(seed) - 0.5f) * md->optical.y;
+                        // frost: jitter the refracted direction (acrylic, ice).
+                        // Clean mode keys the jitter to the hit position, so it
+                        // is a fixed frosted pattern instead of per-frame noise;
+                        // other modes keep the stochastic sample.
+                        if (opts.deterministic) {
+                            uint32_t hs = (uint32_t)(hit.pos.x * 73856093.f) ^
+                                          (uint32_t)(hit.pos.y * 19349663.f) ^
+                                          (uint32_t)(hit.pos.z * 83492791.f);
+                            rd = rd + f3(rnd(hs) - 0.5f, rnd(hs) - 0.5f,
+                                         rnd(hs) - 0.5f) * md->optical.y;
+                        } else {
+                            rd = rd + f3(rnd(seed) - 0.5f, rnd(seed) - 0.5f,
+                                         rnd(seed) - 0.5f) * md->optical.y;
+                        }
                     }
                     if (md->tint.x != 1.f || md->tint.y != 1.f ||
                         md->tint.z != 1.f) {
@@ -2799,7 +2840,21 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             // ambient collapsed to the occluded floor everywhere submerged.
             float occ = 0.f;
             for (int k = 0; k < 4; ++k) {
-                Ray sr{ hit.pos + nl * 1e-3f, cosineDir(nl, seed) };
+                float3 aoDir;
+                if (opts.deterministic) {
+                    // four fixed taps in the surface frame: stable contact
+                    // shading without a per-pixel random hemisphere sample
+                    const float3 up = fabsf(nl.y) < 0.99f ? f3(0, 1, 0)
+                                                          : f3(1, 0, 0);
+                    const float3 bt = norm3(cross3(up, nl));
+                    const float3 bn = cross3(nl, bt);
+                    static const float ta[4] = {0.7f, -0.7f, 0.f, 0.f};
+                    static const float tb[4] = {0.f, 0.f, 0.7f, -0.7f};
+                    aoDir = norm3(nl + bt * ta[k] + bn * tb[k]);
+                } else {
+                    aoDir = cosineDir(nl, seed);
+                }
+                Ray sr{ hit.pos + nl * 1e-3f, aoDir };
                 Hit sh;
                 if (traceScene(w,sr,sh,1.5f,medium) && sh.t < 1.5f &&
                     sh.mat != medium)
@@ -2822,9 +2877,16 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             // flat floors would never reach the trust threshold).
             float3 ps = hit.pos + nl * 0.5f;
             float3 cached;
-            if (probeGI(w, ps, cached) && rnd(seed) >= 0.0625f) {
+            const bool ready = probeGI(w, ps, cached);
+            if (ready && (opts.deterministic || rnd(seed) >= 0.0625f)) {
                 L += T * cached; // the stable light, loaded from the cache
                 flushProbe();    // an earlier fresh hit still gets its due
+                break;
+            }
+            if (opts.deterministic) {
+                // Clean mode: never trace a random bounce. The direct sun and
+                // the analytic sky ambient above stand in until the probe
+                // warms (the loading screen warms the cache before play).
                 break;
             }
             // fresh path: keep the real continuation and attribute its
@@ -2904,15 +2966,12 @@ __device__ inline float3 tonemap(float3 c, float exposure, float contrast,
 }
 
 __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
-    float3* accum,float3* albedoAccum,float3* normalAccum,float* depthOut) {
+    float3* accum,float3* albedoAccum,float3* normalAccum,float* depthOut,
+    const SkyParams& sky) {
     if (px >= cam.width || ly >= cam.tileH) return;
     int py = cam.tileY0 + ly; // absolute frame row (ray gen + RNG stay global)
 
     int spp = max(cam.spp, 1);
-    SkyParams sky = makeSky(cam.dayTime, cam.atmo, cam.overcast, cam.pos.y + cam.originY);
-    sky.originX = cam.originX;
-    sky.originY = cam.originY;
-    sky.originZ = cam.originZ;
 
     RenderOpts opts;
     opts.bounces      = cam.bounces;
@@ -2925,6 +2984,7 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.cloudTowers  = cam.cloudTowers;
     opts.fogDensity   = cam.fogDensity;
     opts.underwater   = cam.underwater;
+    opts.deterministic = cam.deterministic;
     opts.camPos       = cam.pos;
     opts.pixAngle     = 2.f * cam.tanHalfFov / (float)max(cam.height, 1);
 
@@ -2943,6 +3003,7 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     for (int s = 0; s < spp; ++s) {
         uint32_t seed = base + s * 2246822519u;
         float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
+        if (cam.deterministic) { jx = 0.f; jy = 0.f; } // fixed sample grid
         float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
                   cam.tanHalfFov * cam.aspect;
         float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;

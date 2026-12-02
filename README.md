@@ -313,6 +313,23 @@ When ADAPTIVE RES is turned off the internal resolution is exactly
 **RESOLUTION MULT**, so switching the mode back and forth restores the
 hand-picked value instead of inheriting the last scale the controller chose.
 
+### Clean frames
+
+`clean` (or `clean_mode 1` in `config.cfg`) switches the renderer to a
+deterministic frame: one sample per pixel, no temporal history and no
+stochastic shading. Diffuse GI comes from the irradiance probes, refraction
+and frost use stable choices, clouds sample the cached sky, and a small FXAA
+pass softens the edges. The image is complete on the frame it is drawn, and
+two renders of the same view are byte-identical.
+
+The probes are warmed by the loading screen; after a significant daylight
+change they fall back to the analytic sun plus sky ambient until the view is
+reloaded. The clear sky is baked into a 512x256 directional LUT in eight
+bands per frame while the sun moves. Clean mode also keeps the fine-ray
+budget at 160 blocks; the far LOD covers beyond it.
+
+`clean off` returns to the path-traced temporal mode.
+
 The **LEGAL** tab lists the licenses of everything bundled or linked (GMP,
 LanaPixel, NVIDIA OptiX/CUDA); the same text is in `THIRD_PARTY_NOTICES.md`.
 

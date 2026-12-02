@@ -641,6 +641,15 @@ void World::buildMeta(int slot, const Chunk* c) {
             samples[k++]=materials[(((z*4+dz)*8)+(y*4+dy))*8+x*4+dx];
         meta.lod4[(z*2+y)*2+x]=dominant(samples,64);
     }
+    // A 4x4x4 group is empty only when all eight 2x2x2 groups inside it are.
+    for(int z=0;z<2;++z) for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
+        bool any=false;
+        for(int dz=0;dz<2;++dz) for(int dy=0;dy<2;++dy) for(int dx=0;dx<2;++dx) {
+            int i=(((z*2+dz)*4)+(y*2+dy))*4+x*2+dx;
+            any|=(meta.occupied2&(uint64_t(1)<<i))!=0;
+        }
+        if(any) meta.occupied4|=uint8_t(1)<<((z*2+y)*2+x);
+    }
     winMeta[slot]=meta;
     if (g_prepareBreakdown.enabled) { ++g_prepareBreakdown.metaBuilds; g_prepareBreakdown.buildMetaMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-metaBegin).count(); }
 }
