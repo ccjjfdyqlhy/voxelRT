@@ -64,12 +64,6 @@ uchar4*    g_hostfb = nullptr;   // pinned host copy (rt_optix_pixels)
 float*     g_hostDepth = nullptr; // pinned host copy (rt_optix_depth)
 CUdeviceptr d_params = 0;        // device buffer for optixLaunch pipelineParams
 
-// per-voxel texture table (concatenated RGBA8, see textures.cpp)
-uchar4*    d_texData = nullptr;
-int*       d_texOffset = nullptr;
-int*       d_texSize = nullptr;
-int        g_texCount = 0;
-
 // ------------------------------------------------------------------ world
 int  g_cX = 0, g_cY = 0, g_cZ = 0, g_nchunks = 0;
 
@@ -446,29 +440,6 @@ bool uploadSbt(const std::vector<int>* changed=nullptr) {
     return true;
 }
 
-[[maybe_unused]] bool uploadTextures() {
-    std::vector<unsigned char> data;
-    std::vector<int> offset, size;
-    tex_build_gpu(data, offset, size);
-    g_texCount = tex_count();
-    if (d_texData) { cudaFree((void*)d_texData); d_texData = nullptr; }
-    if (d_texOffset) { cudaFree((void*)d_texOffset); d_texOffset = nullptr; }
-    if (d_texSize) { cudaFree((void*)d_texSize); d_texSize = nullptr; }
-    if (data.empty()) return true;
-    CUDA_CHECK(cudaMalloc((void**)&d_texData, data.size()));
-    CUDA_CHECK(cudaMemcpy((void*)d_texData, data.data(), data.size(),
-                          cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc((void**)&d_texOffset, (size_t)(g_texCount + 1) * sizeof(int)));
-    CUDA_CHECK(cudaMalloc((void**)&d_texSize, (size_t)g_texCount * sizeof(int)));
-    CUDA_CHECK(cudaMemcpy((void*)d_texOffset, offset.data(),
-                          (size_t)(g_texCount + 1) * sizeof(int),
-                          cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)d_texSize, size.data(),
-                          (size_t)g_texCount * sizeof(int),
-                          cudaMemcpyHostToDevice));
-    return true;
-}
-
 // one chunk: re-mesh + rebuild its BLAS (and its SBT record is refreshed by
 // uploadSbt on the next sync)
 bool rebuildChunk(const World& w, int wci) {
@@ -662,9 +633,6 @@ void rt_optix_shutdown() {
     if (d_params) cudaFree((void*)d_params);
     if (g_hostfb) cudaFreeHost(g_hostfb);
     if (g_hostDepth) cudaFreeHost(g_hostDepth);
-    if (d_texData) cudaFree((void*)d_texData);
-    if (d_texOffset) cudaFree((void*)d_texOffset);
-    if (d_texSize) cudaFree((void*)d_texSize);
     if (g_pipeline) optixPipelineDestroy(g_pipeline);
     if (g_hitSphere) optixProgramGroupDestroy(g_hitSphere);
     if (g_hitVoxel) optixProgramGroupDestroy(g_hitVoxel);
@@ -680,7 +648,6 @@ void rt_optix_shutdown() {
     g_dInstances=g_dRaygen=g_dMiss=g_dHitgroup=g_dTemp=d_params=0;g_tempCap=0;
     g_compactSizeTable=0;g_compactSizeTableCap=0;g_pendingCompactions.clear();
     d_out=nullptr;d_depth=nullptr;g_hostfb=nullptr;g_hostDepth=nullptr;
-    d_texData=nullptr;d_texOffset=nullptr;d_texSize=nullptr;
 }
 
 bool rt_optix_sync(World& w) {
