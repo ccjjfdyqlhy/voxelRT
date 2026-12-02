@@ -9,6 +9,7 @@
 #include <X11/keysym.h>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -1095,9 +1096,21 @@ void keyName(int ks, char* out, int outSize) {
 
 } // namespace
 
+// Fit a tooltip line into the space the panel and the window actually have.
+// Long tips used to run past the right edge of the window.
+static void fitTip(char* out, int cap, const char* s, int maxW) {
+    if (maxW < 1) maxW = 1;
+    snprintf(out, cap, "%s", s);
+    if (textW(out, 1.f) <= maxW) return;
+    int n = (int)strlen(out);
+    while (n > 0 && textW(out, 1.f) + textW("...", 1.f) > maxW) out[--n] = 0;
+    if (n + 3 < cap) { out[n++] = '.'; out[n++] = '.'; out[n++] = '.'; out[n] = 0; }
+}
+
 // ---- options screen
 void uiOptionsDraw() {
     g_tooltip[0] = 0; // rebuilt from hover every frame
+    if (const char* t = std::getenv("VOXELRT_SMOKE_TIP")) setTip(t); // smoke
     optScrollStep();
     rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
     rect((float)opX(), (float)opY(), OP_W, OP_H, 0.05f, 0.05f, 0.08f, 0.92f);
@@ -1202,8 +1215,17 @@ void uiOptionsDraw() {
             g_tipAlpha = 0.f;
         }
         g_tipAlpha = smoothTo(g_tipAlpha, 1.f, 0.06f, g_dt);
+        int tx = opContentX() < 8 ? 8 : opContentX();
+        const int panelRight = opX() + OP_W - 14;
+        const int winRight = g_winW - 10;
+        const int right = panelRight < winRight ? panelRight : winRight;
+        char fitted[160];
+        fitTip(fitted, sizeof(fitted), g_tipShown, right - tx);
+        float ty = (float)(opY() + 20);
+        if (ty < 8.f) ty = 8.f;
+        if (ty > (float)(g_winH - LP_EM - 8)) ty = (float)(g_winH - LP_EM - 8);
         setCol(0.85f, 0.85f, 0.60f, g_tipAlpha);
-        drawText((float)opContentX(), opY() + 20.f, 1.0f, g_tipShown);
+        drawText((float)tx, ty, 1.0f, fitted);
     }
 
 }
