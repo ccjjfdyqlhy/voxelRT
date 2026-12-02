@@ -16,8 +16,8 @@ namespace {
 
 // Tabs run display -> render core -> world content -> hardware -> system.
 // The indexes are part of the VOXELRT_SMOKE_UI contract, so they are named.
-enum OptTab { TAB_GRAPHICS = 0, TAB_OVERLAY, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL };
-constexpr int OPT_TAB_COUNT = 6;
+enum OptTab { TAB_GRAPHICS = 0, TAB_OVERLAY, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL, TAB_ATMOS };
+constexpr int OPT_TAB_COUNT = 7;
 
 // ------------------------------------------------------------ options state
 int  g_optTab = TAB_GRAPHICS;
@@ -985,6 +985,209 @@ void overlayTabDraw() {
                  "Preview ghost transparency (0.05 = barely visible)");
 }
 
+
+// ---------------------------------------------------------------- atmosphere tab
+// Data-driven scrollable controls for every Eclipse atmosphere setting.
+enum AtmoCtrlKind { AC_HDR = 0, AC_CYCLE, AC_TOGGLE, AC_SLIDER_F, AC_SLIDER_I, AC_RESET };
+
+struct AtmoRowDef {
+    AtmoCtrlKind kind;
+    const char*  label;
+    void*        ptr;
+    float        lo, hi, step;
+    const char*  fmt;
+    int          cycleCount;
+    const char* (*cycleName)(int);
+    const char*  tip;
+};
+
+static const AtmoRowDef ATMO_ROWS[] = {
+    { AC_RESET,    "RESET ECLIPSE DEFAULTS", nullptr, 0,0,0, nullptr, 0, nullptr, "Restore all atmosphere settings to Eclipse defaults" },
+    { AC_HDR,      "SKY SCATTERING", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_CYCLE,    "ATMOS MODEL",    &g_cfg.atmoModel, 0,0,0, nullptr, ATMO_COUNT, atmoModelName, "Eclipse physical Rayleigh+Mie+Ozone atmosphere vs Classic sky" },
+    { AC_SLIDER_F, "SKY BRIGHTNESS", &g_cfg.atmoSkyBrightness, 0.2f, 4.0f, 0.05f, "%.2fX", 0, nullptr, "Overall Eclipse sky luminance multiplier" },
+    { AC_SLIDER_F, "RAYLEIGH R",     &g_cfg.atmoRayleighR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Red Rayleigh scattering coefficient (x1e-6)" },
+    { AC_SLIDER_F, "RAYLEIGH G",     &g_cfg.atmoRayleighG, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr, "Green Rayleigh scattering coefficient (x1e-5)" },
+    { AC_SLIDER_F, "RAYLEIGH B",     &g_cfg.atmoRayleighB, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr, "Blue Rayleigh scattering coefficient (x1e-5)" },
+    { AC_SLIDER_F, "MIE R",          &g_cfg.atmoMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Red aerosol Mie scattering coefficient (x1e-6)" },
+    { AC_SLIDER_F, "MIE G",          &g_cfg.atmoMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Green aerosol Mie scattering coefficient (x1e-6)" },
+    { AC_SLIDER_F, "MIE B",          &g_cfg.atmoMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Blue aerosol Mie scattering coefficient (x1e-6)" },
+    { AC_SLIDER_F, "MIE PHASE G",    &g_cfg.atmoMieGPhase, 0.f, 0.98f, 0.02f, "%.2f", 0, nullptr, "Forward scattering anisotropy around sun/moon" },
+    { AC_TOGGLE,   "SKY GROUND",     &g_cfg.atmoSkyGround, 0,0,0, nullptr, 0, nullptr, "Darken lower hemisphere below horizon" },
+    { AC_SLIDER_I, "SKY STEPS",      &g_cfg.atmoSkySteps, 4.f, 24.f, 1.f, "%.0f", 0, nullptr, "Ray-march steps through the planetary atmosphere" },
+
+    { AC_HDR,      "SUN & MOON", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_SLIDER_F, "SUN TEMP",       &g_cfg.atmoSunTemp, 1500.f, 12000.f, 100.f, "%.0f K", 0, nullptr, "Solar blackbody color temperature (Kelvin)" },
+    { AC_SLIDER_F, "SUN SIZE",       &g_cfg.atmoSunSize, 0.2f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Solar disk angular size multiplier" },
+    { AC_SLIDER_F, "MOON TEMP",      &g_cfg.atmoMoonTemp, 2000.f, 15000.f, 100.f, "%.0f K", 0, nullptr, "Lunar blackbody color temperature (Kelvin)" },
+    { AC_SLIDER_F, "MOON SIZE",      &g_cfg.atmoMoonSize, 0.2f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Lunar disk angular size multiplier" },
+    { AC_TOGGLE,   "CUSTOM MOON",    &g_cfg.atmoCustomMoon, 0,0,0, nullptr, 0, nullptr, "Independent tilted moon orbit (phases & solar eclipses)" },
+    { AC_SLIDER_F, "MOON TILT",      &g_cfg.atmoMoonTilt, -45.f, 45.f, 1.f, "%.0f DEG", 0, nullptr, "Moon orbital plane axial tilt" },
+    { AC_SLIDER_F, "MOON LATITUDE",  &g_cfg.atmoMoonLat, -89.f, 89.f, 1.f, "%.0f DEG", 0, nullptr, "Moon orbital latitude inclination" },
+    { AC_SLIDER_F, "MOON OFFSET",    &g_cfg.atmoMoonOffset, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Moon orbital phase offset (cycles)" },
+    { AC_TOGGLE,   "REAL MOON",      &g_cfg.atmoRealMoon, 0,0,0, nullptr, 0, nullptr, "Procedural lunar craters, maria & sun-lit phases" },
+
+    { AC_HDR,      "STARS & AURORA", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_CYCLE,    "STAR MODE",      &g_cfg.atmoStarMode, 0,0,0, nullptr, STAR_COUNT, starModeName, "Off / Classic grid / Blackbody Starbox" },
+    { AC_SLIDER_F, "STARS AMOUNT",   &g_cfg.atmoStarsAmount, 0.2f, 3.0f, 0.05f, "%.2f", 0, nullptr, "Star field density" },
+    { AC_SLIDER_F, "STARS BRIGHT",   &g_cfg.atmoStarsBrightness, 0.f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Star field brightness multiplier" },
+    { AC_CYCLE,    "AURORA",         &g_cfg.atmoAuroraMode, 0,0,0, nullptr, AURORA_COUNT, auroraModeName, "Night aurora curtains: Off / Cold biomes / Always" },
+    { AC_SLIDER_F, "AURORA BRIGHT",  &g_cfg.atmoAuroraBrightness, 0.f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Aurora intensity multiplier" },
+    { AC_SLIDER_F, "AURORA R",       &g_cfg.atmoAuroraR, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase R" },
+    { AC_SLIDER_F, "AURORA G",       &g_cfg.atmoAuroraG, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase G" },
+    { AC_SLIDER_F, "AURORA B",       &g_cfg.atmoAuroraB, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase B" },
+    { AC_TOGGLE,   "AURORA MOON FADE", &g_cfg.atmoAuroraMoonFade, 0,0,0, nullptr, 0, nullptr, "Dim aurora when the moon is high in the sky" },
+    { AC_SLIDER_I, "AURORA SAMPLES", &g_cfg.atmoAuroraSamples, 6.f, 24.f, 1.f, "%.0f", 0, nullptr, "Ray-march steps for aurora curtains" },
+
+    { AC_HDR,      "ECLIPSE CLOUDS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_CYCLE,    "CLOUD PHASE",    &g_cfg.atmoCloudPhase, 0,0,0, nullptr, CP_COUNT, cloudPhaseName, "Cloud scattering phase function (HG / Cornette-Shanks / HG-Draine)" },
+    { AC_SLIDER_F, "CLOUD SHADOWS",  &g_cfg.atmoCloudShadows, 0.f, 1.f, 0.05f, "%.2f", 0, nullptr, "Strength of cloud shadows cast onto terrain & fog" },
+    { AC_TOGGLE,   "L0 SMALL CUMULUS", &g_cfg.atmoCloudL0, 0,0,0, nullptr, 0, nullptr, "Enable lower cumulus layer" },
+    { AC_SLIDER_F, "L0 COVERAGE",    &g_cfg.atmoCloudL0Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Small cumulus coverage" },
+    { AC_SLIDER_F, "L0 HEIGHT",      &g_cfg.atmoCloudL0Height, 80.f, 500.f, 4.f, "%.0f", 0, nullptr, "Small cumulus base altitude" },
+    { AC_SLIDER_F, "L0 TALLNESS",    &g_cfg.atmoCloudL0Tall, 10.f, 200.f, 2.f, "%.0f", 0, nullptr, "Small cumulus vertical thickness" },
+    { AC_SLIDER_F, "L0 SCALE",       &g_cfg.atmoCloudL0Scale, 0.2f, 3.0f, 0.05f, "%.2f", 0, nullptr, "Cumulus horizontal noise scale" },
+    { AC_TOGGLE,   "L1 LARGE CUMULUS", &g_cfg.atmoCloudL1, 0,0,0, nullptr, 0, nullptr, "Enable mid-altitude large cumulus layer" },
+    { AC_SLIDER_F, "L1 COVERAGE",    &g_cfg.atmoCloudL1Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Large cumulus coverage" },
+    { AC_SLIDER_F, "L1 HEIGHT",      &g_cfg.atmoCloudL1Height, 120.f, 800.f, 10.f, "%.0f", 0, nullptr, "Large cumulus base altitude" },
+    { AC_SLIDER_F, "L1 TALLNESS",    &g_cfg.atmoCloudL1Tall, 20.f, 300.f, 5.f, "%.0f", 0, nullptr, "Large cumulus vertical thickness" },
+    { AC_TOGGLE,   "L2 ALTOSTRATUS", &g_cfg.atmoCloudL2, 0,0,0, nullptr, 0, nullptr, "Enable mid-high altostratus sheet" },
+    { AC_SLIDER_F, "L2 COVERAGE",    &g_cfg.atmoCloudL2Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Altostratus coverage" },
+    { AC_SLIDER_F, "L2 HEIGHT",      &g_cfg.atmoCloudL2Height, 200.f, 1200.f, 10.f, "%.0f", 0, nullptr, "Altostratus altitude" },
+    { AC_TOGGLE,   "L3 CIRRUS",      &g_cfg.atmoCloudL3, 0,0,0, nullptr, 0, nullptr, "Enable high-altitude curl-noise cirrus filaments" },
+    { AC_SLIDER_F, "L3 COVERAGE",    &g_cfg.atmoCloudL3Cov, 0.f, 1.f, 0.02f, "%.2f", 0, nullptr, "Cirrus filament coverage" },
+    { AC_SLIDER_F, "L3 HEIGHT",      &g_cfg.atmoCloudL3Height, 300.f, 2000.f, 20.f, "%.0f", 0, nullptr, "Cirrus altitude" },
+    { AC_CYCLE,    "CUMULONIMBUS",   &g_cfg.atmoCumulonimbus, 0,0,0, nullptr, CB_COUNT, cumulonimbusModeName, "Giant storm anvil towers: Off / Weather / Always" },
+    { AC_TOGGLE,   "CLOUD LIGHTNING",&g_cfg.atmoLightning, 0,0,0, nullptr, 0, nullptr, "Internal storm cloud lightning flashes" },
+    { AC_SLIDER_F, "LIGHTNING BRIGHT",&g_cfg.atmoLightningBright, 0.f, 3.f, 0.1f, "%.1fX", 0, nullptr, "Cloud lightning flash intensity" },
+
+    { AC_HDR,      "VOLUMETRIC FOG & HAZE", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_TOGGLE,   "VOLUMETRIC FOG", &g_cfg.atmoVlFog, 0,0,0, nullptr, 0, nullptr, "Enable volumetric light shafts & ground fog" },
+    { AC_SLIDER_F, "ATMOS HAZE",     &g_cfg.atmoHaze, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Rayleigh+Mie aerial perspective haze on distant terrain" },
+    { AC_TOGGLE,   "TIME-OF-DAY FOG",&g_cfg.atmoTodFog, 0,0,0, nullptr, 0, nullptr, "Modulate fog density across morning/noon/evening/night" },
+    { AC_SLIDER_F, "TOD FOG MULT",   &g_cfg.atmoTodFogMult, 0.f, 5.f, 0.05f, "%.2fX", 0, nullptr, "Global multiplier for time-of-day fog" },
+    { AC_SLIDER_F, "FOG HEIGHT",     &g_cfg.atmoFogHeight, -64.f, 200.f, 2.f, "%.0f", 0, nullptr, "Base altitude for ground fog falloff" },
+    { AC_SLIDER_F, "MORNING FOG",    &g_cfg.atmoFogMorning, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Morning mist density" },
+    { AC_SLIDER_F, "NOON FOG",       &g_cfg.atmoFogNoon, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Noon fog density" },
+    { AC_SLIDER_F, "EVENING FOG",    &g_cfg.atmoFogEvening, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Evening fog density" },
+    { AC_SLIDER_F, "NIGHT FOG",      &g_cfg.atmoFogNight, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Night fog density" },
+    { AC_SLIDER_F, "RAIN FOG",       &g_cfg.atmoFogRain, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Extra fog density during rain" },
+    { AC_SLIDER_F, "FOG MIE R",      &g_cfg.atmoFogMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie red extinction" },
+    { AC_SLIDER_F, "FOG MIE G",      &g_cfg.atmoFogMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie green extinction" },
+    { AC_SLIDER_F, "FOG MIE B",      &g_cfg.atmoFogMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie blue extinction" },
+
+    { AC_HDR,      "RAINBOW", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { AC_CYCLE,    "RAINBOW",        &g_cfg.atmoRainbowMode, 0,0,0, nullptr, RB_COUNT, rainbowModeName, "Anti-solar rainbow: Off / After Rain / Always" },
+    { AC_SLIDER_F, "RAINBOW BRIGHT", &g_cfg.atmoRainbowBright, 0.f, 3.f, 0.05f, "%.2fX", 0, nullptr, "Rainbow arc intensity" },
+    { AC_SLIDER_F, "RAINBOW DIST",   &g_cfg.atmoRainbowDist, 50.f, 1000.f, 10.f, "%.0f", 0, nullptr, "Distance threshold for rainbow appearance" },
+};
+constexpr int ATMO_ROW_COUNT = (int)(sizeof(ATMO_ROWS) / sizeof(ATMO_ROWS[0]));
+float g_atmoSliderAnim[ATMO_ROW_COUNT] = {};
+float g_atmoToggleAnim[ATMO_ROW_COUNT] = {};
+
+void atmoSliderApply(int i, int mouseX) {
+    if (i < 0 || i >= ATMO_ROW_COUNT) return;
+    const AtmoRowDef& d = ATMO_ROWS[i];
+    if (d.kind != AC_SLIDER_F && d.kind != AC_SLIDER_I) return;
+    int x, y, w, h;
+    rnSliderRect(i, x, y, w, h);
+    float t = (float)(mouseX - x) / (float)w;
+    if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
+    float v = d.lo + t * (d.hi - d.lo);
+    if (d.step > 0.f) v = roundf(v / d.step) * d.step;
+    if (v < d.lo) v = d.lo; else if (v > d.hi) v = d.hi;
+    if (d.kind == AC_SLIDER_F) {
+        float* p = (float*)d.ptr;
+        if (fabsf(*p - v) > 1e-5f) { *p = v; config_save(); }
+    } else {
+        int* p = (int*)d.ptr;
+        int iv = (int)lroundf(v);
+        if (*p != iv) { *p = iv; config_save(); }
+    }
+}
+
+void atmosTabDraw() {
+    for (int i = 0; i < ATMO_ROW_COUNT; ++i) {
+        const AtmoRowDef& d = ATMO_ROWS[i];
+        int y = rnRowY(i);
+        if (y < opViewBottom() - 60 || y > opViewTop() + 60) continue;
+
+        if (d.kind == AC_HDR) {
+            setCol(0.55f, 0.85f, 1.f, 0.95f);
+            drawText((float)opContentX(), (float)y + 5.f, 1.0f, d.label);
+            rect((float)opContentX(), (float)y + 1.f, (float)opContentW(), 1.f,
+                 0.45f, 0.70f, 0.90f, 0.35f);
+            continue;
+        }
+        if (d.kind == AC_RESET) {
+            int bx = opContentX(), by = y + 2, bw = 210, bh = RN_CTRL_H;
+            bool hover = inRect(g_mx, g_my, bx, by, bw, bh);
+            if (hover) setTip(d.tip);
+            const float hv = hoverAnim(widgetKeyId(4900, widgetX(bx), widgetY(by)), hover);
+            rect((float)bx, (float)by, (float)bw, (float)bh,
+                 0.16f + 0.25f * hv, 0.12f + 0.20f * hv, 0.14f + 0.25f * hv, 0.9f);
+            borderRect((float)bx, (float)by, (float)bw, (float)bh, 1.f,
+                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
+            setCol(1.f, 1.f, 1.f, 1.f);
+            drawTextCentered(bx + bw * 0.5f, by + bh * 0.5f, 1.0f, d.label);
+            continue;
+        }
+
+        rnLabel(i, d.label);
+
+        if (d.kind == AC_TOGGLE) {
+            int* p = (int*)d.ptr;
+            bool on = (*p != 0);
+            int x, ty, w, h;
+            rnToggleRect(i, x, ty, w, h);
+            bool hover = inRect(g_mx, g_my, x, ty, w, h);
+            if (hover) setTip(d.tip);
+            const float hv = hoverAnim(widgetKeyId(4000 + i, widgetX(x), widgetY(ty)), hover);
+            const float o = g_atmoToggleAnim[i] = smoothTo(g_atmoToggleAnim[i], on ? 1.f : 0.f, 0.07f, g_dt);
+            if (o > 0.002f)
+                rect((float)x, (float)ty, (float)w, (float)h,
+                     0.10f + 0.20f * o, 0.10f + 0.45f * o, 0.14f + 0.76f * o, 0.85f + 0.05f * o);
+            if (hv > 0.002f && o < 0.5f)
+                rect((float)x, (float)ty, (float)w, (float)h,
+                     0.35f, 0.55f, 0.85f, 0.9f * hv * (1.f - o * 2.f));
+            borderRect((float)x, (float)ty, (float)w, (float)h, 1.f,
+                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
+            setCol(1.f, 1.f, 1.f, 1.f);
+            drawTextCentered(x + w * 0.5f, ty + h * 0.5f, 1.0f, on ? "ON" : "OFF");
+        } else if (d.kind == AC_CYCLE) {
+            int* p = (int*)d.ptr;
+            int x = rnCtrlX(), ty = y + 4, w = RN_CTRL_W, h = RN_CTRL_H;
+            bool hover = inRect(g_mx, g_my, x, ty, w, h);
+            if (hover) setTip(d.tip);
+            const float hv = hoverAnim(widgetKeyId(4500 + i, widgetX(x), widgetY(ty)), hover);
+            rect((float)x, (float)ty, (float)w, (float)h,
+                 0.10f + 0.25f * hv, 0.10f + 0.45f * hv,
+                 0.14f + 0.71f * hv, 0.85f + 0.05f * hv);
+            borderRect((float)x, (float)ty, (float)w, (float)h, 1.f,
+                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
+            setCol(1.f, 1.f, 1.f, 1.f);
+            drawTextCentered(x + w * 0.5f, ty + h * 0.5f, 1.0f, d.cycleName(*p));
+        } else {
+            float val = (d.kind == AC_SLIDER_F) ? *(float*)d.ptr : (float)(*(int*)d.ptr);
+            int x, sy, w, h;
+            rnSliderRect(i, x, sy, w, h);
+            if (inRect(g_mx, g_my, x - 6, sy - 8, w + 12, h + 16)) setTip(d.tip);
+            char vbuf[32];
+            snprintf(vbuf, sizeof(vbuf), d.fmt, val);
+            rnValueText(i, vbuf);
+            rect((float)x, (float)sy, (float)w, (float)h, 0.08f, 0.08f, 0.10f, 0.9f);
+            float t = (val - d.lo) / (d.hi - d.lo);
+            if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
+            g_atmoSliderAnim[i] = smoothTo(g_atmoSliderAnim[i], t, 0.05f, g_dt);
+            const float ta = g_atmoSliderAnim[i];
+            rect((float)x, (float)sy, w * ta, (float)h, 0.30f, 0.55f, 0.90f, 1.f);
+            borderRect((float)x, (float)sy, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
+            float kx = x + w * ta;
+            rect(kx - 4.f, sy - 4.f, 8.f, h + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- legal tab
 // Third-party notices (THIRD_PARTY_NOTICES.md, compiled in through
 // src/third_party_notices.h). The body is plain wrapped text; the rows are
@@ -1129,6 +1332,7 @@ int optContentHeight() {
         case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * G_ROW_PITCH; below = 12; break;
         case TAB_RENDERER: last = 6 + 19 * RN_ROW;           below = 4;  break;
         case TAB_OVERLAY:  last = 6 + 11 * RN_ROW;           below = 4;  break;
+        case TAB_ATMOS:    last = 6 + (ATMO_ROW_COUNT - 1) * RN_ROW; below = 8; break;
         case TAB_INFRA:
             below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
             break;
@@ -1210,7 +1414,7 @@ void uiOptionsDraw() {
     drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
     // same order as the enum: display, overlay, render core, hardware,
     // controls, legal
-    const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Overlay", "Renderer", "Infra", "Keybind", "Legal" };
+    const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Overlay", "Renderer", "Infra", "Keybind", "Legal", "Atmosphere" };
     // the selected tab keeps a bar that slides between the rows
     {
         const float want = (float)(opY() + OP_H - 90 - g_optTab * 46);
@@ -1258,6 +1462,9 @@ void uiOptionsDraw() {
     } else if (g_optTab == TAB_INFRA) {
         infraTabDraw();
         defaultTip = "GPU strategy applies instantly (the world re-uploads)";
+    } else if (g_optTab == TAB_ATMOS) {
+        atmosTabDraw();
+        defaultTip = "Eclipse atmospheric scattering, clouds, fog, aurora & rainbow (wheel scrolls)";
     } else if (g_optTab == TAB_LEGAL) {
         legalTabDraw();
         defaultTip = "Third-party licenses of everything bundled or linked";
@@ -1485,6 +1692,46 @@ void uiOptionsClick(int x, int y) {
                 return;
             }
         }
+    } else if (g_optTab == TAB_ATMOS) {
+        for (int i = 0; i < ATMO_ROW_COUNT; ++i) {
+            const AtmoRowDef& d = ATMO_ROWS[i];
+            int ry = rnRowY(i);
+            if (ry < opViewBottom() - 40 || ry > opViewTop() + 40) continue;
+            if (d.kind == AC_RESET) {
+                int bx = opContentX(), by = ry + 2, bw = 210, bh = RN_CTRL_H;
+                if (inRect(x, y, bx, by, bw, bh)) {
+                    atmoResetDefaults();
+                    config_save();
+                    return;
+                }
+            } else if (d.kind == AC_TOGGLE) {
+                int bx, by, bw, bh;
+                rnToggleRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx, by, bw, bh)) {
+                    int* p = (int*)d.ptr;
+                    *p = *p ? 0 : 1;
+                    config_save();
+                    return;
+                }
+            } else if (d.kind == AC_CYCLE) {
+                int bx = rnCtrlX(), by = ry + 4, bw = RN_CTRL_W, bh = RN_CTRL_H;
+                if (inRect(x, y, bx, by, bw, bh)) {
+                    int* p = (int*)d.ptr;
+                    int dir = (x < bx + bw / 2) ? -1 : 1;
+                    *p = (*p + dir + d.cycleCount) % d.cycleCount;
+                    config_save();
+                    return;
+                }
+            } else if (d.kind == AC_SLIDER_F || d.kind == AC_SLIDER_I) {
+                int bx, by, bw, bh;
+                rnSliderRect(i, bx, by, bw, bh);
+                if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
+                    g_dragSlider = i;
+                    atmoSliderApply(i, x);
+                    return;
+                }
+            }
+        }
     } else if (g_optTab == TAB_OVERLAY) {
         int bx, by, bw, bh;
         for (int k = 0; k < 8; ++k) {
@@ -1539,6 +1786,7 @@ void uiOptionsMouseDrag() {
     if (g_optTab == TAB_RENDERER) rnSliderApplyMouse(g_dragSlider, g_mx);
     else if (g_optTab == TAB_GRAPHICS) sliderApplyMouse(g_dragSlider, g_mx);
     else if (g_optTab == TAB_OVERLAY) overlaySliderApply(g_dragSlider, g_mx);
+    else if (g_optTab == TAB_ATMOS) atmoSliderApply(g_dragSlider, g_mx);
     else if (g_optTab == TAB_INFRA && g_dragSlider == IF_DRAG_SPLIT)
         infraSplitApply(g_mx);
 }

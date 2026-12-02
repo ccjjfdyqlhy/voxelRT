@@ -600,107 +600,656 @@ __device__ float fbm2(float2 p, int oct) {
     return s;
 }
 
-struct SkyParams {
-    float3 sunDir, sunCol;
-    float  sunI, daylight, time;
-    float  originX, originY, originZ; // absolute window corner: cloud noise
-                             // and the cloud layer altitude are evaluated in
-                             // absolute space so the sky does not jump when
-                             // the render window re-centers
-    float  overcast = 0.f;     // weather: sky desaturation 0..1
-};
+// ==================================================================
+// Atmosphere & Sky (Classic VoxelRT + Eclipse Atmospheric Port)
+// ==================================================================
 
-// weather over the sun: overcast eats the direct light and greys its colour
-__device__ inline void weatherSky(SkyParams& s, float overcast) {
-    s.overcast = overcast;
-    s.sunI *= 1.f - 0.82f * overcast;
-    s.sunCol = lerp3(s.sunCol, f3(0.62f, 0.66f, 0.72f), overcast * 0.7f);
+__device__ inline float smoothstepf(float e0, float e1, float x) {
+    float t = clampf((x - e0) / (e1 - e0), 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
 }
 
-__device__ SkyParams makeSky(float t) {
-    const float DAY_LEN = 600.f; // seconds per full day at speed 1
+__device__ inline float3 srgbToLinear3(float3 c) {
+    return f3(powf(fmaxf(c.x, 0.f), 2.2f),
+              powf(fmaxf(c.y, 0.f), 2.2f),
+              powf(fmaxf(c.z, 0.f), 2.2f));
+}
+
+// Eclipse blackbody color temperature curve (from tempate_shader/lib/util.glsl)
+__device__ inline float3 blackbodyColor(float tempK) {
+    tempK = fmaxf(tempK, 500.f);
+    float t = powf(tempK, -1.5f);
+    float lt = logf(tempK);
+    float3 col;
+    col.x = 220000.f * t + 0.58039215686f;
+    col.y = tempK > 6500.f ? (138039.215686f * t + 0.72156862745f)
+                           : (0.39231372549f * lt - 2.44549019608f);
+    col.z = 0.76078431372f * lt - 5.68078431373f;
+    col = fmin3(fmax3(col, f3(0.f, 0.f, 0.f)), f3(1.f, 1.f, 1.f));
+    if (tempK < 1000.f) col = col * (tempK * 0.001f);
+    return srgbToLinear3(col);
+}
+
+// HSV -> RGB (from tempate_shader/lib/hsv.glsl, used for rainbow)
+__device__ inline float3 hsvToRgb3(float3 c) {
+    float h = c.x * 6.f;
+    float f = h - floorf(h);
+    float p = c.z * (1.f - c.y);
+    float q = c.z * (1.f - f * c.y);
+    float t = c.z * (1.f - (1.f - f) * c.y);
+    int sector = ((int)floorf(h)) % 6;
+    if (sector < 0) sector += 6;
+    switch (sector) {
+        case 0:  return f3(c.z, t, p);
+        case 1:  return f3(q, c.z, p);
+        case 2:  return f3(p, c.z, t);
+        case 3:  return f3(p, q, c.z);
+        case 4:  return f3(t, p, c.z);
+        default: return f3(c.z, p, q);
+    }
+}
+
+struct SkyParams {
+    float3 sunDir, sunCol;
+    float3 moonDir, moonCol;
+    float3 ambientSky, sunTrans;
+    float  sunI, moonI, daylight, time;
+    float  eclipseFactor = 1.f;
+    float  originX = 0.f, originY = 0.f, originZ = 0.f;
+    float  overcast = 0.f;
+    AtmoParams atmo{};
+};
+
+// ---------------- Physical atmosphere helpers (ROBOBO_sky.glsl)
+constexpr float kAtmoPlanetR = 6731e3f;
+constexpr float kAtmoHeight  = 110e3f;
+constexpr float kAtmoScaleR  = 8.0e3f;
+constexpr float kAtmoScaleM  = 1.2e3f;
+
+__device__ inline float3 atmoRayleighCoeff(const AtmoParams& a) {
+    return f3(a.rayleighR * 1e-6f, a.rayleighG * 1e-5f, a.rayleighB * 1e-5f);
+}
+__device__ inline float3 atmoMieCoeff(const AtmoParams& a) {
+    return f3(a.mieR * 1e-6f, a.mieG * 1e-6f, a.mieB * 1e-6f);
+}
+__device__ inline float3 atmoOzoneCoeff() {
+    // ozoneCrossSection * (airNumberDensity * 8e-6 * 0.2e-6)
+    return f3(1.80697e-7f, 1.31605e-7f, 7.88212e-9f);
+}
+
+// Altitude above planet surface (m) -> (rayleigh, mie, ozone) densities
+__device__ inline float3 atmoDensityAlt(float alt) {
+    float r = expf(-alt / kAtmoScaleR);
+    float m = expf(-alt / kAtmoScaleM);
+    float o = expf(-fmaxf(0.f, 35000.f - alt) * (1.f / 5000.f)) *
+              expf(-fmaxf(0.f, alt - 35000.f) * (1.f / 15000.f));
+    return f3(r, m, o);
+}
+
+// Stable ray-sphere intersection from ro = (0, kAtmoPlanetR + alt, 0) against
+// sphere of radius kAtmoPlanetR + sphereDelta. Avoids R^2 cancellation in f32.
+__device__ inline bool atmoRsiAlt(float alt, float3 dir, float sphereDelta,
+                                  float& t0, float& t1) {
+    float b = (kAtmoPlanetR + alt) * dir.y;
+    float diff = alt - sphereDelta;
+    float c = diff * (2.f * kAtmoPlanetR + alt + sphereDelta);
+    float disc = b * b - c;
+    if (disc < 0.f) { t0 = t1 = -1.f; return false; }
+    float sd = sqrtf(disc);
+    t0 = -b - sd;
+    t1 = -b + sd;
+    return t1 >= 0.f;
+}
+
+// Compute altitude above kAtmoPlanetR at distance t along ray from (0, R+alt, 0)
+__device__ inline float atmoAltAt(float alt0, float3 dir, float t) {
+    float r0 = kAtmoPlanetR + alt0;
+    float dy = 2.f * r0 * dir.y * t + t * t;
+    float r  = sqrtf(fmaxf(r0 * r0 + dy, 1.f));
+    return alt0 + dy / (r + r0);
+}
+
+__device__ inline float3 atmoOpticalDepth(float alt0, float3 dir,
+                                          const AtmoParams& a, int steps) {
+    float t0, t1;
+    if (!atmoRsiAlt(alt0, dir, kAtmoHeight, t0, t1) || t1 <= 0.f)
+        return f3(0.f, 0.f, 0.f);
+    float ds = t1 / (float)steps;
+    float3 airmass = f3(0.f, 0.f, 0.f);
+    for (int i = 0; i < steps; ++i) {
+        float alt = fmaxf(0.f, atmoAltAt(alt0, dir, ((float)i + 0.5f) * ds));
+        airmass += atmoDensityAlt(alt);
+    }
+    airmass *= ds;
+    float3 kR = atmoRayleighCoeff(a), kM = atmoMieCoeff(a), kO = atmoOzoneCoeff();
+    return kR * airmass.x + kM * airmass.y + kO * airmass.z;
+}
+
+__device__ inline float3 atmoTransmittance(float alt0, float3 dir,
+                                           const AtmoParams& a, int steps) {
+    float3 od = atmoOpticalDepth(alt0, dir, a, steps);
+    return f3(expf(-od.x), expf(-od.y), expf(-od.z));
+}
+
+__device__ inline float skyRayleighPhase(float cosTheta) {
+    const float rPI = 0.318309886f;
+    return (cosTheta * 0.1f + 0.28f) * rPI;
+}
+
+__device__ inline float skyMiePhase(float cosTheta, float g) {
+    const float rPI = 0.318309886f;
+    float gg = g * g;
+    float d = fmaxf(1.f + gg - 2.f * g * cosTheta, 1e-4f);
+    return (1.f - gg) * 0.25f * rPI * powf(d, -1.5f);
+}
+
+// Compute sun/moon vectors and sky illumination parameters.
+// `eyeYAbs` is absolute world Y of the viewer (for atmosphere transmittance).
+__device__ inline SkyParams makeSky(float t, const AtmoParams& atmo = AtmoParams{},
+                                    float overcast = 0.f, float eyeYAbs = 64.f) {
+    const float DAY_LEN = 600.f;
     float a = t * 6.2831853f / DAY_LEN;
-    SkyParams s;
-    s.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
-    float dl = clampf((s.sunDir.y + 0.08f) / 0.30f, 0.f, 1.f);
-    s.daylight = dl * dl * (3.f - 2.f * dl);
-    s.sunI = 2.6f * s.daylight;
-    s.sunCol = lerp3(f3(1.0f, 0.96f, 0.88f), f3(1.0f, 0.50f, 0.22f),
-                     clampf(1.f - s.sunDir.y * 2.5f, 0.f, 1.f) * 0.8f);
+    SkyParams s{};
     s.time = t;
+    s.overcast = overcast;
+    s.atmo = atmo;
+    s.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
+
+    if (atmo.model == ATMO_CLASSIC) {
+        float dl = clampf((s.sunDir.y + 0.08f) / 0.30f, 0.f, 1.f);
+        s.daylight = dl * dl * (3.f - 2.f * dl);
+        s.sunI = 2.6f * s.daylight * (1.f - 0.82f * overcast);
+        s.sunCol = lerp3(f3(1.0f, 0.96f, 0.88f), f3(1.0f, 0.50f, 0.22f),
+                         clampf(1.f - s.sunDir.y * 2.5f, 0.f, 1.f) * 0.8f);
+        s.sunCol = lerp3(s.sunCol, f3(0.62f, 0.66f, 0.72f), overcast * 0.7f);
+        s.moonDir = -s.sunDir;
+        s.moonCol = f3(0.85f, 0.90f, 1.0f);
+        s.moonI = 0.0f;
+        s.sunTrans = f3(1.f, 1.f, 1.f);
+        s.ambientSky = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f), s.daylight);
+        return s;
+    }
+
+    // ---- Eclipse moon orbit (CUSTOM_MOON_ROTATION)
+    if (atmo.customMoon) {
+        const float deg2rad = 0.0174532925f;
+        float dayFrac = t / DAY_LEN;
+        // 8-day synodic lunar month -> moon lags behind sun and sweeps phases
+        float ma = (dayFrac * (7.f / 8.f) + atmo.moonOffset) * 6.2831853f;
+        float tilt = atmo.moonTilt * deg2rad;
+        float lat  = (atmo.moonLatitude - 40.f) * deg2rad * 0.35f;
+        float3 base = f3(cosf(ma) * 0.71f, sinf(ma), 0.32f);
+        // Apply axial tilt & latitude inclination
+        float ct = cosf(tilt), st = sinf(tilt);
+        float cl = cosf(lat),  sl = sinf(lat);
+        float y1 = base.y * ct - base.z * st;
+        float z1 = base.y * st + base.z * ct;
+        float x2 = base.x * cl - z1 * sl;
+        float z2 = base.x * sl + z1 * cl;
+        s.moonDir = norm3(f3(x2, y1, z2));
+        s.eclipseFactor = smoothstepf(0.004f, 0.065f, len3(s.sunDir - s.moonDir));
+    } else {
+        s.moonDir = -s.sunDir;
+        s.eclipseFactor = 1.f;
+    }
+
+    float eyeAlt = fmaxf(0.f, eyeYAbs - 64.f);
+    s.sunTrans = atmoTransmittance(eyeAlt, s.sunDir, atmo, 6);
+
+    float dl = smoothstepf(-0.08f, 0.16f, s.sunDir.y);
+    s.daylight = dl;
+    float sunVis = smoothstepf(-0.03f, 0.07f, s.sunDir.y);
+    float3 baseSunCol = blackbodyColor(atmo.sunTemp);
+    s.sunCol = baseSunCol * s.sunTrans;
+    s.sunI = 3.1f * sunVis * s.eclipseFactor * (1.f - 0.82f * overcast);
+    s.sunCol = lerp3(s.sunCol, f3(0.62f, 0.66f, 0.72f), overcast * 0.7f);
+
+    float moonPhase = atmo.customMoon
+        ? (0.5f * (1.f - dot3(s.sunDir, s.moonDir)))
+        : 0.75f;
+    float moonVis = smoothstepf(-0.03f, 0.10f, s.moonDir.y);
+    s.moonCol = blackbodyColor(atmo.moonTemp);
+    s.moonI = 0.22f * moonVis * (0.15f + 0.85f * moonPhase) * (1.f - 0.75f * overcast);
+
+    // Ambient sky estimate matching Eclipse's skyGroundCol
+    float3 dayAmb = f3(0.24f, 0.34f, 0.50f) * atmo.skyBrightness *
+                    lerp3(f3(1.f, 1.f, 1.f), s.sunTrans * 1.1f + f3(0.15f, 0.12f, 0.18f), 0.35f);
+    float3 twilightAmb = f3(0.14f, 0.10f, 0.16f) * atmo.skyBrightness;
+    float3 nightAmb = s.moonCol * (0.04f + 0.08f * moonVis * moonPhase) + f3(0.025f, 0.035f, 0.06f);
+    float tw = smoothstepf(-0.12f, 0.04f, s.sunDir.y) * (1.f - smoothstepf(0.04f, 0.28f, s.sunDir.y));
+    s.ambientSky = lerp3(nightAmb, dayAmb, dl);
+    s.ambientSky = lerp3(s.ambientSky, twilightAmb, tw * 0.55f) * s.eclipseFactor +
+                   nightAmb * (1.f - s.eclipseFactor);
+    s.ambientSky = lerp3(s.ambientSky,
+                         f3(0.32f, 0.35f, 0.40f) * (0.15f + 0.85f * dl),
+                         overcast * 0.65f);
     return s;
 }
 
-__device__ float3 skyGradient(const SkyParams& s, float3 d) {
-    float t = clampf(d.y * 0.5f + 0.5f, 0.f, 1.f);
-    float3 hor = lerp3(f3(0.030f, 0.045f, 0.080f), f3(0.70f, 0.78f, 0.86f), s.daylight);
-    float3 zen = lerp3(f3(0.008f, 0.012f, 0.030f), f3(0.18f, 0.40f, 0.82f), s.daylight);
-    // warm band near the horizon at sunrise / sunset
-    float band = clampf(1.f - fabsf(d.y) * 3.f, 0.f, 1.f) *
-                 clampf(1.f - fabsf(s.sunDir.y) * 4.f, 0.f, 1.f);
-    hor = lerp3(hor, f3(1.0f, 0.42f, 0.16f), band * 0.7f);
-    float3 col = lerp3(hor, zen, t);
-    // overcast: the blue is beaten out of the sky and a flat grey sheet
-    // takes over (stars and sun glow fade with it via the same blend)
-    if (s.overcast > 0.f) {
-        float lum = dot3(col, f3(0.299f, 0.587f, 0.114f));
-        col = lerp3(col, f3(lum, lum, lum) * f3(0.82f, 0.85f, 0.92f) +
-                        s.sunCol * (s.daylight * 0.10f),
-                    s.overcast * 0.85f);
+__device__ inline void weatherSky(SkyParams& s, float overcast) {
+    s = makeSky(s.time, s.atmo, overcast, fmaxf(0.f, s.originY + 64.f));
+}
+
+// ---------------- Eclipse atmospheric scattering (ROBOBO_sky.glsl)
+__device__ inline float3 eclipseAtmosphere(const SkyParams& s, float3 d,
+                                           float eyeAlt, float jitter,
+                                           float3& outTransmittance) {
+    const AtmoParams& a = s.atmo;
+    float planetGround = 1.f;
+    if (a.skyGround) {
+        float hRel = clampf(1.f - fmaxf(eyeAlt - a.cloudL0Height, 0.f) / 100.f, 0.f, 1.f);
+        float d1 = expf(-1.f * powf(fmaxf(-d.y * 10.f + 0.1f, 0.f), 2.f));
+        float d2 = expf(-100.f * powf(fmaxf(-d.y * 5.f + 0.1f, 0.f), 2.f));
+        planetGround = lerpf(d1, d2, hRel);
+    } else {
+        float t = clampf(d.y + 1.f, 0.f, 1.f);
+        planetGround = t * t;
     }
-    // sun disk + glow
-    float sdv = dot3(d, s.sunDir);
-    if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight *
-                                (1.f - s.overcast * 0.9f);
-    if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight *
-                                (1.f - s.overcast * 0.95f);
-    // moon (opposite the sun) + faint halo
-    float mv = dot3(d, -s.sunDir);
-    if (mv > 0.f)       col += f3(0.85f, 0.90f, 1.0f) * powf(mv, 256.f) * 0.10f;
-    if (mv > 0.99965f)  col += f3(0.85f, 0.90f, 1.0f) * 0.9f;
-    // stars at night
-    if (s.daylight < 0.3f) {
-        float3 q = d * 400.f;
-        float h = hash13(f3(floorf(q.x), floorf(q.y), floorf(q.z)));
-        if (h > 0.9985f)
-            col += f3(1.f, 1.f, 1.f) * ((h - 0.9985f) / 0.0015f) *
-                   (0.3f - s.daylight) * 2.2f;
+
+    float tA0, tA1;
+    if (!atmoRsiAlt(eyeAlt, d, kAtmoHeight, tA0, tA1)) {
+        outTransmittance = f3(1.f, 1.f, 1.f);
+        return f3(0.f, 0.f, 0.f);
+    }
+    float tP0, tP1;
+    bool hitPlanet = atmoRsiAlt(eyeAlt, d, -kAtmoPlanetR * 0.002f, tP0, tP1);
+    float sd0 = (hitPlanet && tP0 < 0.f) ? tP1 : fmaxf(tA0, 0.f);
+    float sd1 = (hitPlanet && tP0 > 0.f) ? tP0 : tA1;
+    if (sd1 <= sd0) {
+        outTransmittance = f3(1.f, 1.f, 1.f);
+        return f3(0.f, 0.f, 0.f);
+    }
+
+    const int iSteps = max(4, min(a.skySteps, 24));
+    const int jSteps = 4;
+    float stepSize = (sd1 - sd0) / (float)iSteps;
+
+    float cosSun  = dot3(d, s.sunDir);
+    float cosMoon = dot3(d, s.moonDir);
+    float pR_sun  = skyRayleighPhase(cosSun),  pM_sun  = skyMiePhase(cosSun, a.mieAnisotropy);
+    float pR_moon = skyRayleighPhase(cosMoon), pM_moon = skyMiePhase(cosMoon, a.mieAnisotropy);
+
+    float3 kR = atmoRayleighCoeff(a), kM = atmoMieCoeff(a), kO = atmoOzoneCoeff();
+
+    float3 scatSun = f3(0.f, 0.f, 0.f);
+    float3 scatMoon = f3(0.f, 0.f, 0.f);
+    float3 scatAmb = f3(0.f, 0.f, 0.f);
+    outTransmittance = f3(1.f, 1.f, 1.f);
+
+    float highSun = clampf(powf(fmaxf(s.sunDir.y + 0.6f, 0.f), 5.f), 0.f, 1.f) * 3.f;
+    float lowSun  = clampf((1.f - fabsf(s.sunDir.y)) * 3.f - highSun, 1.f, 2.f);
+
+    for (int i = 0; i < iSteps; ++i) {
+        float t = sd0 + ((float)i + 0.34f * jitter) * stepSize;
+        float alt = fmaxf(0.f, atmoAltAt(eyeAlt, d, t));
+        float3 dens = atmoDensityAlt(alt);
+        float3 stepAir = dens * stepSize;
+        float3 stepOD = kR * stepAir.x + kM * stepAir.y + kO * stepAir.z;
+
+        float3 stepT = f3(expf(-stepOD.x), expf(-stepOD.y), expf(-stepOD.z));
+        float3 frac = f3(
+            stepOD.x > 1e-6f ? (1.f - stepT.x) / stepOD.x : 1.f,
+            stepOD.y > 1e-6f ? (1.f - stepT.y) / stepOD.y : 1.f,
+            stepOD.z > 1e-6f ? (1.f - stepT.z) / stepOD.z : 1.f
+        );
+        float3 vis = outTransmittance * frac;
+
+        float3 sunT = atmoTransmittance(alt, s.sunDir, a, jSteps);
+        float3 sScat = kR * (stepAir.x * pR_sun) + kM * (stepAir.y * pM_sun);
+        scatSun += sScat * vis * sunT * planetGround;
+
+        float3 moonT = atmoTransmittance(alt, s.moonDir, a, jSteps);
+        float3 mScat = kR * (stepAir.x * pR_moon) + kM * (stepAir.y * pM_moon);
+        scatMoon += mScat * vis * moonT * planetGround;
+
+        float3 aScat = kR * stepAir.x + kM * stepAir.y;
+        scatAmb += aScat * vis * lowSun;
+
+        outTransmittance = outTransmittance * stepT;
+    }
+
+    float sunEcl = a.customMoon
+        ? lerpf(1.f, s.eclipseFactor, smoothstepf(-1.f, 0.175f, d.y))
+        : 1.f;
+    float3 sunBase  = blackbodyColor(a.sunTemp) * (28.f * sunEcl);
+    float3 moonBase = blackbodyColor(a.moonTemp) * (0.28f * (0.25f + 0.75f * smoothstepf(-0.15f, 0.2f, s.moonDir.y)));
+    float3 bgFloor  = s.ambientSky * 0.55f;
+
+    float3 col = scatAmb * bgFloor + scatSun * sunBase + scatMoon * moonBase;
+    col *= a.skyBrightness;
+
+    // Eclipse rain sky blending (prepare4.fsh): dampens blue sky below clouds
+    if (s.overcast > 0.f) {
+        float hRelClouds = clampf(1.f - fmaxf(eyeAlt - a.cloudL0Height, 0.f) / 200.f, 0.f, 1.f);
+        float lum = dot3(col, f3(0.299f, 0.587f, 0.114f));
+        float3 ovCol = f3(lum, lum, lum) * f3(0.82f, 0.85f, 0.92f) +
+                       s.sunCol * (s.daylight * 0.10f);
+        float w = clampf(1.f - expf(-5.f * powf(clampf(-d.y + 0.9f, 0.f, 1.f), 2.f)), 0.f, 1.f) *
+                  (0.4f + 0.6f * hRelClouds) * s.overcast * 0.85f;
+        col = lerp3(col, ovCol, w);
     }
     return col;
 }
 
+// ---------------- Eclipse stars (lib/stars.glsl)
+__device__ inline float starFieldValue(float3 p, float thresh) {
+    float h = hash13(p);
+    return clampf((h - thresh) / (1.f - thresh), 0.f, 1.f);
+}
+
+__device__ inline float stableStarField(float3 p, float thresh) {
+    float fx = fract1(p.x), fy = fract1(p.y);
+    float3 fl = f3(floorf(p.x), floorf(p.y), floorf(p.z));
+    float v1 = starFieldValue(fl, thresh);
+    float v2 = starFieldValue(fl + f3(0, 1, 0), thresh);
+    float v3 = starFieldValue(fl + f3(1, 0, 0), thresh);
+    float v4 = starFieldValue(fl + f3(1, 1, 0), thresh);
+    return (v1 * (1.f - fx) + v3 * fx) * (1.f - fy) +
+           (v2 * (1.f - fx) + v4 * fx) * fy;
+}
+
+__device__ inline float hash12Star(float2 co) {
+    float s = fract1(co.x * 12.9898f + co.y * 78.233f);
+    return fract1(sinf(6.2831853f * s) * 43758.5453f);
+}
+
+__device__ inline float starPlane(float3 dir, float3& starCol) {
+    const float scale = 1.f / 600.f;
+    float az = fmaxf(1e-3f, fabsf(dir.z));
+    float2 basePos = f2(dir.x * (0.4f / scale) / az, dir.y * (0.4f / scale) / az);
+    float2 pos = f2(floorf(basePos.x), floorf(basePos.y));
+    float2 center = f2(pos.x + 0.5f, pos.y + 0.5f);
+    float dx = basePos.x - center.x, dy = basePos.y - center.y;
+    float d2 = dx * dx + dy * dy;
+    float color = 0.f;
+    starCol = f3(0.f, 0.f, 0.f);
+    if (hash12Star(f2(pos.x * scale, pos.y * scale)) > 0.997f) {
+        const float r = 0.4f;
+        float bright = expf(-d2 / (2.f * r * r));
+        float rv = hash12Star(f2(pos.x * 0.5f, pos.y * 0.5f));
+        color = rv * (0.3f * sinf(rv * 5.f + rv) + 0.7f) * bright;
+        float tempHash = hash12Star(center);
+        float temp = tempHash * tempHash * tempHash * (19000.f - 5500.f) + 5500.f;
+        starCol = blackbodyColor(temp) * 2.f;
+    }
+    return color * dir.z * dir.z;
+}
+
+__device__ inline float3 eclipseStars(const SkyParams& s, float3 d) {
+    const AtmoParams& a = s.atmo;
+    if (a.starMode == STAR_OFF || a.starsBrightness <= 1e-4f)
+        return f3(0.f, 0.f, 0.f);
+
+    // Rotate celestial sphere slowly with dayTime
+    float ang = s.time * 6.2831853f / 600.f * 0.25f;
+    float ca = cosf(ang), sa = sinf(ang);
+    float3 rd = norm3(f3(d.x * ca - d.z * sa, d.y, d.x * sa + d.z * ca));
+
+    float nightVis = smoothstepf(0.08f, -0.14f, s.sunDir.y);
+    if (a.customMoon) {
+        // Stars briefly appear during total solar eclipse!
+        nightVis = fmaxf(nightVis, (1.f - s.eclipseFactor) * 0.85f);
+    }
+    if (nightVis <= 1e-4f) return f3(0.f, 0.f, 0.f);
+
+    float3 starCol = f3(1.f, 1.f, 1.f);
+    float intensity = 0.f;
+    if (a.starMode == STAR_CLASSIC) {
+        float st = fmaxf(1.f - stableStarField(rd * 300.f, 0.99f), 0.f);
+        intensity = a.starsBrightness * expf(st * -20.f / fmaxf(a.starsAmount, 0.1f)) * 2.5f;
+    } else {
+        float3 c1, c2, c3;
+        float b = starPlane(rd, c1) +
+                  starPlane(f3(rd.y, rd.z, rd.x), c2) +
+                  starPlane(f3(rd.z, rd.x, rd.y), c3);
+        starCol = c1 + c2 + c3;
+        float st = fmaxf(1.f - sqrtf(fmaxf(b, 0.f)), 0.f);
+        intensity = 12.f * a.starsBrightness * expf(st * -20.f / fmaxf(a.starsAmount, 0.1f));
+    }
+    return starCol * (intensity * nightVis);
+}
+
+// ---------------- Eclipse aurora (lib/aurora.glsl by nimitz, adapted)
+__device__ inline float auroraTri(float x) {
+    return clampf(fabsf(fract1(x) - 0.5f), 0.01f, 0.49f);
+}
+
+__device__ inline float2 auroraTri2(float2 p) {
+    float tx = auroraTri(p.x);
+    float ty = auroraTri(p.y);
+    return f2(tx + ty, auroraTri(tx + p.y));
+}
+
+__device__ inline float auroraTriNoise2D(float2 p, float animTime) {
+    float z = 1.8f, z2 = 2.5f, rz = 0.f;
+    float a0 = p.x * 0.06f;
+    float c0 = cosf(a0), s0 = sinf(a0);
+    p = f2(p.x * c0 - p.y * s0, p.x * s0 + p.y * c0);
+    float2 bp = p;
+    float ar = animTime * 0.06f;
+    float cr = cosf(ar), sr = sinf(ar);
+    for (int i = 0; i < 3; ++i) {
+        float2 dg = auroraTri2(f2(bp.x * 1.75f, bp.y * 1.75f));
+        dg = f2((dg.x * cr - dg.y * sr) * 0.75f,
+                (dg.x * sr + dg.y * cr) * 0.75f);
+        p = f2(p.x - dg.x / z2, p.y - dg.y / z2);
+        bp = f2(bp.x * 1.3f, bp.y * 1.3f);
+        z2 *= 0.45f;
+        z  *= 0.42f;
+        float sc = 1.21f + (rz - 1.f) * 0.02f;
+        p = f2(p.x * sc, p.y * sc);
+        rz += auroraTri(p.x + auroraTri(p.y)) * z;
+        // -m2 rotation
+        const float c2 = 0.95534f, s2 = 0.29552f;
+        p = f2(-(p.x * c2 - p.y * s2), -(p.x * s2 + p.y * c2));
+    }
+    return clampf(1.f / powf(fmaxf(rz * 29.f, 1e-4f), 1.6f), 0.f, 0.55f);
+}
+
+__device__ inline float3 eclipseAurora(const SkyParams& s, float3 d, float noise) {
+    const AtmoParams& a = s.atmo;
+    if (a.auroraMode == AURORA_OFF || a.auroraBrightness <= 1e-4f)
+        return f3(0.f, 0.f, 0.f);
+    if (s.sunDir.y > 0.02f) return f3(0.f, 0.f, 0.f);
+    float amount = (a.auroraMode == AURORA_ALWAYS) ? 1.f : a.biomeAurora;
+    if (amount <= 1e-4f) return f3(0.f, 0.f, 0.f);
+    if (a.auroraMoonFade && s.moonDir.y > 0.1f) return f3(0.f, 0.f, 0.f);
+
+    float fade = d.y * 2.f + 0.4f;
+    if (fade <= 0.05f) return f3(0.f, 0.f, 0.f);
+
+    float atmoGround = 1.f - exp2f(-50.f * powf(clampf(d.y + 0.025f, 0.f, 1.f), 2.f));
+    if (atmoGround <= 1e-4f) return f3(0.f, 0.f, 0.f);
+
+    const int samples = max(6, min(a.auroraSamples, 24));
+    const float mult = 3.5f;
+    float3 col = f3(0.f, 0.f, 0.f), avgCol = f3(0.f, 0.f, 0.f);
+    float hashJ = 0.05f * noise;
+
+    for (int i = 0; i < samples; ++i) {
+        float mI = mult * (float)i;
+        float of = hashJ * smoothstepf(0.f, 12.f, mI);
+        float pt = (0.8f + powf(mI, 1.4f) * 0.0016f) / fade - of;
+        float2 zx = f2(d.z * pt, d.x * pt);
+        float rzt = auroraTriNoise2D(zx, s.time);
+        float3 col2 = f3((sinf(a.auroraR + mI * 0.063f) * 0.5f + 0.5f) * rzt,
+                         (sinf(a.auroraG + mI * 0.063f) * 0.5f + 0.5f) * rzt,
+                         (sinf(a.auroraB + mI * 0.063f) * 0.5f + 0.5f) * rzt);
+        avgCol = lerp3(avgCol, col2, 0.12f);
+        col += avgCol * exp2f(-mI * 0.05f - 2.5f);
+    }
+
+    float3 auroraCol = f3(powf(fmaxf(col.x, 0.f), 1.45f),
+                          powf(fmaxf(col.y, 0.f), 1.45f),
+                          powf(fmaxf(col.z, 0.f), 1.45f)) * 1.15f;
+    if (a.auroraMoonFade)
+        auroraCol *= smoothstepf(0.1f, 0.f, s.moonDir.y);
+    auroraCol *= smoothstepf(0.0f, -0.1f, s.sunDir.y);
+    return auroraCol * (atmoGround * amount * a.auroraBrightness * (1.f - 0.8f * s.overcast));
+}
+
+// ---------------- Eclipse Sun, Solar Corona & Real Moon (sky_gradient.glsl)
+__device__ inline float3 eclipseDrawSun(float cosY, float3 sunCol, float sunSize) {
+    float c0 = cosf(0.00930841686f * 3.2f * sunSize);
+    float c1 = cosf(0.00930841686f * 2.2f * sunSize);
+    float disk = powf(smoothstepf(c0, c1, cosY), 3.f);
+    return sunCol * (disk * 24.f);
+}
+
+__device__ inline float3 eclipseCorona(float3 d, float3 sunDir, float3 moonDir,
+                                       float sunSize) {
+    float smDist = len3(sunDir - moonDir);
+    if (smDist >= 0.035f) return f3(0.f, 0.f, 0.f);
+    float3 tangent = norm3(cross3(sunDir, f3(0.f, 1.f, 0.f)));
+    if (len3(tangent) < 1e-4f) tangent = f3(1.f, 0.f, 0.f);
+    float3 binormal = cross3(sunDir, tangent);
+    float3 diff = d - sunDir;
+    float u = dot3(diff, tangent), v = dot3(diff, binormal);
+    float r = sqrtf(u * u + v * v);
+    float sunR = acosf(0.9984f) * sunSize;
+    float rn = r / fmaxf(sunR, 1e-5f);
+    float ang = atan2f(v, u);
+    float streamers = 0.65f + 0.35f * sinf(ang * 7.f + 0.5f) * cosf(ang * 3.f - 1.1f);
+    float glow = expf(-fmaxf(rn - 0.9f, 0.f) * 2.2f) * smoothstepf(0.75f, 1.05f, rn);
+    float vis = smoothstepf(0.035f, 0.003f, smDist);
+    return f3(0.95f, 0.97f, 1.0f) * (glow * streamers * vis * 3.5f);
+}
+
+__device__ inline float3 eclipseDrawMoon(const SkyParams& s, float3 d,
+                                         float& occludeStars) {
+    const AtmoParams& a = s.atmo;
+    float cosTheta = dot3(d, s.moonDir);
+    float edge = cosf(0.034641f * a.moonSize);
+    float shape = clampf((cosTheta - edge) / fmaxf(1.f - edge, 1e-6f), 0.f, 1.f);
+    if (shape <= 1e-5f) return f3(0.f, 0.f, 0.f);
+
+    if (!a.realMoon) {
+        occludeStars *= fmaxf(1.f - shape * 5.f, 0.f);
+        return s.moonCol * (shape * 1.4f);
+    }
+
+    float sPow = powf(shape, 0.15f);
+    occludeStars *= fmaxf(1.f - sPow * 50.f, 0.f);
+
+    float3 tangent = norm3(cross3(s.moonDir, f3(0.f, 1.f, 0.f)));
+    if (len3(tangent) < 1e-4f) tangent = f3(1.f, 0.f, 0.f);
+    float3 binormal = cross3(s.moonDir, tangent);
+    float3 diff = d - s.moonDir;
+    float moonR = acosf(0.9994f) * a.moonSize;
+    float u = dot3(diff, tangent) / (2.f * moonR) + 0.5f;
+    float v = -dot3(diff, binormal) / (2.f * moonR) + 0.5f;
+    float px = 2.f * u - 1.f, py = 2.f * v - 1.f;
+    float rad2 = px * px + py * py;
+    if (rad2 >= 1.f) return f3(0.f, 0.f, 0.f);
+    float pz = sqrtf(1.f - rad2);
+
+    // Spherical lunar surface normal & procedural maria / craters
+    float3 localDir = f3(px, py, pz);
+    float3 worldN = norm3(tangent * localDir.x - binormal * localDir.y - s.moonDir * localDir.z);
+
+    float maria = fbm3(localDir * 3.2f + f3(1.7f, 4.3f, 2.1f), 4);
+    float craters = fbm3(localDir * 14.f + f3(7.1f, 3.9f, 5.4f), 3);
+    float albedo = clampf(0.45f + (maria - 0.5f) * 0.7f + (craters - 0.5f) * 0.25f, 0.18f, 1.0f);
+
+    // Perturb normal slightly for crater relief
+    float3 craterGrad = f3(craters - 0.5f, (maria - 0.5f) * 0.5f, 0.f);
+    worldN = norm3(worldN + tangent * (craterGrad.x * 0.35f) + binormal * (craterGrad.y * 0.35f));
+
+    float sunLight = dot3(worldN, s.sunDir);
+    float phaseMask = smoothstepf(-0.20f, 0.35f, sunLight);
+    float earthshine = 0.03f;
+    float horizonTint = smoothstepf(0.08f, -0.03f, s.moonDir.y);
+    float3 tint = f3(1.f, 1.f - 0.35f * horizonTint, 1.f - 0.55f * horizonTint);
+    return s.moonCol * tint * (albedo * (phaseMask + earthshine) * sPow * 2.2f);
+}
+
+// ---------------- Classic + Eclipse skyGradient entry
+__device__ float3 skyGradient(const SkyParams& s, float3 d, uint32_t* seedOpt = nullptr) {
+    if (s.atmo.model == ATMO_CLASSIC) {
+        float t = clampf(d.y * 0.5f + 0.5f, 0.f, 1.f);
+        float3 hor = lerp3(f3(0.030f, 0.045f, 0.080f), f3(0.70f, 0.78f, 0.86f), s.daylight);
+        float3 zen = lerp3(f3(0.008f, 0.012f, 0.030f), f3(0.18f, 0.40f, 0.82f), s.daylight);
+        float band = clampf(1.f - fabsf(d.y) * 3.f, 0.f, 1.f) *
+                     clampf(1.f - fabsf(s.sunDir.y) * 4.f, 0.f, 1.f);
+        hor = lerp3(hor, f3(1.0f, 0.42f, 0.16f), band * 0.7f);
+        float3 col = lerp3(hor, zen, t);
+        if (s.overcast > 0.f) {
+            float lum = dot3(col, f3(0.299f, 0.587f, 0.114f));
+            col = lerp3(col, f3(lum, lum, lum) * f3(0.82f, 0.85f, 0.92f) +
+                            s.sunCol * (s.daylight * 0.10f),
+                        s.overcast * 0.85f);
+        }
+        float sdv = dot3(d, s.sunDir);
+        if (sdv > 0.f)      col += s.sunCol * powf(sdv, 64.f) * 0.45f * s.daylight *
+                                    (1.f - s.overcast * 0.9f);
+        if (sdv > 0.9993f)  col += s.sunCol * 24.f * s.daylight *
+                                    (1.f - s.overcast * 0.95f);
+        float mv = dot3(d, -s.sunDir);
+        if (mv > 0.f)       col += f3(0.85f, 0.90f, 1.0f) * powf(mv, 256.f) * 0.10f;
+        if (mv > 0.99965f)  col += f3(0.85f, 0.90f, 1.0f) * 0.9f;
+        if (s.daylight < 0.3f) {
+            float3 q = d * 400.f;
+            float h = hash13(f3(floorf(q.x), floorf(q.y), floorf(q.z)));
+            if (h > 0.9985f)
+                col += f3(1.f, 1.f, 1.f) * ((h - 0.9985f) / 0.0015f) *
+                       (0.3f - s.daylight) * 2.2f;
+        }
+        return col;
+    }
+
+    // ---- Eclipse Sky
+    float jitter = seedOpt ? rnd(*seedOpt) : 0.5f;
+    float eyeAlt = fmaxf(0.f, s.originY + 64.f);
+    float3 trans;
+    float3 col = eclipseAtmosphere(s, d, eyeAlt, jitter, trans);
+
+    float atmoGround = 1.f - exp2f(-50.f * powf(clampf(d.y + 0.025f, 0.f, 1.f), 2.f));
+    float occludeStars = 1.f;
+    float clearVis = 1.f - s.overcast * 0.92f;
+
+    float3 celestial = f3(0.f, 0.f, 0.f);
+    // Sun + Eclipse Corona
+    if (s.atmo.customMoon) {
+        celestial += eclipseCorona(d, s.sunDir, s.moonDir, s.atmo.sunSize);
+    }
+    celestial += eclipseDrawSun(dot3(d, s.sunDir), s.sunCol * s.eclipseFactor, s.atmo.sunSize);
+    celestial += eclipseDrawMoon(s, d, occludeStars);
+    celestial += eclipseStars(s, d) * occludeStars;
+
+    // Atmosphere transmittance dims celestial bodies close to the horizon
+    col += celestial * trans * (atmoGround * clearVis);
+
+    // Aurora (night sky curtains)
+    col += eclipseAurora(s, d, jitter);
+    return col;
+}
+
 // ==================================================================
-// Clouds: re-implemented after shader/atmosphere/clouds_*.glsl
-// (Derivative Shaders style), scaled to this world's units.
+// Clouds: Classic (Derivative Shaders) + Eclipse 5-Layer Cloud System
 // ==================================================================
 
 struct CloudProps {
     float altitude, thickness, coverage, density;
     float sunlighting, skylighting;
     float noiseScale;
-    float towers;        // 0..1: cumulonimbus vertical development
-    float top;           // march bound: altitude + thickness*(1+5*towers)
+    float towers;
+    float top;
 };
 
 __device__ CloudProps cloudProps(float density, float towers) {
     CloudProps cp;
-    // the slab sits above every overworld summit (peaks reach ~96) so it
-    // is always overhead; the sky islands at 1024+ still fly above it
     cp.altitude    = 128.f;
     cp.thickness   = 22.f;
     cp.coverage    = 1.0f;
     cp.density     = density;
     cp.sunlighting = 1.0f;
     cp.skylighting = 1.0f;
-    cp.noiseScale  = 0.055f;          // their 4e-4 is planetary-scale
+    cp.noiseScale  = 0.055f;
     cp.towers      = clampf(towers, 0.f, 1.f);
     cp.top         = cp.altitude + cp.thickness * (1.f + 5.f * cp.towers);
     return cp;
 }
 
-// cumulonimbus mask: a very low-frequency field picks the columns that grow
-// towers; inside one, the local slab top rises with a soft dome profile.
-// towers == 0 keeps the mask empty everywhere (the classic slab).
 __device__ float cloudTowerField(const CloudProps& cp, float3 pos, float3 wind,
                                  float& localTop) {
     localTop = cp.altitude + cp.thickness;
@@ -709,30 +1258,42 @@ __device__ float cloudTowerField(const CloudProps& cp, float3 pos, float3 wind,
                      pos.z * 0.0085f - wind.z * 0.4f);
     float tm = vnoise2(tpos) * 0.7f +
                vnoise2(f2(tpos.x * 2.3f + 11.7f, tpos.y * 2.3f + 5.1f)) * 0.3f;
-    // towers grow where the mask exceeds (1 - towers); soft edge
     float u = clampf((tm - (1.f - cp.towers - 0.08f)) / 0.16f, 0.f, 1.f);
     float t = u * u * (3.f - 2.f * u);
     if (t <= 0.f) return 0.f;
-    // dome profile: full height across the core, tapering at the rim; the
-    // anvil spreads the top out a little (real cumulonimbus behaviour)
     localTop = cp.altitude + cp.thickness +
                t * (cp.top - cp.altitude - cp.thickness);
     return t;
 }
 
 __device__ float3 cloudWind(float t, float speed) {
-    return f3(0.02f, 0.002f, 0.01f) * (t * speed);  // wind_speed multiplier
+    return f3(0.02f, 0.002f, 0.01f) * (t * speed);
 }
 
-// Cornette-Shanks phase (their MiePhaseClouds lobes)
 __device__ float csPhase(float cosT, float g) {
     float gg = g * g;
     float a = (1.f - gg) / (2.f + gg) * 3.f * 0.31830989f;
-    float b = (1.f + cosT * cosT) * powf(1.f + gg - 2.f * g * cosT, -1.5f);
+    float b = (1.f + cosT * cosT) * powf(fmaxf(1.f + gg - 2.f * g * cosT, 1e-4f), -1.5f);
     return a * b * 0.125f;
 }
 
-// their GetNoiseDetail: per-ray detail from direction octaves
+// Eclipse cloud phase functions (CLOUD_PHASE: 0 HG, 1 CS, 2 HG-Draine)
+__device__ inline float eclipseCloudPhase(float x, int mode, float g) {
+    float gg = g * g;
+    float denom = fmaxf(1.f + gg - 2.f * g * x, 1e-4f);
+    if (mode == CP_HG) {
+        return (1.f - gg) * 0.25f * 0.31830989f * powf(denom, -1.5f);
+    } else if (mode == CP_CS) {
+        return (3.f * (1.f - gg) * (1.f + x * x)) /
+               (25.132741f * (2.f + gg) * powf(denom, 1.5f));
+    } else {
+        const float a = 0.9f;
+        return ((1.f - gg) * (1.f + a * x * x)) /
+               (4.f * (1.f + (a * (1.f + 2.f * gg)) / 3.f) * 3.1415926f * powf(denom, 1.5f));
+    }
+}
+
+// ---------------- Classic clouds (used when ATMO_CLASSIC is selected)
 __device__ float cloudNoiseDetail(float3 dir, float3 wind) {
     float3 wd = dir * 48.f;
     float p = vnoise3(wd - wind);
@@ -747,12 +1308,8 @@ __device__ float cloudNoiseDetail(float3 dir, float3 wind) {
     return p - 0.15f;
 }
 
-// their CloudVolumeDensity (octScale 3.0, octWeight 0.5)
 __device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
                               int steps, float noiseDetail) {
-    // tower mask first: outside a tower column the local top is the plain
-    // slab top, and cells above it drop out immediately (the march bound is
-    // the tower ceiling, so this early-out is what keeps towers cheap)
     float localTop;
     float tower = cloudTowerField(cp, pos, wind, localTop);
     if (pos.y > localTop) return 0.f;
@@ -771,14 +1328,12 @@ __device__ float cloudVolDens(const CloudProps& cp, float3 pos, float3 wind,
     float nh = clampf((pos.y - cp.altitude) / (localTop - cp.altitude), 0.f, 1.f);
     float heightAtt = clampf(nh * 6.6f, 0.f, 1.f) *
                       clampf((1.f - nh) * 2.f, 0.f, 1.f);
-    // coverage == 1: remap ternary skipped (as in the source)
     density *= heightAtt * 1.9f;
     density -= heightAtt * 0.9f + nh * 0.5f + 0.1f;
-    density *= 1.f + tower * 1.6f;   // convective towers are dense
+    density *= 1.f + tower * 1.6f;
     return clampf(density * 3.f * cp.density, 0.f, 1.f);
 }
 
-// their CloudVolumeSunLightOD: 4 light samples, doubling step
 __device__ float cloudSunOD(const CloudProps& cp, float3 pos, float3 sunDir,
                             float3 wind, float lightNoise) {
     const int N = 4;
@@ -787,16 +1342,13 @@ __device__ float cloudSunOD(const CloudProps& cp, float3 pos, float3 sunDir,
     float3 rp = pos;
     float od = 0.f;
     for (int i = 0; i < N; ++i) {
-        rp += st;
-        st = st * 2.f;
+        rp += st; st = st * 2.f;
         float d = cloudVolDens(cp, rp + st * lightNoise, wind, 5, 1.f);
-        if (d < 1e-4f) continue;
-        od += d;
+        if (d >= 1e-4f) od += d;
     }
     return od * rayLen * 0.12f;
 }
 
-// their CloudVolumeSkyLightOD: 2 upward samples, doubling step
 __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
                             float lightNoise) {
     const int N = 2;
@@ -805,35 +1357,20 @@ __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
     float3 rp = pos;
     float od = 0.f;
     for (int i = 0; i < N; ++i) {
-        rp += st;
-        st = st * 2.f;
+        rp += st; st = st * 2.f;
         float d = cloudVolDens(cp, rp + st * lightNoise, wind, 3, 1.f);
-        if (d < 1e-4f) continue;
-        od += d;
+        if (d >= 1e-4f) od += d;
     }
     return od * rayLen * 0.04f;
 }
 
-// volumetric march through the slab (cloud altitude is ABSOLUTE: ro.y is
-// converted with the window Y origin)
-// march the cloud slab over [0, tMax] along the ray: returns the
-// in-scattered light and the transmittance of whatever the segment holds.
-// Used for the sky (tMax = the distance cap) AND for primary rays that hit
-// geometry behind/through the slab - flying above the deck, the terrain hit
-// must still be composited under the clouds it is seen through.
-// march the cloud slab over [0, tMax] along the ray: returns the
-// in-scattered light and the transmittance of the crossed segment. Used
-// for the sky (tMax = the distance cap) AND for primary rays that hit
-// geometry behind/through the slab - flying above the deck, the terrain
-// hit must still be composited under the clouds it is seen through.
-__device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
-                             float tMax, uint32_t& seed, float density,
-                             float windSpeed, float towers,
-                             float3& Lout, float& Tout) {
-    Lout = f3(0, 0, 0);
-    Tout = 1.f;
+__device__ void classicCloudSegment(const SkyParams& s, float3 ro, float3 rd,
+                                    float tMax, uint32_t& seed, float density,
+                                    float windSpeed, float towers,
+                                    float3& Lout, float& Tout) {
+    Lout = f3(0, 0, 0); Tout = 1.f;
     CloudProps cp = cloudProps(density, towers);
-    float roy = ro.y + s.originY; // absolute ray height
+    float roy = ro.y + s.originY;
     float tA, tB;
     if (fabsf(rd.y) < 1e-4f) {
         if (roy < cp.altitude || roy > cp.top) return;
@@ -842,24 +1379,18 @@ __device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
         tA = (cp.altitude - roy) / rd.y;
         tB = (cp.top - roy) / rd.y;
         if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
-        tA = fmaxf(tA, 0.f);
-        tB = fminf(tB, tMax);
+        tA = fmaxf(tA, 0.f); tB = fminf(tB, tMax);
         if (tA >= tB) return;
     }
     float3 wind = cloudWind(s.time, windSpeed);
-    // tower slabs are up to 6x taller: spend proportionally more steps so
-    // the convective shapes keep their detail
     const int STEPS = 16 + (int)(cp.towers * 16.f);
     float stepLen = (tB - tA) / STEPS;
-    float jitter = rnd(seed);
-    float lightNoise = rnd(seed);
+    float jitter = rnd(seed), lightNoise = rnd(seed);
     float detail = cloudNoiseDetail(rd, wind);
     float phase = csPhase(dot3(rd, s.sunDir), 0.6f) +
                   0.25f * csPhase(dot3(rd, s.sunDir), -0.4f);
-    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
-                       s.daylight);
-    float T = 1.f;
-    float3 L = f3(0, 0, 0);
+    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f), s.daylight);
+    float T = 1.f; float3 L = f3(0, 0, 0);
     for (int i = 0; i < STEPS; ++i) {
         float3 pos = ro + rd * (tA + ((float)i + jitter) * stepLen);
         pos.x += s.originX; pos.y += s.originY; pos.z += s.originZ;
@@ -871,69 +1402,558 @@ __device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
         float skyE = expf(-skyOD * 0.15f) + 0.2f * expf(-skyOD * 0.03f);
         float3 lighting = s.sunCol * (s.sunI * 0.55f * cp.sunlighting * sunE) +
                           amb * (0.6f * cp.skylighting * skyE);
-        // dark bases: depth inside the layer darkens the cloud; scales with
-        // density so storm decks go charcoal, fair-weather stays white
-        float nhShade = clampf((pos.y - cp.altitude) / (cp.top - cp.altitude),
-                               0.f, 1.f);
-        float3 baseDark = lerp3(f3(1.f, 1.f, 1.f),
-                                f3(0.30f, 0.32f, 0.38f),
-                                (1.f - nhShade) *
-                                clampf((cp.density - 0.8f) * 0.85f, 0.f, 1.f));
-        lighting = lighting * baseDark;
-        // Wet/overcast decks have much weaker ambient and direct illumination
-        // in the reference atmosphere model; without this weather attenuation
-        // the thicker rain clouds tone-map to nearly white even in storms.
-        lighting = lighting * (1.f - 0.85f * s.overcast);
+        float nhShade = clampf((pos.y - cp.altitude) / (cp.top - cp.altitude), 0.f, 1.f);
+        float3 baseDark = lerp3(f3(1.f, 1.f, 1.f), f3(0.30f, 0.32f, 0.38f),
+                                (1.f - nhShade) * clampf((cp.density - 0.8f) * 0.85f, 0.f, 1.f));
+        lighting = lighting * baseDark * (1.f - 0.85f * s.overcast);
         float powder = (1.f - expf(-den * 2.4f)) * 0.7f;
         powder /= (1.f - powder);
         float sigmaT = den * stepLen * 1.8f;
         L += T * lighting * powder * sigmaT;
         T *= expf(-sigmaT);
-        if (T < 0.05f) break;   // minTransmittance
+        if (T < 0.05f) break;
     }
-    Lout = L;
-    Tout = T;
+    Lout = L; Tout = T;
+}
+
+// ---------------- Eclipse 5-layer clouds (lib/volumetricClouds.glsl)
+__device__ inline float2 ecHash2(float2 p) {
+    float3 p3 = fract3(f3(p.x * 0.1031f, p.y * 0.1030f, p.x * 0.0973f));
+    float d = dot3(p3, f3(p3.y, p3.z, p3.x) + f3(33.33f, 33.33f, 33.33f));
+    p3 += f3(d, d, d);
+    return f2(fract1((p3.x + p3.y) * p3.z), fract1((p3.x + p3.z) * p3.y));
+}
+
+__device__ inline float2 ecNormHash(float2 p) {
+    float2 h = ecHash2(p);
+    float x = h.x - 0.5f, y = h.y - 0.5f;
+    float l = sqrtf(x * x + y * y);
+    return l > 1e-6f ? f2(x / l, y / l) : f2(1.f, 0.f);
+}
+
+__device__ inline float2 ecPerlinGrad(float2 coord) {
+    float2 i = f2(floorf(coord.x), floorf(coord.y));
+    float2 f = f2(fract1(coord.x), fract1(coord.y));
+    float2 u = f2(f.x * f.x * (3.f - 2.f * f.x), f.y * f.y * (3.f - 2.f * f.y));
+    float2 du = f2(30.f * f.x * f.x * (f.x * (f.x - 2.f) + 1.f),
+                   30.f * f.y * f.y * (f.y * (f.y - 2.f) + 1.f));
+    float2 g0 = ecNormHash(i), g1 = ecNormHash(f2(i.x + 1.f, i.y));
+    float2 g2 = ecNormHash(f2(i.x, i.y + 1.f)), g3 = ecNormHash(f2(i.x + 1.f, i.y + 1.f));
+    float v0 = g0.x * f.x + g0.y * f.y;
+    float v1 = g1.x * (f.x - 1.f) + g1.y * f.y;
+    float v2 = g2.x * f.x + g2.y * (f.y - 1.f);
+    float v3 = g3.x * (f.x - 1.f) + g3.y * (f.y - 1.f);
+    float ox = 1.f - u.x, oy = 1.f - u.y;
+    return f2(((v1 - v0) * oy + (v3 - v2) * u.y) * du.x,
+              ((v2 - v0) * ox + (v3 - v1) * u.x) * du.y);
+}
+
+__device__ inline float2 ecCurl2D(float2 coord) {
+    float2 g = ecPerlinGrad(coord);
+    return f2(g.y, -g.x);
+}
+
+// Layer indices matching Eclipse volumetricClouds.glsl
+constexpr int EC_SMALL_CUMULUS = 0;
+constexpr int EC_LARGE_CUMULUS = 1;
+constexpr int EC_CUMULONIMBUS  = 2;
+constexpr int EC_ALTOSTRATUS   = 3;
+constexpr int EC_CIRRUS        = 4;
+
+__device__ inline float ecCloudShape(int layer, int lod, float3 pos,
+                                     float minY, float maxY,
+                                     const AtmoParams& a, float densityScale,
+                                     float windMove) {
+    float tallness = fmaxf(maxY - minY, 1.f);
+    float posToMax = maxY - pos.y;
+    float shape = 0.f;
+
+    if (layer == EC_CIRRUS) {
+        float cov = a.cloudL3Coverage;
+        if (cov <= 1e-4f) return 0.f;
+        float2 coord = f2(pos.z * 0.0018f + windMove * 0.015f,
+                          pos.x * 0.0018f + windMove * 0.015f);
+        float2 curl = ecCurl2D(f2(coord.x * 0.35f, coord.y * 0.35f)) * 0.5f +
+                      ecCurl2D(f2(coord.x * 0.85f, coord.y * 0.85f)) * 0.25f +
+                      ecCurl2D(f2(coord.x * 2.20f, coord.y * 2.20f)) * 0.125f;
+        float large = vnoise2(f2(pos.x * 0.0022f + windMove * 0.008f,
+                                 pos.z * 0.0022f + windMove * 0.008f));
+        float small = vnoise2(f2(coord.x * 0.28f, coord.y * 0.28f));
+        float amp = 0.30f, freq = 0.75f, cs = 0.45f;
+        for (int i = 0; i < 3; ++i) {
+            float det = vnoise2(f2(coord.x * freq + curl.x * cs,
+                                   coord.y * freq + curl.y * cs));
+            small -= det * amp;
+            amp *= 0.5f; freq *= 2.8f; cs *= 2.2f;
+        }
+        small = fabsf(large * -0.7f) + small;
+        return clampf((cov * 0.9f + 0.28f - small) / sqrtf(fmaxf(cov, 0.05f)), 0.f, 1.f);
+    }
+
+    if (layer == EC_ALTOSTRATUS) {
+        float cov = clampf(a.cloudL2Coverage + a.rainStrength * 0.35f, 0.f, 1.5f);
+        if (cov <= 1e-4f) return 0.f;
+        float2 p = f2(pos.x * 0.004f + windMove * 0.01f, pos.z * 0.004f + windMove * 0.006f);
+        float n1 = vnoise2(p);
+        float n2 = vnoise2(f2(p.x * 3.1f - windMove * 0.015f, p.y * 3.1f + 7.3f));
+        float s = fabsf(n1 - 0.5f) * 0.6f + n2 * 0.7f;
+        return clampf((cov * 0.65f + 0.15f - s) / sqrtf(fmaxf(cov, 0.1f)), 0.f, 1.f);
+    }
+
+    // Volumetric cumulus layers (L0 small, L1 large)
+    if (pos.y < minY || pos.y > maxY) return 0.f;
+    float sc = (layer == EC_SMALL_CUMULUS) ? a.cloudL0Scale : (a.cloudL0Scale * 0.52f);
+    float cov = (layer == EC_SMALL_CUMULUS) ? a.cloudL0Coverage : a.cloudL1Coverage;
+    cov = clampf(cov * (0.72f + 0.28f * densityScale) +
+                 a.rainStrength * 0.35f + a.thunderStrength * 0.35f, 0.f, 2.f);
+    if (cov <= 1e-4f) return 0.f;
+
+    float2 sp = f2(pos.x * 0.010f * sc + windMove * 0.02f,
+                   pos.z * 0.010f * sc + windMove * 0.01f);
+    float largeC = vnoise2(sp);
+    float smallC = 1.f - vnoise2(f2(sp.x * 3.8f - windMove * 0.03f, sp.y * 3.8f));
+    float field = fabsf(largeC - 0.58f) + smallC * smallC * 0.75f;
+    shape = clampf((cov * 0.68f - field) / sqrtf(fmaxf(cov, 0.1f)), 0.f, 1.f);
+
+    float bottomShape = 1.f - powf(1.f - clampf((pos.y - minY) / fminf(tallness * 0.3f, 20.f), 0.f, 1.f), 5.f);
+    float topFrac = clampf(posToMax / tallness, 0.f, 1.f);
+    float topShape = fminf(expf(-0.5f * (1.f - topFrac)), 1.f - powf(1.f - topFrac, 5.f));
+    shape = fmaxf((shape - 1.f) + topShape * bottomShape, 0.f);
+    if (shape <= 1e-3f) return 0.f;
+
+    const float erodeAmt = 0.5f;
+    if (lod < 1) return fmaxf(shape - 0.27f * erodeAmt, 0.f);
+
+    // Wind shear + 3D multi-octave erosion
+    float shear = powf(fmaxf(pos.y - (minY + 8.f), 0.f) / (tallness * 0.25f), 1.35f);
+    float3 ep = f3(pos.x * 0.045f * sc - windMove * 0.01f + shear * 0.15f,
+                   pos.y * 0.055f,
+                   pos.z * 0.045f * sc - windMove * 0.005f);
+    float om = 1.f - shape;
+    float falloff = 1.f - topFrac;
+    float nA = vnoise3(ep * 0.8f);
+    float nB = vnoise3(ep * 2.2f);
+    float erosion = (1.f - nA) * sqrtf(om) +
+                    fabsf(nB - falloff) * 0.75f * (om * om) * (1.f - falloff * 0.25f);
+    erosion = erosion * erosion * erosion * erosion;
+    return fmaxf(shape - erosion * erodeAmt, 0.f);
+}
+
+__device__ inline float ecCumulonimbusShape(int lod, float3 pos, float minY, float maxY,
+                                            float strength, float windMove, float& isLarge) {
+    isLarge = 0.f;
+    if (strength <= 1e-4f || pos.y < minY || pos.y > maxY) return 0.f;
+    float tallness = fmaxf(maxY - minY, 1.f);
+    float posToMax = maxY - pos.y;
+
+    float2 cp = f2(pos.x * 0.0022f - windMove * 0.006f,
+                   pos.z * 0.0022f - windMove * 0.004f);
+    float core = vnoise2(cp) * 0.7f + vnoise2(f2(cp.x * 2.1f + 4.3f, cp.y * 2.1f + 9.1f)) * 0.3f;
+    float u = clampf((core - (1.f - strength * 0.55f - 0.12f)) / 0.20f, 0.f, 1.f);
+    float shape = u * u * (3.f - 2.f * u);
+    isLarge = shape;
+    if (shape <= 1e-4f) return 0.f;
+
+    float bottomShape = 1.f - powf(1.f - clampf((pos.y - minY) / 18.f, 0.f, 1.f), 5.f);
+    float topFrac = clampf(posToMax / tallness, 0.f, 1.f);
+    float topShape = fminf(expf(-1.f * (1.f - topFrac)), 1.f - powf(1.f - topFrac, 5.f));
+    // Anvil spreading near upper 25% of storm tower
+    float anvilFrac = smoothstepf(minY + tallness * 0.72f, maxY, pos.y);
+    float sOut = fmaxf((shape - 1.f) + topShape * bottomShape, 0.f);
+    sOut = powf(sOut, 1.f + 0.5f * smoothstepf(minY + tallness * 0.4f, minY + tallness * 0.8f, pos.y));
+    sOut = fmaxf(sOut, shape * anvilFrac * 0.6f * topShape);
+    if (sOut <= 1e-3f) return 0.f;
+    if (lod < 1) return fmaxf(sOut - 0.135f, 0.f);
+
+    float3 ep = f3(pos.x * 0.025f - windMove * 0.01f, pos.y * 0.022f, pos.z * 0.025f);
+    float om = 1.f - sOut;
+    float erosion = (1.f - vnoise3(ep)) * sqrtf(om);
+    erosion = erosion * erosion * erosion * erosion;
+    return fmaxf(sOut - erosion * 0.5f, 0.f);
+}
+
+// Fast 2D cloud shadow on terrain & volumetric fog (GetCloudShadow in volumetricClouds.glsl)
+__device__ inline float eclipseCloudShadow(const SkyParams& s, float3 worldPos,
+                                           float cloudDensity, float windSpeed,
+                                           float cloudTowers) {
+    const AtmoParams& a = s.atmo;
+    if (a.cloudShadowAmount <= 1e-4f) return 1.f;
+    float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
+    if (lightDir.y <= 0.04f) return 1.f;
+
+    float windMove = s.time * windSpeed;
+    float3 stepOff = lightDir / fmaxf(lightDir.y, 0.08f);
+    float sh = 0.f;
+    if (a.cloudL0Enabled && worldPos.y < a.cloudL0Height + a.cloudL0Tallness) {
+        float3 p = worldPos + stepOff * fmaxf((a.cloudL0Height + a.cloudL0Tallness * 0.4f) - worldPos.y, 0.f);
+        sh += ecCloudShape(EC_SMALL_CUMULUS, 0, p, a.cloudL0Height, a.cloudL0Height + a.cloudL0Tallness, a, cloudDensity, windMove) * 0.55f;
+    }
+    if (a.cloudL1Enabled && worldPos.y < a.cloudL1Height + a.cloudL1Tallness) {
+        float3 p = worldPos + stepOff * fmaxf((a.cloudL1Height + a.cloudL1Tallness * 0.4f) - worldPos.y, 0.f);
+        sh += ecCloudShape(EC_LARGE_CUMULUS, 0, p, a.cloudL1Height, a.cloudL1Height + a.cloudL1Tallness, a, cloudDensity, windMove) * 0.65f;
+    }
+    if (a.cloudL2Enabled && worldPos.y < a.cloudL2Height) {
+        float3 p = worldPos + stepOff * fmaxf(a.cloudL2Height - worldPos.y, 0.f);
+        sh += ecCloudShape(EC_ALTOSTRATUS, 0, p, a.cloudL2Height, a.cloudL2Height + 5.f, a, cloudDensity, windMove) * 0.25f * (1.f - fabsf(lightDir.y) * 0.5f);
+    }
+    float cbStr = (a.cumulonimbusMode == CB_ALWAYS) ? 1.f
+                : (a.cumulonimbusMode == CB_WEATHER ? fmaxf(cloudTowers, a.thunderStrength) : 0.f);
+    if (cbStr > 0.02f && worldPos.y < a.cloudL0Height + 360.f) {
+        float3 p = worldPos + stepOff * fmaxf((a.cloudL0Height + 120.f) - worldPos.y, 0.f);
+        float isL;
+        sh += ecCumulonimbusShape(0, p, a.cloudL0Height, a.cloudL0Height + 360.f, cbStr, windMove, isL) * 0.9f;
+    }
+    float shadow = expf(-sh * sh * 1.8f);
+    return lerpf(1.f, shadow, a.cloudShadowAmount);
+}
+
+// Eclipse 4-lobe multi-scattering cloud lighting (getCloudLighting)
+__device__ inline float3 eclipseCloudLighting(
+        const SkyParams& s, float shape, float shapeFaded,
+        float sunShadowMask, float3 sunScat, float3 moonScat,
+        float indirectShadowMask, float3 skyScat,
+        float backPhase, float4 phaseLobes,
+        float backPhase2, float4 phaseLobes2) {
+    float densityFactor = 1.f - expf(-5.f * shape);
+    float3 directSun = f3(0.f, 0.f, 0.f);
+    if (s.sunI > 1e-4f) {
+        float3 m0 = sunScat * (expf(-sunShadowMask * 1.15f) * phaseLobes.x * 1.1f);
+        float3 m1 = sunScat * (expf(-sunShadowMask * 0.45f) * phaseLobes.y * 0.55f);
+        float3 m2 = sunScat * (expf(-sunShadowMask * 0.16f) * phaseLobes.z * 0.30f);
+        float3 m3 = sunScat * (expf(-sunShadowMask * 0.05f) * phaseLobes.w * 0.16f);
+        float3 bs = sunScat * (expf(-sunShadowMask * 0.40f) * backPhase * 0.25f);
+        directSun = (m0 + m1 + m2 + m3 + bs) * densityFactor;
+    }
+    float3 directMoon = f3(0.f, 0.f, 0.f);
+    if (s.moonI > 1e-4f) {
+        float3 m0 = moonScat * (expf(-sunShadowMask * 1.15f) * phaseLobes2.x * 1.1f);
+        float3 m1 = moonScat * (expf(-sunShadowMask * 0.45f) * phaseLobes2.y * 0.55f);
+        float3 m2 = moonScat * (expf(-sunShadowMask * 0.16f) * phaseLobes2.z * 0.30f);
+        directMoon = (m0 + m1 + m2) * densityFactor;
+    }
+    float skyAtt = expf(-indirectShadowMask * 0.55f) * 0.75f + 0.25f;
+    float3 indirect = skyScat * skyAtt * (0.65f + 0.35f * (1.f - expf(-shapeFaded * 3.f)));
+    return directSun + directMoon + indirect;
+}
+
+__device__ inline float eclipseCloudScattering(int layer, float3 pos, float3 lightDir,
+                                               float minY, float maxY,
+                                               const AtmoParams& a, float densityScale,
+                                               float cbStrength, float windMove,
+                                               float dither) {
+    const int samples = (layer == EC_CUMULONIMBUS) ? 5 : 3;
+    float stepBase = (layer == EC_CUMULONIMBUS) ? 24.f : 10.f;
+    float od = 0.f;
+    for (int i = 0; i < samples; ++i) {
+        float3 sp = pos + lightDir * ((0.25f + (float)i + dither) * stepBase);
+        if (layer == EC_CUMULONIMBUS) {
+            float isL;
+            od += ecCumulonimbusShape(0, sp, minY, maxY, cbStrength, windMove, isL);
+            stepBase *= 1.35f;
+        } else {
+            od += ecCloudShape(layer, 0, sp, minY, maxY, a, densityScale, windMove);
+        }
+    }
+    return od * 0.45f;
+}
+
+// March one Eclipse volumetric slab (L0, L1, or Cumulonimbus) over [tA, tB]
+__device__ inline void eclipseMarchSlab(
+        int layer, float minY, float maxY, int steps,
+        const SkyParams& s, float3 ro, float3 rd, float tMax,
+        float cloudDensity, float windSpeed, float cbStrength,
+        float3 sunScat, float3 moonScat, float3 skyScat,
+        float backP, float4 lobes, float backP2, float4 lobes2,
+        float jitter, float lightJ, float3 hazeCol,
+        float3& outL, float& outT) {
+    outL = f3(0.f, 0.f, 0.f);
+    outT = 1.f;
+    const AtmoParams& a = s.atmo;
+    float roy = ro.y + s.originY;
+    float tA, tB;
+    if (fabsf(rd.y) < 1e-4f) {
+        if (roy < minY || roy > maxY) return;
+        tA = 0.f; tB = tMax;
+    } else {
+        tA = (minY - roy) / rd.y;
+        tB = (maxY - roy) / rd.y;
+        if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
+        tA = fmaxf(tA, 0.f);
+        tB = fminf(tB, tMax);
+        if (tA >= tB) return;
+    }
+
+    float windMove = s.time * windSpeed;
+    float3 lightVec = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
+    float stepLen = (tB - tA) / (float)steps;
+    float tallness = fmaxf(maxY - minY, 1.f);
+
+    // Internal cumulonimbus lightning timing
+    float flashStrength = 0.f;
+    float3 flashPos = f3(0.f, 0.f, 0.f);
+    if (a.lightningEnabled && (layer == EC_CUMULONIMBUS || a.thunderStrength > 0.05f) &&
+        a.lightningBrightness > 1e-4f) {
+        const float dur = 1.25f;
+        float timer = floorf(s.time / dur);
+        float inL = (s.time / dur - timer) * dur;
+        float fade = smoothstepf(0.6f, 0.15f, inL);
+        if (fade > 0.01f) {
+            float fl = lerpf(0.1f, 2.5f, fract1(sinf(floorf(s.time * 11.f) * 12.9898f) * 43758.5453f));
+            flashStrength = fade * fl * a.lightningBrightness *
+                            (layer == EC_CUMULONIMBUS ? 1.f : a.thunderStrength);
+            float ang = fract1(sinf(timer * 78.233f) * 43758.5453f) * 6.2831853f;
+            float rad = 180.f + 240.f * fract1(sinf((timer + 1.f) * 19.13f) * 43758.5453f);
+            flashPos = f3(s.originX + ro.x + cosf(ang) * rad,
+                          minY + tallness * 0.52f,
+                          s.originZ + ro.z + sinf(ang) * rad);
+        }
+    }
+
+    float3 auroraBounce = eclipseAurora(s, f3(0.f, 1.f, 0.f), lightJ) * 0.35f;
+    float T = 1.f;
+    float3 L = f3(0.f, 0.f, 0.f);
+
+    for (int i = 0; i < steps; ++i) {
+        float t = tA + ((float)i + jitter) * stepLen;
+        float3 pos = f3(ro.x + rd.x * t + s.originX,
+                        ro.y + rd.y * t + s.originY,
+                        ro.z + rd.z * t + s.originZ);
+        float shape = 0.f, isLarge = 1.f;
+        if (layer == EC_CUMULONIMBUS) {
+            float lFlag = 0.f;
+            shape = ecCumulonimbusShape(1, pos, minY, maxY, cbStrength, windMove, lFlag);
+            isLarge = 1.f + 1.5f * lFlag;
+        } else {
+            shape = ecCloudShape(layer, 1, pos, minY, maxY, a, cloudDensity, windMove);
+        }
+        if (shape <= 1e-4f) continue;
+
+        float rayH = fmaxf(pos.y - minY, 0.f);
+        float shapeDens = shape * isLarge * (layer == EC_CUMULONIMBUS ? 0.9f : 0.75f * cloudDensity);
+        float shapeFaded = shapeDens * powf(clampf(rayH / (tallness * 0.25f), 0.f, 1.f), 2.f);
+        if (shapeFaded <= 1e-4f) continue;
+
+        float sunShadowMask = eclipseCloudScattering(layer, pos, lightVec, minY, maxY, a,
+                                                     cloudDensity, cbStrength, windMove, lightJ);
+        // Upper layer shadowing onto lower cumulus
+        if (layer == EC_SMALL_CUMULUS && a.cloudL1Enabled) {
+            float3 upP = pos + lightVec / fmaxf(fabsf(lightVec.y), 0.1f) *
+                         fmaxf((a.cloudL1Height + 10.f) - pos.y, 0.f);
+            sunShadowMask += 1.6f * ecCloudShape(EC_LARGE_CUMULUS, 0, upP, a.cloudL1Height,
+                                                 a.cloudL1Height + a.cloudL1Tallness,
+                                                 a, cloudDensity, windMove);
+        }
+
+        float indMask = 1.f - clampf(rayH / tallness, 0.f, 1.f);
+        float3 lighting = eclipseCloudLighting(s, shapeDens, shapeFaded, sunShadowMask,
+                                               sunScat, moonScat, indMask, skyScat,
+                                               backP, lobes, backP2, lobes2);
+
+        if (flashStrength > 0.01f) {
+            float ld = len3(pos - flashPos);
+            if (ld < 320.f) {
+                float li = smoothstepf(320.f, 15.f, ld) * smoothstepf(0.15f, 1.f, shapeDens) * flashStrength;
+                lighting = lerp3(lighting, f3(2.2f, 2.5f, 4.0f), clampf(li, 0.f, 1.f));
+            }
+        }
+        lighting += auroraBounce * clampf(rayH / tallness, 0.f, 1.f);
+        lighting *= (1.f - 0.72f * s.overcast);
+
+        // Distance atmospheric haze fade
+        float distFade = expf(-0.00055f * t * fmaxf(a.hazeAmount, 0.2f));
+        lighting = lerp3(hazeCol, lighting, distFade);
+
+        float sigma = shapeFaded * stepLen * 0.14f;
+        float stepT = expf(-sigma);
+        L += T * lighting * (1.f - stepT);
+        T *= stepT;
+        if (T < 0.03f) { T = 0.f; break; }
+    }
+    outL = L;
+    outT = T;
+}
+
+// Composite thin high cloud layers (L2 Altostratus & L3 Curl Cirrus)
+__device__ inline void eclipsePlanarLayer(
+        int layer, float layerH, const SkyParams& s, float3 ro, float3 rd, float tMax,
+        float cloudDensity, float windSpeed,
+        float3 sunScat, float3 moonScat, float3 skyScat,
+        float backP, float4 lobes, float backP2, float4 lobes2,
+        float3 hazeCol, float3& outL, float& outT) {
+    outL = f3(0.f, 0.f, 0.f);
+    outT = 1.f;
+    if (fabsf(rd.y) < 0.012f) return;
+    float t = (layerH - (ro.y + s.originY)) / rd.y;
+    if (t <= 0.f || t > tMax) return;
+    float3 pos = f3(ro.x + rd.x * t + s.originX, layerH, ro.z + rd.z * t + s.originZ);
+    float shape = ecCloudShape(layer, 1, pos, layerH, layerH + 5.f, s.atmo, cloudDensity, s.time * windSpeed);
+    if (shape <= 1e-4f) return;
+
+    float sunShadowMask = shape * 0.45f * (1.f - fabsf(s.sunDir.y) * 0.5f);
+    float3 lighting = eclipseCloudLighting(s, shape, shape, sunShadowMask,
+                                           sunScat, moonScat, 0.4f, skyScat,
+                                           backP, lobes, backP2, lobes2);
+    float distFade = expf(-0.00045f * t * fmaxf(s.atmo.hazeAmount, 0.2f));
+    lighting = lerp3(hazeCol, lighting, distFade);
+    float dens = (layer == EC_CIRRUS) ? 0.55f : 0.45f;
+    float T = expf(-shape * dens);
+    outL = lighting * (1.f - T);
+    outT = T;
+}
+
+__device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
+                                     float tMax, uint32_t& seed, float density,
+                                     float windSpeed, float towers, int quality,
+                                     float3& Lout, float& Tout) {
+    Lout = f3(0.f, 0.f, 0.f);
+    Tout = 1.f;
+    const AtmoParams& a = s.atmo;
+    float SdotV  = dot3(s.sunDir, rd);
+    float SdotV2 = dot3(s.moonDir, rd);
+
+    float backP = 0.f; float4 lobes = make_float4(0, 0, 0, 0);
+    if (s.sunI > 1e-4f) {
+        backP = eclipseCloudPhase(-SdotV, a.cloudPhase, 0.25f) * 2.f;
+        lobes = make_float4(eclipseCloudPhase(SdotV, a.cloudPhase, 0.80f),
+                            eclipseCloudPhase(SdotV, a.cloudPhase, 0.55f),
+                            eclipseCloudPhase(SdotV, a.cloudPhase, 0.35f),
+                            eclipseCloudPhase(SdotV, a.cloudPhase, 0.10f));
+    }
+    float backP2 = 0.f; float4 lobes2 = make_float4(0, 0, 0, 0);
+    if (s.moonI > 1e-4f) {
+        backP2 = eclipseCloudPhase(-SdotV2, a.cloudPhase, 0.25f) * 2.f;
+        lobes2 = make_float4(eclipseCloudPhase(SdotV2, a.cloudPhase, 0.80f),
+                             eclipseCloudPhase(SdotV2, a.cloudPhase, 0.55f),
+                             eclipseCloudPhase(SdotV2, a.cloudPhase, 0.35f),
+                             eclipseCloudPhase(SdotV2, a.cloudPhase, 0.10f));
+    }
+
+    float3 sunScat  = s.sunCol * (s.sunI * 1.65f);
+    float3 moonScat = s.moonCol * (s.moonI * 1.40f);
+    float3 skyScat  = s.ambientSky * (1.25f + 0.5f * s.daylight);
+    float3 hazeCol  = s.ambientSky * 0.9f;
+
+    // Accumulate front-to-back in view order depending on camera Y
+    float camY = ro.y + s.originY;
+    float jitter = rnd(seed), lightJ = rnd(seed);
+    auto blendLayer = [&](float3 lL, float lT) {
+        Lout += Tout * lL;
+        Tout *= lT;
+    };
+
+    // High planar layers (Cirrus & Altostratus) - always enabled for quality >= 1
+    float3 cL3 = f3(0,0,0), cL2 = f3(0,0,0);
+    float  cT3 = 1.f, cT2 = 1.f;
+    if (a.cloudL3Enabled)
+        eclipsePlanarLayer(EC_CIRRUS, a.cloudL3Height, s, ro, rd, tMax,
+                           density, windSpeed, sunScat, moonScat, skyScat,
+                           backP, lobes, backP2, lobes2, hazeCol, cL3, cT3);
+    if (a.cloudL2Enabled)
+        eclipsePlanarLayer(EC_ALTOSTRATUS, a.cloudL2Height, s, ro, rd, tMax,
+                           density, windSpeed, sunScat, moonScat, skyScat,
+                           backP, lobes, backP2, lobes2, hazeCol, cL2, cT2);
+
+    if (quality < 2) {
+        if (camY < a.cloudL2Height) {
+            blendLayer(cL2, cT2);
+            blendLayer(cL3, cT3);
+        } else {
+            blendLayer(cL3, cT3);
+            blendLayer(cL2, cT2);
+        }
+        return;
+    }
+
+    float cbStr = (a.cumulonimbusMode == CB_ALWAYS) ? 1.f
+                : (a.cumulonimbusMode == CB_WEATHER ? fmaxf(towers, a.thunderStrength) : 0.f);
+
+    float3 cL0 = f3(0,0,0), cL1 = f3(0,0,0), cCB = f3(0,0,0);
+    float  cT0 = 1.f, cT1 = 1.f, cTCB = 1.f;
+
+    if (a.cloudL0Enabled)
+        eclipseMarchSlab(EC_SMALL_CUMULUS, a.cloudL0Height,
+                         a.cloudL0Height + a.cloudL0Tallness, 12,
+                         s, ro, rd, tMax, density, windSpeed, 0.f,
+                         sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
+                         jitter, lightJ, hazeCol, cL0, cT0);
+    if (a.cloudL1Enabled)
+        eclipseMarchSlab(EC_LARGE_CUMULUS, a.cloudL1Height,
+                         a.cloudL1Height + a.cloudL1Tallness, 12,
+                         s, ro, rd, tMax, density, windSpeed, 0.f,
+                         sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
+                         jitter, lightJ, hazeCol, cL1, cT1);
+    if (cbStr > 0.02f)
+        eclipseMarchSlab(EC_CUMULONIMBUS, a.cloudL0Height,
+                         a.cloudL0Height + 360.f, 18,
+                         s, ro, rd, tMax, density, windSpeed, cbStr,
+                         sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
+                         jitter, lightJ, hazeCol, cCB, cTCB);
+
+    if (camY < a.cloudL1Height) {
+        blendLayer(cL0, cT0);
+        blendLayer(cL1, cT1);
+        blendLayer(cCB, cTCB);
+        blendLayer(cL2, cT2);
+        blendLayer(cL3, cT3);
+    } else if (camY < a.cloudL2Height) {
+        blendLayer(cL1, cT1);
+        blendLayer(cCB, cTCB);
+        blendLayer(cL0, cT0);
+        blendLayer(cL2, cT2);
+        blendLayer(cL3, cT3);
+    } else {
+        blendLayer(cL3, cT3);
+        blendLayer(cL2, cT2);
+        blendLayer(cCB, cTCB);
+        blendLayer(cL1, cT1);
+        blendLayer(cL0, cT0);
+    }
+}
+
+__device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
+                             float tMax, uint32_t& seed, float density,
+                             float windSpeed, float towers,
+                             float3& Lout, float& Tout, int quality = 2) {
+    if (s.atmo.model == ATMO_CLASSIC) {
+        classicCloudSegment(s, ro, rd, tMax, seed, density, windSpeed, towers, Lout, Tout);
+    } else {
+        eclipseCloudsSegment(s, ro, rd, tMax, seed, density, windSpeed, towers, quality, Lout, Tout);
+    }
 }
 
 __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
                             float3 base, uint32_t& seed, float density,
                             float windSpeed, float* transmittance=nullptr,
-                            float towers=0.f) {
+                            float towers=0.f, int quality = 2) {
     float3 L; float T;
-    // The game camera commonly looks close to the horizon. A short 350-unit
-    // sky march made the absolute-altitude cloud deck disappear for shallow
-    // rays (the intersection was simply beyond the cap), even though the
-    // same clouds were visible when looking straight up. Keep the fixed
-    // sample count but extend the cap so the deck is present across the sky.
-    cloudSegment(s, ro, rd, 1200.f, seed, density, windSpeed, towers, L, T);
+    float cap = (s.atmo.model == ATMO_CLASSIC) ? 1200.f : 2600.f;
+    cloudSegment(s, ro, rd, cap, seed, density, windSpeed, towers, L, T, quality);
     if (transmittance) *transmittance = T;
     return base * T + L;
 }
 
-// planar cirrus layer at absolute y = 56 (their PlanarSample0, golden FBM)
 __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
                              float3 base, float windSpeed) {
+    if (s.atmo.model != ATMO_CLASSIC) {
+        float3 L; float T;
+        uint32_t tmpSeed = 1u;
+        eclipseCloudsSegment(s, ro, d, 2600.f, tmpSeed, 1.f, windSpeed, 0.f, 1, L, T);
+        return base * T + L;
+    }
     if (fabsf(d.y) < 0.015f) return base;
     float t = (190.f - (ro.y + s.originY)) / d.y;
     if (t < 0.f || t > 800.f) return base;
-    // sample the noise in ABSOLUTE world xz (window origin added back)
     float2 wp = f2(ro.x + d.x * t + s.originX, ro.z + d.z * t + s.originZ);
-    // perspective-ish falloff with distance from the camera (their 5e-6 warp)
     float dc = t * sqrtf(d.x * d.x + d.z * d.z);
     float warp = 1.f / (1.f + dc * 5e-4f);
     wp = f2(wp.x * warp, wp.y * warp);
     float3 wind = cloudWind(s.time, windSpeed);
     float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
-    // the reference warps the sample position by a coarse noise field before
-    // the fbm -- without it the cirrus reads as smooth blobs instead of
-    // crisp filaments -- and its coverage mask lives at continent scale
-    // (position * 2e-3 with a 4e-5 base = 0.05 here), not at block scale
     float2 warpN = f2(vnoise2(f2(pos.x * 0.04f + 9.1f, pos.y * 0.04f + 3.7f)) - 0.5f,
                       vnoise2(f2(pos.x * 0.04f + 71.9f, pos.y * 0.04f + 47.3f)) - 0.5f);
     pos = f2(pos.x + warpN.x * 5.f, pos.y + warpN.y * 5.f);
     float localCov = vnoise2(f2(pos.x * 0.05f + 0.15f, pos.y * 0.05f + 0.15f));
 
-    // golden-angle rotated FBM, 6 octaves
     const float GA = 6.2831853f / (1.61803398874f + 1.f);
     float ca = cosf(GA), sa = sinf(GA);
     float amplitude = 0.5f;
@@ -947,24 +1967,20 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
         amplitude *= 0.43f;
     }
     noise -= clampf(localCov * 4.f - 1.6f, 0.f, 1.f);
-    noise = clampf(noise * 1.36f + 0.5f - 1.7f, 0.f, 1.f) * noise; // COVERY = 0.5
+    noise = clampf(noise * 1.36f + 0.5f - 1.7f, 0.f, 1.f) * noise;
     if (noise < 1e-5f) return base;
 
     float powder = (1.f - expf(-noise * 2.4f)) * 0.7f;
     powder /= (1.f - powder);
-    // multi-lobe Mie phase, g = (-0.2, 0.5, 0.9), w = (0.3, 0.6, 0.1)
     float LdotV = dot3(d, s.sunDir);
     float phase = csPhase(LdotV, -0.2f) * 0.3f + csPhase(LdotV, 0.5f) * 0.6f +
                   csPhase(LdotV, 0.9f) * 0.1f;
-    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f),
-                       s.daylight);
+    float3 amb = lerp3(f3(0.04f, 0.05f, 0.08f), f3(0.55f, 0.60f, 0.70f), s.daylight);
     float3 lightCol = s.sunCol * (s.sunI * 2.0f * phase) + amb * 0.3f;
     float cov = 1.f - expf(-noise * 1.6f);
     return base * (1.f - cov) + lightCol * (powder * cov);
 }
 
-// Directional cache stores scattering + transmittance, not the sun disc.
-// Analytic sky and planar clouds remain evaluated at the actual ray origin.
 __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
     const float PI=3.14159265358979323846f;
     float x=(atan2f(d.z,d.x)/(2*PI)+.5f)*w.cloudMapW-.5f;
@@ -979,15 +1995,26 @@ __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
         lerpf(lerpf(a.z,b.z,tx),lerpf(c.z,e.z,tx),ty),
         lerpf(lerpf(a.w,b.w,tx),lerpf(c.w,e.w,tx),ty));
 }
+
 __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
                            int quality,float density,float windSpeed,const WorldGPU* world=nullptr,
                            float towers=0.f) {
-    float3 col=skyGradient(s,d);
-    if(quality>=1)col=flatClouds(s,ro,d,col,windSpeed);
-    if(quality>=2) {
-        if(world && world->cloudMap && dot3(ro-world->cloudCenter,ro-world->cloudCenter)<64.f) {
-            float4 cached=cloudLookup(*world,d);col=col*cached.w+f3(cached.x,cached.y,cached.z);
-        } else col=volClouds(s,ro,d,col,seed,density,windSpeed,nullptr,towers);
+    float3 col=skyGradient(s,d,&seed);
+    if (s.atmo.model == ATMO_CLASSIC) {
+        if(quality>=1)col=flatClouds(s,ro,d,col,windSpeed);
+        if(quality>=2) {
+            if(world && world->cloudMap && dot3(ro-world->cloudCenter,ro-world->cloudCenter)<64.f) {
+                float4 cached=cloudLookup(*world,d);col=col*cached.w+f3(cached.x,cached.y,cached.z);
+            } else col=volClouds(s,ro,d,col,seed,density,windSpeed,nullptr,towers,quality);
+        }
+        return col;
+    }
+    if (quality >= 2 && world && world->cloudMap &&
+        dot3(ro - world->cloudCenter, ro - world->cloudCenter) < 64.f) {
+        float4 cached = cloudLookup(*world, d);
+        col = col * cached.w + f3(cached.x, cached.y, cached.z);
+    } else if (quality >= 1) {
+        col = volClouds(s, ro, d, col, seed, density, windSpeed, nullptr, towers, quality);
     }
     return col;
 }
@@ -1213,54 +2240,223 @@ struct RenderOpts {
 // fog local to the inhabited atmosphere; a few sun-visibility samples provide
 // directional in-scattering (visible light shafts) without tracing a full
 // secondary volume at every pixel.
+__device__ inline float eclipseFogPhase(float lightPoint) {
+    float lin = clampf(-lightPoint * 0.5f + 0.5f, 0.001f, 1.f);
+    float e = exp2f(powf(lin, 0.3f) * -15.0f) * 1.5f;
+    e += sqrtf(exp2f(sqrtf(lin) * -12.5f));
+    return e;
+}
+
+__device__ inline void eclipseTodFogDensities(const SkyParams& s,
+                                              float& uniformD, float& cloudyD) {
+    const AtmoParams& a = s.atmo;
+    if (!a.todFogEnabled) { uniformD = 0.f; cloudyD = 0.f; return; }
+    float sy = s.sunDir.y;
+    // Smooth morning / noon / evening / night weights from sun elevation & phase
+    float daySlope = s.sunDir.x; // rises >0 in morning, sets <0 in evening
+    float twilight = smoothstepf(-0.18f, 0.02f, sy) * (1.f - smoothstepf(0.05f, 0.35f, sy));
+    float morning  = twilight * smoothstepf(-0.2f, 0.2f, daySlope);
+    float evening  = twilight * smoothstepf(0.2f, -0.2f, daySlope);
+    float noon     = smoothstepf(0.15f, 0.50f, sy);
+    float night    = smoothstepf(0.05f, -0.18f, sy);
+    float norm     = fmaxf(morning + noon + evening + night, 1e-4f);
+    uniformD = a.todFogMult * (morning * a.fogMorning + noon * a.fogNoon +
+                               evening * a.fogEvening + night * a.fogNight) / norm;
+    cloudyD  = a.todFogMult * (morning * a.fogMorning * 2.5f + noon * a.fogNoon +
+                               evening * a.fogEvening * 0.5f + night * a.fogNight * 0.4f) / norm;
+}
+
+__device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPos,
+                                                float windSpeed) {
+    const AtmoParams& a = s.atmo;
+    float fogY = a.fogStartHeight + 3.f;
+    float dy = fmaxf(absPos.y - fogY, 0.f);
+    float lowGrad = exp2f(-0.15f * dy);
+    float medGrad = exp2f(-0.06f * dy);
+    float highGrad = exp2f(-0.001f * dy);
+
+    float cloudyFog = 0.f;
+    if (a.sandStorm < 0.99f && a.snowStorm < 0.99f) {
+        float3 sp = f3(absPos.x * 0.055f, absPos.y * 0.042f, absPos.z * 0.055f);
+        float shape = 1.f - vnoise3(sp + f3(s.time * windSpeed * 0.02f, 0.f, 0.f));
+        float erosion = 1.f - vnoise3(sp * 3.5f);
+        cloudyFog = fmaxf(clampf((shape - 0.55f) * 2.f, 0.f, 1.f) - erosion * 0.35f, 0.f) *
+                    expf(-0.05f * fmaxf(absPos.y - (fogY + 18.f), 0.f));
+    }
+    float rainyFog = (highGrad * 0.0085f + medGrad) * a.rainStrength *
+                     (1.f + a.thunderStrength) * a.fogRainAmount;
+    if (a.sandStorm > 0.f || a.snowStorm > 0.f) {
+        float stormSt = clampf(a.sandStorm + a.snowStorm, 0.f, 1.f);
+        float3 sp2 = f3(absPos.x * 0.04f - s.time * 0.6f, absPos.y * 0.025f,
+                        absPos.z * 0.04f - s.time * 0.6f);
+        float intense = powf(1.f - vnoise3(sp2), 2.f) * lerpf(1.f, medGrad, a.snowStorm);
+        cloudyFog = lerpf(cloudyFog, intense, stormSt);
+        lowGrad   = lerpf(lowGrad, 1.f, stormSt);
+    }
+    float uMult = 0.f, cMult = 0.f;
+    eclipseTodFogDensities(s, uMult, cMult);
+    return (lowGrad * uMult + cloudyFog * cMult + rainyFog) * 0.015f;
+}
+
 __device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
                                    const Ray& ray, float distance,
-                                   float density, uint32_t& seed,
+                                   const RenderOpts& opts, uint32_t& seed,
+                                   bool isSky,
                                    float3& scatter, float& transmittance) {
     scatter = f3(0, 0, 0);
     transmittance = 1.f;
-    if (density <= 1e-5f || distance <= 0.f) return;
-    const int steps = 4;
-    const float dt = distance / (float)steps;
-    const float jitter = rnd(seed);
-    const float cosTheta = clampf(dot3(ray.d, sky.sunDir), -1.f, 1.f);
-    const float g = 0.62f;
-    const float denom = fmaxf(1.f + g*g - 2.f*g*cosTheta, 0.04f);
-    // Forward Mie scattering is the visible volumetric-light/shaft term.
-    // Keep a small floor so shaded fog remains readable under an overcast sky.
-    const float phase = 0.16f * (1.f - g*g) / (denom * sqrtf(denom));
-    const float3 ambient = lerp3(f3(0.10f, 0.13f, 0.19f),
-                                 f3(0.52f, 0.60f, 0.70f), sky.daylight) *
-                           (1.f - sky.overcast * 0.25f);
-    bool sunVisible = true;
-    // One representative sun-visibility query per primary ray. Repeating a
-    // voxel/OptiX traversal at multiple fog samples doubled the dense-weather
-    // render cost while the low-resolution path sample was noisy anyway.
-    // Reuse this coherent visibility for all four short integration steps;
-    // temporal accumulation smooths the small depth approximation.
-    if (density > 0.001f) {
-        float3 samplePos = ray.o + ray.d * ((1.5f + jitter) * dt);
-        float3 shadowOrigin = samplePos + sky.sunDir * 0.08f;
-        Hit sunHit;
-        sunVisible = !traceScene(w, Ray{shadowOrigin, sky.sunDir}, sunHit, 96.f);
-    }
-    for (int i = 0; i < steps; ++i) {
-        float t = ((float)i + jitter) * dt;
-        float3 p = ray.o + ray.d * t;
-        float altitude = fmaxf(0.f, p.y + sky.originY);
-        float heightFalloff = expf(-altitude * (1.f / 180.f));
-        float sigma = density * heightFalloff;
-        float segmentT = expf(-sigma * dt);
-        float3 lighting = ambient;
-        if (density > 0.001f && sunVisible) {
-            const float shaft = sky.sunI * phase *
-                                (0.62f + 0.28f * (1.f - sky.overcast));
-            lighting += sky.sunCol * shaft;
+    if (distance <= 0.f) return;
+
+    if (sky.atmo.model == ATMO_CLASSIC) {
+        float density = opts.fogDensity;
+        if (density <= 1e-5f) return;
+        const int steps = 4;
+        const float dt = distance / (float)steps;
+        const float jitter = rnd(seed);
+        const float cosTheta = clampf(dot3(ray.d, sky.sunDir), -1.f, 1.f);
+        const float g = 0.62f;
+        const float denom = fmaxf(1.f + g*g - 2.f*g*cosTheta, 0.04f);
+        const float phase = 0.16f * (1.f - g*g) / (denom * sqrtf(denom));
+        const float3 ambient = lerp3(f3(0.10f, 0.13f, 0.19f),
+                                     f3(0.52f, 0.60f, 0.70f), sky.daylight) *
+                               (1.f - sky.overcast * 0.25f);
+        bool sunVisible = true;
+        if (density > 0.001f) {
+            float3 samplePos = ray.o + ray.d * ((1.5f + jitter) * dt);
+            float3 shadowOrigin = samplePos + sky.sunDir * 0.08f;
+            Hit sunHit;
+            sunVisible = !traceScene(w, Ray{shadowOrigin, sky.sunDir}, sunHit, 96.f);
         }
-        scatter += transmittance * lighting * (1.f - segmentT);
-        transmittance *= segmentT;
-        if (transmittance < 0.05f) break;
+        for (int i = 0; i < steps; ++i) {
+            float t = ((float)i + jitter) * dt;
+            float3 p = ray.o + ray.d * t;
+            float altitude = fmaxf(0.f, p.y + sky.originY);
+            float heightFalloff = expf(-altitude * (1.f / 180.f));
+            float sigma = density * heightFalloff;
+            float segmentT = expf(-sigma * dt);
+            float3 lighting = ambient;
+            if (density > 0.001f && sunVisible) {
+                const float shaft = sky.sunI * phase *
+                                    (0.62f + 0.28f * (1.f - sky.overcast));
+                lighting += sky.sunCol * shaft;
+            }
+            scatter += transmittance * lighting * (1.f - segmentT);
+            transmittance *= segmentT;
+            if (transmittance < 0.05f) break;
+        }
+        return;
     }
+
+    // ---- Eclipse Volumetric Fog & Atmospheric Haze (overworld_fog.glsl)
+    const AtmoParams& a = sky.atmo;
+    float maxLen = isSky ? fminf(distance, 280.f) : distance;
+    if (maxLen <= 0.1f) return;
+
+    float3 lightDir = (sky.sunDir.y > -0.02f) ? sky.sunDir : sky.moonDir;
+    float3 lightCol = (sky.sunDir.y > -0.02f) ? (sky.sunCol * sky.sunI)
+                                              : (sky.moonCol * sky.moonI);
+    float SdotV = dot3(lightDir, ray.d);
+    float sunPhase = eclipseFogPhase(SdotV) * 2.2f;
+    float skyPhase = 0.5f + powf(1.f - powf(1.f - clampf(ray.d.y * 0.5f + 0.5f, 0.f, 1.f), 2.f), 5.f) * 1.5f;
+    float rayL = skyRayleighPhase(SdotV);
+
+    // Storm color tinting (sandstorm amber / snowstorm cool white)
+    float3 stormTint = f3(1.f, 1.f, 1.f);
+    if (a.sandStorm > 0.f)
+        stormTint = lerp3(stormTint, f3(1.15f, 0.55f, 0.22f), a.sandStorm);
+    if (a.snowStorm > 0.f)
+        stormTint = lerp3(stormTint, f3(0.70f, 0.85f, 1.05f), a.snowStorm);
+
+    float3 directPhased = lightCol * (sunPhase * 0.55f) * stormTint;
+    float3 skyPhased    = sky.ambientSky * (skyPhase * 0.85f) * stormTint;
+
+    // Volumetric fog & light shafts
+    if (a.vlFogEnabled) {
+        const int steps = 5;
+        const float expFactor = 11.f;
+        float jitter = rnd(seed);
+        float dPrev = 0.f;
+        float fogT = 1.f;
+
+        // One representative terrain + cloud shadow query for coherent god rays
+        float sampleD = maxLen * (0.28f + 0.35f * jitter);
+        float3 samplePos = ray.o + ray.d * sampleD;
+        bool sunVis = true;
+        if (opts.shadows && lightDir.y > 0.02f) {
+            Hit sh;
+            sunVis = !traceScene(w, Ray{samplePos + lightDir * 0.08f, lightDir}, sh, 96.f);
+        }
+        float cloudSh = eclipseCloudShadow(
+            sky, samplePos + f3(sky.originX, sky.originY, sky.originZ),
+            opts.cloudDensity, opts.windSpeed, opts.cloudTowers);
+
+        for (int i = 0; i < steps; ++i) {
+            float u = ((float)i + jitter) / (float)steps;
+            float d = (powf(expFactor, u) - 1.f) / (expFactor - 1.f);
+            float dist = d * maxLen;
+            float dt = fmaxf(dist - dPrev, 0.01f);
+            dPrev = dist;
+
+            float3 absP = ray.o + ray.d * dist + f3(sky.originX, sky.originY, sky.originZ);
+            float dens = eclipseFogVolumeDensity(sky, absP, opts.windSpeed) + opts.fogDensity;
+            float alt = fmaxf(0.f, absP.y);
+            dens *= expf(-alt * (1.f / 260.f));
+            if (dens <= 1e-6f) continue;
+
+            float segT = expf(-dens * dt);
+            float3 lighting = skyPhased;
+            if (sunVis) lighting += directPhased * cloudSh;
+            scatter += fogT * lighting * (1.f - segT);
+            fogT *= segT;
+            if (fogT < 0.05f) break;
+        }
+        transmittance = fogT;
+    }
+
+    // Atmospheric Rayleigh + Mie aerial perspective haze on distant geometry
+    if (!isSky && a.hazeAmount > 1e-4f) {
+        float3 kR = atmoRayleighCoeff(a);
+        float3 kM = f3(a.fogMieR * 1e-6f, a.fogMieG * 1e-6f, a.fogMieB * 1e-6f);
+        float3 midPos = ray.o + ray.d * (maxLen * 0.5f);
+        float alt = fmaxf(0.f, midPos.y + sky.originY - 64.f);
+        float2 airCoef = f2(exp2f(-alt / kAtmoScaleR * 6.f),
+                            exp2f(-alt / kAtmoScaleM * 7.f)) * (160.f * a.hazeAmount);
+        float3 rL = kR * airCoef.x;
+        float3 mL = kM * airCoef.y;
+        float3 ext = rL + mL;
+        float3 hazeT = f3(expf(-ext.x * maxLen * 0.04f),
+                          expf(-ext.y * maxLen * 0.04f),
+                          expf(-ext.z * maxLen * 0.04f));
+        float3 inScat = (sky.sunCol * (sky.sunI * 0.35f) * (rL * rayL + mL * sunPhase * 0.25f) +
+                         sky.ambientSky * ext) * (1.f / fmaxf(ext.x + ext.y + ext.z, 1e-6f)) * 0.35f;
+        float avgHazeT = (hazeT.x + hazeT.y + hazeT.z) * (1.f / 3.f);
+        scatter += transmittance * inScat * (1.f - avgHazeT);
+        transmittance *= avgHazeT;
+    }
+}
+
+// ---------------- Eclipse anti-solar rainbow (dimensions/composite4.fsh)
+__device__ inline float3 eclipseRainbow(const SkyParams& s, float3 rd,
+                                          float dist) {
+    const AtmoParams& a = s.atmo;
+    if (a.model == ATMO_CLASSIC || a.rainbowMode == RB_OFF || a.rainbowBrightness <= 1e-4f)
+        return f3(0.f, 0.f, 0.f);
+    float amount = (a.rainbowMode == RB_ALWAYS) ? 1.f : a.rainbowAmount;
+    if (amount <= 1e-4f || s.sunDir.y <= 0.025f) return f3(0.f, 0.f, 0.f);
+
+    float cosA = dot3(-s.sunDir, rd);
+    if (cosA >= 0.7501f || cosA <= 0.7193f) return f3(0.f, 0.f, 0.f); // ~41.4°..44.0°
+    float deg = acosf(clampf(cosA, -1.f, 1.f)) * 57.2957795f;
+    float hue = 1.f - smoothstepf(41.4f, 44.0f, deg);
+    float band = smoothstepf(42.0f, 43.0f, deg) * smoothstepf(44.0f, 43.0f, deg);
+    float3 col = hsvToRgb3(f3(hue, 1.f, a.rainbowBrightness)) * (band * 0.45f);
+
+    float distFade = smoothstepf(a.rainbowDistance * 0.6f, a.rainbowDistance * 1.1f, dist);
+    float sunVis = smoothstepf(0.025f, 0.1f, s.sunDir.y);
+    float cloudY = rd.y * a.rainbowDistance + s.originY;
+    float cloudFade = smoothstepf(a.cloudL0Height + a.cloudL0Tallness, a.cloudL0Height, cloudY);
+    if (a.rainbowMode == RB_RAIN) amount *= (1.f - a.rainStrength);
+    return col * (distFade * sunVis * cloudFade * amount);
 }
 
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
@@ -1342,20 +2538,21 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             if (first && !inWater) {
                 float3 fogScatter; float fogT;
                 integrateAerialFog(w, sky, ray, fmaxf(pathLimit, 1.f),
-                                   opts.fogDensity, seed, fogScatter, fogT);
+                                   opts, seed, true, fogScatter, fogT);
                 env = env * fogT + fogScatter;
+                env += eclipseRainbow(sky, ray.d, fmaxf(pathLimit, 1000.f));
             }
             L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             flushProbe();
             break;
         }
-        if (b == 0 && !preCloudDone && opts.cloudQuality >= 2 && !opts.underwater &&
+        if (b == 0 && !preCloudDone && opts.cloudQuality >= 1 && !opts.underwater &&
             hit.t > 1.f) {
             preCloudDone = true;
             cloudSegment(sky, ray.o, ray.d, hit.t, seed, opts.cloudDensity,
                          opts.windSpeed, opts.cloudTowers, preCloud,
-                         preCloudT);
+                         preCloudT, opts.cloudQuality);
         }
         uint8_t m = hit.mat;
         MaterialGPU legacyMat;
@@ -1386,9 +2583,9 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             if (b == 0 && !inWater &&
                 !(kind == MK_DIELECTRIC && m == MAT_WATER)) {
                 float3 fogScatter; float fogT;
-                integrateAerialFog(w, sky, ray, hit.t, opts.fogDensity,
-                                   seed, fogScatter, fogT);
-                L += T * fogScatter;
+                integrateAerialFog(w, sky, ray, hit.t, opts, seed, false,
+                                   fogScatter, fogT);
+                L += T * (fogScatter + eclipseRainbow(sky, ray.d, hit.t) * preCloudT);
                 T *= fogT;
             }
         }
@@ -1505,9 +2702,13 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         float ndl = dot3(nl, sky.sunDir);
         float3 direct = f3(0, 0, 0); // live direct sun, collected for the probe
         if (ndl > 0.f && sky.sunI > 0.01f) {
+            float cSh = (sky.atmo.model == ATMO_ECLIPSE && opts.cloudQuality >= 1)
+                ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
+                                     opts.cloudDensity, opts.windSpeed, opts.cloudTowers)
+                : 1.f;
             if (!opts.shadows) {
                 // no shadow rays: unoccluded sun light everywhere
-                direct = albedo * sky.sunCol * (ndl * sky.sunI);
+                direct = albedo * sky.sunCol * (ndl * sky.sunI * cSh);
                 L += T * direct;
             } else {
                 // Translucent shadow march. Glass and acrylic let the sun
@@ -1536,7 +2737,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             sun = ts * Tr + waterInScatterFrom(Tr) * sky.sunCol *
                                   (sky.sunI * 0.2f);
                         }
-                        direct = albedo * sky.sunCol * (ndl * sky.sunI) * sun;
+                        direct = albedo * sky.sunCol * (ndl * sky.sunI * cSh) * sun;
                         L += T * direct;
                         break;
                     }
@@ -1568,8 +2769,26 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 }
             }
         }
-        float3 amb = lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f),
-                           sky.daylight);
+        // Direct moonlight at night (when sun is below horizon so no extra shadow ray is paid)
+        if (sky.atmo.model == ATMO_ECLIPSE && sky.sunI <= 0.01f && sky.moonI > 0.01f) {
+            float mndl = dot3(nl, sky.moonDir);
+            if (mndl > 0.f) {
+                float mcSh = (opts.cloudQuality >= 1)
+                    ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
+                                         opts.cloudDensity, opts.windSpeed, opts.cloudTowers)
+                    : 1.f;
+                bool moonLit = true;
+                if (opts.shadows) {
+                    Hit msh;
+                    moonLit = !traceScene(w, Ray{hit.pos + nl * 1e-4f, sky.moonDir}, msh, pathLimit, medium);
+                }
+                if (moonLit)
+                    L += T * albedo * sky.moonCol * (mndl * sky.moonI * mcSh);
+            }
+        }
+        float3 amb = (sky.atmo.model == ATMO_ECLIPSE)
+            ? sky.ambientSky
+            : lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f), sky.daylight);
         if (!opts.gi) amb = amb * 0.15f; // no indirect light: faint floor
         if (opts.ao) {
             // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius.
@@ -1690,11 +2909,10 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     int py = cam.tileY0 + ly; // absolute frame row (ray gen + RNG stay global)
 
     int spp = max(cam.spp, 1);
-    SkyParams sky = makeSky(cam.dayTime);
+    SkyParams sky = makeSky(cam.dayTime, cam.atmo, cam.overcast, cam.pos.y + cam.originY);
     sky.originX = cam.originX;
     sky.originY = cam.originY;
     sky.originZ = cam.originZ;
-    weatherSky(sky, cam.overcast);
 
     RenderOpts opts;
     opts.bounces      = cam.bounces;
