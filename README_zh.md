@@ -92,7 +92,7 @@
   （Continue 继续上次）。存档随探索线性增长：按 set 分块的快照 + 增量编辑日志。
 - **左停靠菜单**与无边框半透明玻璃按钮（继续按钮为青绿色，其余无色透明，
   悬停时增亮），**可自定义按键**，游戏内选项分为
-  图形 / 渲染器 / 覆盖层 / Infra / 按键 五个页签。覆盖层页签可调节准星、
+  渲染 / 界面 / 硬件 / 控制 / 法律 五个页签。覆盖层页签可调节准星、
   体素轮廓线与放置预览框（开关、粗细、亮度、透明度）。
 - **带进度条的场景加载**：打开场景时在（动画中的菜单世界）背景上显示
   进度条 UI，同时增量回放编辑日志并在后台准备 CPU 渲染窗口；末尾的
@@ -145,26 +145,28 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 
 ## 帧率、分辨率与渲染引擎
 
-**GRAPHICS** 页按"先看画面、再调画质"的顺序排列：内部渲染分辨率 → 画面参数
-→ 世界范围 → 帧率与（需重启的）渲染引擎。所有改动即时保存。
+**RENDER** 页把所有会改变渲染管线的选项放在一起，按改动从大到小排列：
 
-| # | 选项 | 作用 |
-|---|------|------|
-| 0 | **RESOLUTION MULT** | 手动内部分辨率倍率（窗口的 50%–100%），仅在 **ADAPTIVE RES** 关闭时可调 |
-| 1 | **ADAPTIVE RES** | 开关：由自适应控制器掌管分辨率（默认开） |
-| 2 | **RENDER SCALE** | 自适应分辨率的上限（35%–150%）；ADAPTIVE RES 开启时显示 `AUTO` |
-| 3 | **FOV** | 视场角 |
-| 4 | **BRIGHTNESS** | 曝光 |
-| 5 | **CONTRAST** | 阴影强度 / 对比度 |
-| 6 | **RENDER DISTANCE** | 近场渲染窗口（chunk） |
-| 7 | **LOD START** | 全细节半径，超出后使用 2/4 格 LOD |
-| 8 | **FAR LOD RADIUS** | 远景粗代理半径，最大 1024 chunk（0 = 关闭） |
-| 9 | **TIME SPEED** | 昼夜速度（0 = 暂停时间，冻结帧功能才生效） |
-| 10 | **RENDER ENGINE** | `CUDA DDA`（默认）/ `OPTIX` / `RT3`，**下次启动生效** |
-| 11 | **MAX FPS** | `UNLIMITED`（默认）或 300 递减到 24 |
-| 12 | **VSYNC** | 跟随显示器刷新（默认关） |
+- **TRACE MODE** - `CLEAN`（每帧一个确定性样本，不依赖时间历史）或
+  `RANDOM`（路径追踪时间累积）。
+- **QUALITY PRESET** - 采样数 / 降噪 / 时间滤波方案。
+- **分辨率** - RENDER SCALE、ADAPTIVE RES、RESOLUTION MULT。
+- **射线预算** - TRACE DIST、SAMPLES、BOUNCES。
+- **光照** - SHADOWS、GI、AO、LIGHT CACHE。
+- **后期** - DENOISER、强度/半径、TEMPORAL、REPROJECT、BURST、FREEZE、
+  MAX ACCUM、RNG SEED。
+- **SKY & CLOUDS** - 大气模型与散射、云质量、云缓存和四层云。
+- **SUN, MOON, STARS** - 黑体温度、月球轨道、星空模式、极光。
+- **FOG & RAINBOW** - 体积雾、空气透视、时段雾、彩虹。
+- **WORLD & GEOMETRY** - RENDER DISTANCE、LOD、LOD START、FAR LOD RADIUS、
+  SUBDIV POOL。
+- **OUTPUT & PACING** - TONEMAP、FOV、BRIGHTNESS、CONTRAST、TIME SPEED、
+  MAX FPS、VSYNC、RENDER ENGINE。
 
-点击选项框左半边减小、右半边增大。
+其余页签是 **INTERFACE**（准星、方块轮廓、放置预览）、**HARDWARE**（GPU 策略
+与实时硬件监控）、**CONTROLS**（按键绑定）和 **LEGAL**。
+
+点击选项框左半边减小、右半边增大；所有改动即时保存。
 
 ### ADAPTIVE RES（自适应分辨率）
 
@@ -220,7 +222,7 @@ OptiX/CUDA），同样内容见 `THIRD_PARTY_NOTICES.md`。
 | chunk 波段 | 8 格（每 chunk 一格） | 至 256 chunk |
 | 粗外壳 | 16 格，半径越大自动加倍 | 至 **FAR LOD RADIUS** |
 
-范围以 `OPTIONS → GRAPHICS` 的 **LOD START** 与 **FAR LOD RADIUS** 调整；
+范围以 `OPTIONS → RENDER` 的 **LOD START** 与 **FAR LOD RADIUS** 调整；
 远景半径最大可设 **1024 chunk**。每个波段只存真正有内容的那几行 Y（地形
 上方的空气完全不占内存），粗外壳每轴最多 512 格，因此即使最大半径也只
 需要几十 MB 而不是 GB 级。每个 chunk 一格的波段同时承载存档代理与实时
@@ -255,7 +257,7 @@ peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对�
 
 ## 操作
 
-默认按键，可在 `ESC → OPTIONS → KEYBIND` 中重绑定。
+默认按键，可在 `ESC → OPTIONS → CONTROLS` 中重绑定。
 
 | 按键 | 动作 |
 | --- | --- |

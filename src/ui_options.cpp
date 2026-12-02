@@ -17,18 +17,15 @@ namespace {
 
 // Tabs run display -> render core -> world content -> hardware -> system.
 // The indexes are part of the VOXELRT_SMOKE_UI contract, so they are named.
-enum OptTab { TAB_GRAPHICS = 0, TAB_OVERLAY, TAB_RENDERER, TAB_INFRA, TAB_KEYBIND, TAB_LEGAL, TAB_ATMOS };
-constexpr int OPT_TAB_COUNT = 7;
+enum OptTab { TAB_RENDER = 0, TAB_INTERFACE, TAB_HARDWARE, TAB_CONTROLS, TAB_LEGAL };
+constexpr int OPT_TAB_COUNT = 5;
 
 // ------------------------------------------------------------ options state
-int  g_optTab = TAB_GRAPHICS;
+int  g_optTab = TAB_RENDER;
 int  g_bindWait = -1;
 int  g_dragSlider = -1;
-int  g_ddOpen = -1;   // open renderer dropdown: 0 = preset, 1 = temporal,
-                      // 2 = clouds, 3 = tonemap
 float g_sideSelY = 0.f;
 float g_tabAnim = 1.f;
-float g_ddAnim = 0.f;
 float g_contentShiftX = 0.f;
 char  g_tipShown[160] = "";
 float g_tipAlpha = 0.f;
@@ -71,62 +68,6 @@ constexpr int OP_TAIL = 16;      // padding below the last row
 // the scroll amount
 int   opRowY(int fromTop) { return opViewTop() - OP_HEAD - fromTop + opScroll(); }
 
-// Graphics rows, in the order the tab shows them (display -> render view ->
-// world view -> frame pacing):
-//   0   RESOLUTION MULTIPLIER  manual slider, only when ADAPTIVE RES is off
-//   1   ADAPTIVE RES           ON/OFF cycling row (always available)
-//   2   RENDER SCALE           the ceiling of the adaptive resolution
-//   3   FOV
-//   4   BRIGHTNESS
-//   5   CONTRAST
-//   6   RENDER DISTANCE
-//   7   LOD START
-//   8   FAR LOD RADIUS
-//   9   LOD                    (cycling ON/OFF; master switch for all LOD)
-//   10  TIME SPEED
-//   11  RENDER ENGINE          (restart)
-//   12  ADAPTIVE RES
-//   13  MAX FPS
-//   14  VSYNC
-//   15  SUBDIV POOL            (cycling; live sub-grid pool capacity)
-// Every row shares one vertical pitch so the tab stays tidy, and the whole
-// block scrolls inside the panel.
-constexpr int SLIDERS = 12;      // slider rows (rows 1 / 9 / 11 hold switches)
-constexpr int G_RES_MULT = 0;    // slider row: manual internal resolution
-constexpr int G_ADAPTIVE = 13;   // cycling row: adaptive resolution on/off
-constexpr int G_LOD = 9;         // cycling row: LOD on/off, under FAR LOD RADIUS
-constexpr int G_CYCLES = 6;
-constexpr int G_ROWS = SLIDERS + G_CYCLES;
-constexpr int G_ROW_PITCH = 64;  // tall enough for a slider and for a cycle box
-constexpr int SL_W = 360, SL_H = 12, SL_ROW = 54; // (SL_ROW kept for the renderer tab)
-// The knob of a slider glides to the value instead of jumping to it: the
-// value itself is applied at once (the row says so), only the drawn knob
-// catches up.
-float g_sliderAnim[SLIDERS] = {};
-constexpr int CY_W = 360, CY_H = 26, CY_LBL_W = 150;
-
-int  g_cycRect[G_CYCLES][4];   // recorded while drawing, used by clicks
-void sliderLabelPos(int i, int& x, int& y) {
-    x = opContentX();
-    y = opRowY(12 + i * G_ROW_PITCH);
-}
-void sliderTrackRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX(); y = opRowY(12 + i * G_ROW_PITCH) - 28; w = SL_W; h = SL_H;
-}
-// The cycling rows sit below the sliders; the label is on the left, the value
-// box on the right (drawing the box over the label hid it). The row order is
-// the display order: ADAPTIVE RES first, then the engine, then the pacing.
-int cycleRow(int i) {
-    if (i == 0) return G_ADAPTIVE;        // adaptive resolution
-    if (i == 1) return SLIDERS + 2;       // render engine
-    if (i == 5) return G_LOD;             // LOD switch (after FAR LOD RADIUS)
-    return SLIDERS + 3 + (i - 2);         // max fps, vsync, subdiv pool
-}
-void cycleRowRect(int i, int& x, int& y, int& w, int& h) {
-    x = opContentX() + CY_LBL_W; y = opRowY(12 + cycleRow(i) * G_ROW_PITCH) - 12;
-    w = CY_W; h = CY_H;
-}
-
 // Switch the options tab. The content fades in again and the scroll goes
 // back to the top: every path that changes the tab goes through here.
 void setOptTab(int tab) {
@@ -135,7 +76,6 @@ void setOptTab(int tab) {
     if (tab != g_optTab) { g_optTab = tab; g_tabAnim = 0.f; }
     g_optScroll = g_optScrollTarget = 0.f;
     g_bindWait = -1;
-    g_ddOpen = -1;
 }
 
 // keybind rows (ACT_FLY is hidden: fly is toggled by double-tapping jump)
@@ -150,305 +90,294 @@ void keybindRowRect(int i, int& x, int& y, int& w, int& h) {
     x = opContentX(); y = opRowY(6 + i * KB_ROW); w = opContentW(); h = KB_ROW;
 }
 
-// ---------------------------------------------------------------- sliders
-// The Graphics tab is ordered "what you see" first: the internal resolution
-// (manual multiplier or ADAPTIVE RES), then the render view, then the world
-// view, and finally the frame pacing and the engine that has to restart.
-// Rows 0..SLIDERS-1 are sliders, then come the four cycling rows, in the same
-// reading order.
-struct SliderDef { const char* label; float lo, hi, step; const char* tip; };
-
-const SliderDef SLIDER_DEFS[SLIDERS] = {
-    { "RESOLUTION MULT",  0.5f, 1.0f, 0.05f, "Manual internal resolution multiplier (100% = native). Use the wheel or drag the bar. Only adjustable while ADAPTIVE RES is off" },
-    { "ADAPTIVE RES",     0.f,  1.f,  1.f,   "Unused slot (the adaptive row is a switch, not a slider)" },
-    { "RENDER SCALE",     0.35f, 1.5f, 0.05f, "Ceiling of the internal render resolution: the adaptive resolution never goes above it, and with ADAPTIVE RES off it is the fixed resolution" },
-    { "FOV",              40.f, 110.f, 1.f,   "Camera field of view (degrees)" },
-    { "BRIGHTNESS",       0.25f, 2.5f, 0.05f, "Tone mapper exposure multiplier" },
-    { "CONTRAST",         0.5f,  2.f,  0.05f, "Shadow strength / contrast (1 = neutral)" },
-    { "RENDER DISTANCE",  16.f, 128.f, 8.f,   "Render window around the player (chunks)" },
-    { "LOD START",        2.f, 128.f, 2.f, "Full detail radius; beyond it chunks use 2 / 4 block LOD" },
-    { "FAR LOD RADIUS",   0.f, 1024.f, 8.f, "Distant coarse chunk radius; the terrain gets coarser with the distance, caves and plants omitted. The LOD row below switches the whole system off" },
-    { "LOD",              0.f,  1.f,  1.f,   "Unused slot (the LOD row is a switch, not a slider)" },
-    { "TIME SPEED",       0.f,  64.f, 1.f,    "Day/night cycle speed (0 pauses time)" },
-    { "RENDER ENGINE",    0.f,  2.f,  1.f,   "Unused slot (the engine row is a switch, not a slider)" },
+// ---------------------------------------------------------------- render tab
+// One table for the whole render pipeline, ordered by how much each row
+// changes the renderer: trace mode first, then resolution and path budget,
+// then lighting, then the sky/cloud branches, then fog, the world geometry
+// and finally the output. Adding a setting means adding one row here.
+enum RowKind {
+    RK_HDR = 0, RK_CYCLE, RK_TOGGLE, RK_SLIDER_F, RK_SLIDER_I, RK_SLIDER_U,
+    RK_RESET, RK_TRACE, RK_PRESET, RK_MAXFPS, RK_ENGINE, RK_POOL
 };
 
-// Manual internal resolution multiplier. It is a separate config value from
-// RENDER SCALE so switching ADAPTIVE RES off restores exactly the resolution
-// that was chosen by hand, and switching it on hands the control back to the
-// adaptive controller (which treats RENDER SCALE as its ceiling).
-float* sliderValuePtr(int i) {
-    switch (i) {
-        case 0:  return &g_cfg.resMultiplier;
-        case 2:  return &g_cfg.renderScale;
-        case 3:  return &g_cfg.fov;
-        case 4:  return &g_cfg.brightness;
-        case 5:  return &g_cfg.contrast;
-        case 6:  return &g_cfg.renderDistChunks;
-        case 7:  return &g_cfg.lodStartChunks;
-        case 8:  return &g_cfg.farDistChunks;
-        case 10: return &g_cfg.timeSpeed;
-        default: return &g_cfg.renderScale;
-    }
-}
-
-// Rows that are not sliders (their widgets are drawn by the cycle rows) and
-// rows that are disabled while ADAPTIVE RES owns the resolution.
-bool sliderIsCycleRow(int i) { return i == 1 || i == 9 || i == 11; }
-bool sliderLocked(int i) {
-    // with ADAPTIVE RES on the controller owns the resolution: neither manual
-    // control applies, and the row says so instead of silently doing nothing
-    return g_cfg.adaptiveRes && (i == G_RES_MULT || i == 2);
-}
-
-void sliderApplyMouse(int i, int mouseX) {
-    if (sliderIsCycleRow(i) || sliderLocked(i)) return;
-    int x, y, w, h;
-    sliderTrackRect(i, x, y, w, h);
-    const SliderDef& d = SLIDER_DEFS[i];
-    float t = (float)(mouseX - x) / (float)w;
-    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
-    float v = d.lo + t * (d.hi - d.lo);
-    v = roundf(v / d.step) * d.step;
-    if (v < d.lo) v = d.lo;
-    if (v > d.hi) v = d.hi;
-    float* p = sliderValuePtr(i);
-    if (*p != v) { *p = v; config_save(); }  // dynamic save on change
-}
-
-// ---- cycling option rows ------------------------------------------------
-// Two-state (here: multi-state) options drawn as a bordered box with the
-// value in the middle and arrows on both halves: clicking the left half
-// steps back, the right half steps forward.
-struct CycleDef { const char* label; const char* tip; };
-
-const CycleDef CYCLE_DEFS[G_CYCLES] = {
-    { "ADAPTIVE RES",  "Automatically scales the internal resolution to hold the frame rate on the frame cap (or the display refresh when MAX FPS is UNLIMITED). Turn it OFF to set RESOLUTION MULT by hand" },
-    { "RENDER ENGINE", "Renderer backend: CUDA DDA (default) or OptiX (per-chunk hardware tracing). Takes effect on restart" },
-    { "MAX FPS",       "Frame rate cap (UNLIMITED = uncapped; the game runs as fast as it can). ADAPTIVE RES holds the frame rate of this cap" },
-    { "VSYNC",         "Vertical sync. Off (default) lets MAX FPS pace the frames; on locks to the display refresh" },
-    { "SUBDIV POOL",   "Capacity of the fine sub-grid pool (one 512-byte grid per refined cell: half-block terrain detail, leaf fringes, plants). Raise it when dense foliage degrades to blocks at mid distance; applies immediately" },
-    { "LOD",           "Level of detail: ON renders the distant world through coarse proxies (2/4/8-block cells and the far grid), OFF renders only the exact voxel window and leaves everything beyond it empty. Off is the cheapest and the most predictable; FAR LOD RADIUS is kept while it is off" },
+struct RowDef {
+    RowKind kind;
+    const char* label;
+    void* ptr;
+    float lo, hi, step;
+    const char* fmt;
+    int cycleCount;
+    const char* (*cycleName)(int);
+    const char* tip;
 };
+
+constexpr int RN_ROWS = 160;
+constexpr int RN_ROW = 30;
+float g_rnAnim[RN_ROWS] = {};
+float g_toggleAnim[RN_ROWS] = {};
+int rnRowY(int i) { return opRowY(6 + i * RN_ROW); }
+constexpr int RN_LBL_W = 170;
+constexpr int RN_CTRL_W = 300;
+constexpr int RN_CTRL_H = 24;
+int rnCtrlX() { return opContentX() + RN_LBL_W; }
+
+void rnSliderRect(int i, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX(); y = rnRowY(i) + 2; w = RN_CTRL_W; h = 12;
+}
+void rnToggleRect(int i, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX(); y = rnRowY(i) + 4; w = 64; h = RN_CTRL_H;
+}
+void rnCycleRect(int i, int& x, int& y, int& w, int& h) {
+    x = rnCtrlX(); y = rnRowY(i) + 2; w = RN_CTRL_W; h = RN_CTRL_H;
+}
+void rnLabel(int i, const char* s) {
+    setCol(0.95f, 0.95f, 0.95f, 1.f);
+    drawText((float)opContentX(), (float)rnRowY(i) + 6.f, 1.0f, s);
+}
+
+// rows 0..RT_CORE_ROWS-1 are the preset-driven pipeline rows: changing one
+// switches the quality preset to CUSTOM. The atmosphere/world/output rows do
+// not touch the preset.
+constexpr int RT_CORE_ROWS = 21;
+
+static const RowDef RENDER_ROWS[] = {
+    // ---- path tracing: how much work one frame does
+    { RK_TRACE,     "TRACE MODE",          &g_cfg.cleanMode, 0,0,0, nullptr, 0, nullptr,
+      "CLEAN: one deterministic sample per frame (no noise, no temporal history). RANDOM: path-traced samples accumulated over time" },
+    { RK_PRESET,    "QUALITY PRESET",      &g_cfg.renderPreset, 0,0,0, nullptr, RP_CUSTOM, renderPresetName,
+      "Preset for samples / denoiser / temporal scheme; any manual change switches it to CUSTOM" },
+    { RK_SLIDER_F,  "RENDER SCALE",        &g_cfg.renderScale, 0.35f, 1.5f, 0.05f, "%.2fX", 0, nullptr,
+      "Internal render resolution; the largest cost/quality lever in the pipeline" },
+    { RK_TOGGLE,    "ADAPTIVE RES",        &g_cfg.adaptiveRes, 0,0,0, nullptr, 0, nullptr,
+      "Scale the internal resolution to hold the frame budget" },
+    { RK_SLIDER_F,  "RESOLUTION MULT",     &g_cfg.resMultiplier, 0.5f, 1.f, 0.05f, "%.2fX", 0, nullptr,
+      "Manual internal scale; only used when ADAPTIVE RES is off" },
+    { RK_SLIDER_F,  "TRACE DIST",          &g_cfg.traceDist, 64.f, 1024.f, 64.f, "%.0f BLK", 0, nullptr,
+      "Near ray budget in blocks; the far LOD extends the view beyond it" },
+    { RK_SLIDER_I,  "SAMPLES",             &g_cfg.renderSamples, 1, 64, 1, "%.0f", 0, nullptr,
+      "Paths per pixel per frame (RANDOM mode; CLEAN always uses one)" },
+    { RK_SLIDER_I,  "BOUNCES",             &g_cfg.renderBounces, 1, 16, 1, "%.0f", 0, nullptr,
+      "Maximum path depth (more bounces = more indirect detail and cost)" },
+    { RK_TOGGLE,    "SHADOWS",             &g_cfg.shadowsEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Sun shadow rays" },
+    { RK_TOGGLE,    "GI",                  &g_cfg.giEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Indirect global illumination" },
+    { RK_TOGGLE,    "AO",                  &g_cfg.aoEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Contact occlusion sampling in corners and creases" },
+    { RK_TOGGLE,    "LIGHT CACHE",         &g_cfg.lightCache, 0,0,0, nullptr, 0, nullptr,
+      "Irradiance probe cache for indirect light" },
+    { RK_TOGGLE,    "DENOISER",            &g_cfg.renderDenoise, 0,0,0, nullptr, 0, nullptr,
+      "Edge-aware denoiser pass before the tonemap" },
+    { RK_SLIDER_F,  "DENOISE STRENGTH",    &g_cfg.denoiseStrength, 0.4f, 2.f, 0.1f, "%.1fX", 0, nullptr,
+      "Denoiser edge sensitivity (higher = smoother)" },
+    { RK_SLIDER_I,  "DENOISE RADIUS",      &g_cfg.denoiseRadius, 0, 4, 1, "%.0f", 0, nullptr,
+      "Denoiser iterations" },
+    { RK_CYCLE,     "TEMPORAL",            &g_cfg.renderTemporal, 0,0,0, nullptr, TEMP_COUNT, renderTemporalName,
+      "Temporal filter used by RANDOM mode" },
+    { RK_TOGGLE,    "REPROJECT",           &g_cfg.historyReprojection, 0,0,0, nullptr, 0, nullptr,
+      "Reuse motion history with depth/normal rejection and neighbourhood clipping" },
+    { RK_SLIDER_I,  "BURST SAMPLES",       &g_cfg.renderBurst, 0, 1024, 32, "%.0f", 0, nullptr,
+      "Accumulation samples after a camera move" },
+    { RK_TOGGLE,    "FREEZE",              &g_cfg.renderFreeze, 0,0,0, nullptr, 0, nullptr,
+      "Freeze the frame once the view converges (time paused)" },
+    { RK_SLIDER_F,  "MAX ACCUM",           &g_cfg.maxAccumFrames, 32.f, 1024.f, 1.f, "%.0f S", 0, nullptr,
+      "Hard cap on the accumulated samples" },
+    { RK_SLIDER_U,  "RNG SEED",            &g_cfg.rngSeed, 0, 999, 1, "%.0f", 0, nullptr,
+      "Animated per-frame seed when 0, fixed when non-zero" },
+
+    // ---- sky and clouds
+    { RK_HDR,       "SKY & CLOUDS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_CYCLE,     "ATMOS MODEL",         &g_cfg.atmoModel, 0,0,0, nullptr, ATMO_COUNT, atmoModelName,
+      "Eclipse physical Rayleigh+Mie+Ozone atmosphere vs the Classic analytic sky" },
+    { RK_SLIDER_I,  "SKY STEPS",           &g_cfg.atmoSkySteps, 4, 24, 1, "%.0f", 0, nullptr,
+      "Ray-march steps through the planetary atmosphere" },
+    { RK_SLIDER_F,  "SKY BRIGHTNESS",      &g_cfg.atmoSkyBrightness, 0.2f, 4.f, 0.05f, "%.2fX", 0, nullptr,
+      "Overall Eclipse sky luminance multiplier" },
+    { RK_SLIDER_F,  "RAYLEIGH R",          &g_cfg.atmoRayleighR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Red Rayleigh scattering coefficient (x1e-6)" },
+    { RK_SLIDER_F,  "RAYLEIGH G",          &g_cfg.atmoRayleighG, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr,
+      "Green Rayleigh scattering coefficient (x1e-5)" },
+    { RK_SLIDER_F,  "RAYLEIGH B",          &g_cfg.atmoRayleighB, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr,
+      "Blue Rayleigh scattering coefficient (x1e-5)" },
+    { RK_SLIDER_F,  "MIE R",               &g_cfg.atmoMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Red aerosol Mie scattering coefficient (x1e-6)" },
+    { RK_SLIDER_F,  "MIE G",               &g_cfg.atmoMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Green aerosol Mie scattering coefficient (x1e-6)" },
+    { RK_SLIDER_F,  "MIE B",               &g_cfg.atmoMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Blue aerosol Mie scattering coefficient (x1e-6)" },
+    { RK_SLIDER_F,  "MIE PHASE G",         &g_cfg.atmoMieGPhase, 0.f, 0.98f, 0.02f, "%.2f", 0, nullptr,
+      "Forward scattering anisotropy around the sun and moon" },
+    { RK_TOGGLE,    "SKY GROUND",          &g_cfg.atmoSkyGround, 0,0,0, nullptr, 0, nullptr,
+      "Darken the lower hemisphere below the horizon" },
+    { RK_CYCLE,     "CLOUD QUALITY",       &g_cfg.cloudQuality, 0,0,0, nullptr, CQ_COUNT, cloudQualityName,
+      "Cloud rendering: off / planar cirrus / volumetric slab" },
+    { RK_TOGGLE,    "CLOUD CACHE",         &g_cfg.cloudCache, 0,0,0, nullptr, 0, nullptr,
+      "Lower-frequency directional cloud cache (softer edges, faster)" },
+    { RK_SLIDER_F,  "CLOUD DENSITY",       &g_cfg.cloudDensity, 0.2f, 1.6f, 0.05f, "%.2f", 0, nullptr,
+      "Cloud density multiplier" },
+    { RK_SLIDER_F,  "WIND SPEED",          &g_cfg.windSpeed, 0.f, 3.f, 0.1f, "%.1fX", 0, nullptr,
+      "Cloud wind drift speed multiplier" },
+    { RK_SLIDER_F,  "CLOUD SHADOWS",       &g_cfg.atmoCloudShadows, 0.f, 1.f, 0.05f, "%.2f", 0, nullptr,
+      "Strength of cloud shadows cast onto terrain and fog" },
+    { RK_CYCLE,     "CLOUD PHASE",         &g_cfg.atmoCloudPhase, 0,0,0, nullptr, CP_COUNT, cloudPhaseName,
+      "Cloud scattering phase function (HG / Cornette-Shanks / HG-Draine)" },
+    { RK_TOGGLE,    "L0 SMALL CUMULUS",    &g_cfg.atmoCloudL0, 0,0,0, nullptr, 0, nullptr,
+      "Enable the lower cumulus layer" },
+    { RK_SLIDER_F,  "L0 COVERAGE",         &g_cfg.atmoCloudL0Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr,
+      "Small cumulus coverage" },
+    { RK_SLIDER_F,  "L0 HEIGHT",           &g_cfg.atmoCloudL0Height, 80.f, 500.f, 4.f, "%.0f", 0, nullptr,
+      "Small cumulus base altitude" },
+    { RK_SLIDER_F,  "L0 TALLNESS",         &g_cfg.atmoCloudL0Tall, 10.f, 200.f, 2.f, "%.0f", 0, nullptr,
+      "Small cumulus vertical thickness" },
+    { RK_SLIDER_F,  "L0 SCALE",            &g_cfg.atmoCloudL0Scale, 0.2f, 3.f, 0.05f, "%.2f", 0, nullptr,
+      "Cumulus horizontal noise scale" },
+    { RK_TOGGLE,    "L1 LARGE CUMULUS",    &g_cfg.atmoCloudL1, 0,0,0, nullptr, 0, nullptr,
+      "Enable the mid-altitude large cumulus layer" },
+    { RK_SLIDER_F,  "L1 COVERAGE",         &g_cfg.atmoCloudL1Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr,
+      "Large cumulus coverage" },
+    { RK_SLIDER_F,  "L1 HEIGHT",           &g_cfg.atmoCloudL1Height, 120.f, 800.f, 10.f, "%.0f", 0, nullptr,
+      "Large cumulus base altitude" },
+    { RK_SLIDER_F,  "L1 TALLNESS",         &g_cfg.atmoCloudL1Tall, 20.f, 300.f, 5.f, "%.0f", 0, nullptr,
+      "Large cumulus vertical thickness" },
+    { RK_TOGGLE,    "L2 ALTOSTRATUS",      &g_cfg.atmoCloudL2, 0,0,0, nullptr, 0, nullptr,
+      "Enable the mid-high altostratus sheet" },
+    { RK_SLIDER_F,  "L2 COVERAGE",         &g_cfg.atmoCloudL2Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr,
+      "Altostratus coverage" },
+    { RK_SLIDER_F,  "L2 HEIGHT",           &g_cfg.atmoCloudL2Height, 200.f, 1200.f, 10.f, "%.0f", 0, nullptr,
+      "Altostratus altitude" },
+    { RK_TOGGLE,    "L3 CIRRUS",           &g_cfg.atmoCloudL3, 0,0,0, nullptr, 0, nullptr,
+      "Enable the high-altitude curl-noise cirrus filaments" },
+    { RK_SLIDER_F,  "L3 COVERAGE",         &g_cfg.atmoCloudL3Cov, 0.f, 1.f, 0.02f, "%.2f", 0, nullptr,
+      "Cirrus filament coverage" },
+    { RK_SLIDER_F,  "L3 HEIGHT",           &g_cfg.atmoCloudL3Height, 300.f, 2000.f, 20.f, "%.0f", 0, nullptr,
+      "Cirrus altitude" },
+    { RK_CYCLE,     "CUMULONIMBUS",        &g_cfg.atmoCumulonimbus, 0,0,0, nullptr, CB_COUNT, cumulonimbusModeName,
+      "Giant storm anvil towers: Off / Weather / Always" },
+    { RK_TOGGLE,    "CLOUD LIGHTNING",     &g_cfg.atmoLightning, 0,0,0, nullptr, 0, nullptr,
+      "Internal storm cloud lightning flashes" },
+    { RK_SLIDER_F,  "LIGHTNING BRIGHT",    &g_cfg.atmoLightningBright, 0.f, 3.f, 0.1f, "%.1fX", 0, nullptr,
+      "Cloud lightning flash intensity" },
+
+    // ---- sun, moon, stars, aurora
+    { RK_HDR,       "SUN, MOON, STARS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_SLIDER_F,  "SUN TEMP",            &g_cfg.atmoSunTemp, 1500.f, 12000.f, 100.f, "%.0f K", 0, nullptr,
+      "Solar blackbody colour temperature (Kelvin)" },
+    { RK_SLIDER_F,  "SUN SIZE",            &g_cfg.atmoSunSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Solar disk angular size multiplier" },
+    { RK_SLIDER_F,  "MOON TEMP",           &g_cfg.atmoMoonTemp, 2000.f, 15000.f, 100.f, "%.0f K", 0, nullptr,
+      "Lunar blackbody colour temperature (Kelvin)" },
+    { RK_SLIDER_F,  "MOON SIZE",           &g_cfg.atmoMoonSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Lunar disk angular size multiplier" },
+    { RK_TOGGLE,    "CUSTOM MOON",         &g_cfg.atmoCustomMoon, 0,0,0, nullptr, 0, nullptr,
+      "Independent tilted moon orbit (phases and solar eclipses)" },
+    { RK_SLIDER_F,  "MOON TILT",           &g_cfg.atmoMoonTilt, -45.f, 45.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Moon orbital plane axial tilt" },
+    { RK_SLIDER_F,  "MOON LATITUDE",       &g_cfg.atmoMoonLat, -89.f, 89.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Moon orbital latitude inclination" },
+    { RK_SLIDER_F,  "MOON OFFSET",         &g_cfg.atmoMoonOffset, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Moon orbital phase offset (cycles)" },
+    { RK_TOGGLE,    "REAL MOON",           &g_cfg.atmoRealMoon, 0,0,0, nullptr, 0, nullptr,
+      "Procedural lunar craters, maria and sun-lit phases" },
+    { RK_CYCLE,     "STAR MODE",           &g_cfg.atmoStarMode, 0,0,0, nullptr, STAR_COUNT, starModeName,
+      "Off / Classic grid / Blackbody Starbox" },
+    { RK_SLIDER_F,  "STARS AMOUNT",        &g_cfg.atmoStarsAmount, 0.2f, 3.f, 0.05f, "%.2f", 0, nullptr,
+      "Star field density" },
+    { RK_SLIDER_F,  "STARS BRIGHT",        &g_cfg.atmoStarsBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Star field brightness multiplier" },
+    { RK_CYCLE,     "AURORA",              &g_cfg.atmoAuroraMode, 0,0,0, nullptr, AURORA_COUNT, auroraModeName,
+      "Night aurora curtains: Off / Cold biomes / Always" },
+    { RK_SLIDER_F,  "AURORA BRIGHT",       &g_cfg.atmoAuroraBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Aurora intensity multiplier" },
+    { RK_SLIDER_F,  "AURORA R",            &g_cfg.atmoAuroraR, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase R" },
+    { RK_SLIDER_F,  "AURORA G",            &g_cfg.atmoAuroraG, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase G" },
+    { RK_SLIDER_F,  "AURORA B",            &g_cfg.atmoAuroraB, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase B" },
+    { RK_TOGGLE,    "AURORA MOON FADE",    &g_cfg.atmoAuroraMoonFade, 0,0,0, nullptr, 0, nullptr,
+      "Dim the aurora when the moon is high in the sky" },
+    { RK_SLIDER_I,  "AURORA SAMPLES",      &g_cfg.atmoAuroraSamples, 6, 24, 1, "%.0f", 0, nullptr,
+      "Ray-march steps for the aurora curtains" },
+
+    // ---- fog and rainbow
+    { RK_HDR,       "FOG & RAINBOW", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_TOGGLE,    "VOLUMETRIC FOG",      &g_cfg.atmoVlFog, 0,0,0, nullptr, 0, nullptr,
+      "Volumetric light shafts and ground fog" },
+    { RK_SLIDER_F,  "ATMOS HAZE",          &g_cfg.atmoHaze, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Rayleigh+Mie aerial perspective haze on distant terrain" },
+    { RK_TOGGLE,    "TIME-OF-DAY FOG",     &g_cfg.atmoTodFog, 0,0,0, nullptr, 0, nullptr,
+      "Modulate fog density across morning/noon/evening/night" },
+    { RK_SLIDER_F,  "TOD FOG MULT",        &g_cfg.atmoTodFogMult, 0.f, 5.f, 0.05f, "%.2fX", 0, nullptr,
+      "Global multiplier for time-of-day fog" },
+    { RK_SLIDER_F,  "FOG HEIGHT",          &g_cfg.atmoFogHeight, -64.f, 200.f, 2.f, "%.0f", 0, nullptr,
+      "Base altitude for the ground fog falloff" },
+    { RK_SLIDER_F,  "MORNING FOG",         &g_cfg.atmoFogMorning, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Morning mist density" },
+    { RK_SLIDER_F,  "NOON FOG",            &g_cfg.atmoFogNoon, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Noon fog density" },
+    { RK_SLIDER_F,  "EVENING FOG",         &g_cfg.atmoFogEvening, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Evening fog density" },
+    { RK_SLIDER_F,  "NIGHT FOG",           &g_cfg.atmoFogNight, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Night fog density" },
+    { RK_SLIDER_F,  "RAIN FOG",            &g_cfg.atmoFogRain, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Extra fog density during rain" },
+    { RK_SLIDER_F,  "FOG MIE R",           &g_cfg.atmoFogMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Aerial haze Mie red extinction" },
+    { RK_SLIDER_F,  "FOG MIE G",           &g_cfg.atmoFogMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Aerial haze Mie green extinction" },
+    { RK_SLIDER_F,  "FOG MIE B",           &g_cfg.atmoFogMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+      "Aerial haze Mie blue extinction" },
+    { RK_CYCLE,     "RAINBOW",             &g_cfg.atmoRainbowMode, 0,0,0, nullptr, RB_COUNT, rainbowModeName,
+      "Anti-solar rainbow: Off / After Rain / Always" },
+    { RK_SLIDER_F,  "RAINBOW BRIGHT",      &g_cfg.atmoRainbowBright, 0.f, 3.f, 0.05f, "%.2fX", 0, nullptr,
+      "Rainbow arc intensity" },
+    { RK_SLIDER_F,  "RAINBOW DIST",        &g_cfg.atmoRainbowDist, 50.f, 1000.f, 10.f, "%.0f", 0, nullptr,
+      "Distance threshold for the rainbow" },
+
+    // ---- world geometry and output
+    { RK_HDR,       "WORLD & GEOMETRY", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_SLIDER_F,  "RENDER DISTANCE",     &g_cfg.renderDistChunks, 16.f, 128.f, 8.f, "%.0f CH", 0, nullptr,
+      "Render window around the player (chunks)" },
+    { RK_TOGGLE,    "LOD",                 &g_cfg.lodEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Distant 2/4/8-block proxies and the far grid; off renders only the exact window" },
+    { RK_SLIDER_F,  "LOD START",           &g_cfg.lodStartChunks, 2.f, 128.f, 2.f, "%.0f CH", 0, nullptr,
+      "Full-detail radius before the 2/4-block LOD starts" },
+    { RK_SLIDER_F,  "FAR LOD RADIUS",      &g_cfg.farDistChunks, 0.f, 1024.f, 8.f, "%.0f CH", 0, nullptr,
+      "Distant coarse proxy radius; 0 disables the far grid" },
+    { RK_POOL,      "SUBDIV POOL",         &g_cfg.subdivPoolSlots, 0,0,0, nullptr, 0, nullptr,
+      "Fine sub-grid pool capacity (half-block terrain detail, leaf fringes, plants)" },
+    { RK_HDR,       "OUTPUT & PACING", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_CYCLE,     "TONEMAP",             &g_cfg.tonemapCurve, 0,0,0, nullptr, TM_COUNT, tonemapCurveName,
+      "Tonemapping operator (tone curve)" },
+    { RK_SLIDER_F,  "FOV",                 &g_cfg.fov, 40.f, 110.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Camera field of view" },
+    { RK_SLIDER_F,  "BRIGHTNESS",          &g_cfg.brightness, 0.25f, 2.5f, 0.05f, "%.2fX", 0, nullptr,
+      "Tone mapper exposure multiplier" },
+    { RK_SLIDER_F,  "CONTRAST",            &g_cfg.contrast, 0.5f, 2.f, 0.05f, "%.2f", 0, nullptr,
+      "Shadow strength / contrast (1 = neutral)" },
+    { RK_SLIDER_F,  "TIME SPEED",          &g_cfg.timeSpeed, 0.f, 64.f, 1.f, "%.0fX", 0, nullptr,
+      "Day/night cycle speed (0 pauses time)" },
+    { RK_MAXFPS,    "MAX FPS",             &g_cfg.maxFps, 0,0,0, nullptr, 0, nullptr,
+      "Frame rate cap; UNLIMITED lets the game run as fast as it can" },
+    { RK_TOGGLE,    "VSYNC",               &g_cfg.vsync, 0,0,0, nullptr, 0, nullptr,
+      "Vertical sync (off lets MAX FPS pace the frames)" },
+    { RK_ENGINE,    "RENDER ENGINE",       &g_cfg.renderBackend, 0,0,0, nullptr, 0, nullptr,
+      "CUDA DDA (default) or OptiX hardware tracing; takes effect on restart" },
+
+    // ---- reset
+    { RK_RESET,     "RESET SKY & CLOUD DEFAULTS", nullptr, 0,0,0, nullptr, 0, nullptr,
+      "Restore every Eclipse atmosphere/cloud/fog setting to its default" },
+};
+constexpr int RT_ROW_COUNT = (int)(sizeof(RENDER_ROWS) / sizeof(RENDER_ROWS[0]));
 
 // sub-grid pool ladder (slots; one slot = one 512-byte sub-grid, mirrored on
 // the GPU and the host)
 const float kPoolSlots[] = {32768.f, 65536.f, 131072.f, 262144.f, 524288.f};
-const int   kPoolSlotsCount = 5;
+constexpr int kPoolSlotsCount = 5;
 int poolSlotsIndex(float v) {
     for (int i = 0; i < kPoolSlotsCount; ++i)
         if (kPoolSlots[i] == v) return i;
-    return 3; // 262144, the default
-}
-
-[[maybe_unused]] int cycleCount(int i) { return i == 2 ? kMaxFpsCount : i == 4 ? kPoolSlotsCount : 2; }  // i == 5 (LOD) is ON/OFF
-
-int cycleValue(int i) {
-    if (i == 0) return g_cfg.adaptiveRes ? 1 : 0;
-    if (i == 1) return g_cfg.renderBackend;
-    if (i == 2) {
-        // index of the current cap in the preset list (0 = unlimited)
-        for (int k = 0; k < kMaxFpsCount; ++k)
-            if (kMaxFpsOptions[k] == g_cfg.maxFps) return k;
-        return 0;
-    }
-    if (i == 4) return poolSlotsIndex(g_cfg.subdivPoolSlots);
-    if (i == 5) return g_cfg.lodEnabled ? 1 : 0;
-    return g_cfg.vsync ? 1 : 0;
-}
-
-const char* cycleLabel(int i, int v) {
-    static char buf[32];
-    if (i == 0) return v ? "ON" : "OFF";
-    if (i == 1) {
-        // two engines only: RT3 is gone from the UI (it crashed for
-        // players); it stays reachable through VOXELRT_BACKEND=rt3
-        switch (v) {
-            case 0:  return "CUDA DDA";
-            default: return "OPTIX";
-        }
-    }
-    if (i == 2)
-        return v == 0 ? "UNLIMITED" : (snprintf(buf, sizeof(buf), "%d", kMaxFpsOptions[v]), buf);
-    if (i == 5) return v ? "ON" : "OFF";
-    if (i == 4) {
-        int mb = (int)(kPoolSlots[v] * 512.f / (1024.f * 1024.f));
-        snprintf(buf, sizeof(buf), "%dK · %d MB", (int)(kPoolSlots[v] / 1024.f), mb);
-        return buf;
-    }
-    return v ? "ON" : "OFF";
-}
-
-void cycleApply(int i, int dir) {
-    if (i == 0) {
-        g_cfg.adaptiveRes = g_cfg.adaptiveRes ? 0 : 1;
-    } else if (i == 1) {
-        int v = g_cfg.renderBackend + (dir > 0 ? 1 : -1);
-        if (v < 0) v = 1;
-        if (v > 1) v = 0;
-        g_cfg.renderBackend = v;
-    } else if (i == 2) {
-        g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
-    } else if (i == 4) {
-        int v = poolSlotsIndex(g_cfg.subdivPoolSlots) + (dir > 0 ? 1 : -1);
-        if (v < 0) v = 0;
-        if (v >= kPoolSlotsCount) v = kPoolSlotsCount - 1;
-        g_cfg.subdivPoolSlots = kPoolSlots[v]; // picked up by the frame loop
-    } else if (i == 5) {
-        g_cfg.lodEnabled = g_cfg.lodEnabled ? 0 : 1;
-        // turning it back on with a zero radius would still show nothing:
-        // restore the default far radius so the switch does what it says
-        if (g_cfg.lodEnabled && g_cfg.farDistChunks < 16.f) g_cfg.farDistChunks = 96.f;
-    } else {
-        g_cfg.vsync = g_cfg.vsync ? 0 : 1;
-    }
-    config_save();
-}
-
-void cycleDraw(int i) {
-    const CycleDef& d = CYCLE_DEFS[i];
-    int x, y, w, h;
-    cycleRowRect(i, x, y, w, h);
-    g_cycRect[i][0] = x; g_cycRect[i][1] = y;
-    g_cycRect[i][2] = w; g_cycRect[i][3] = h;
-    const bool hover = inRect(g_mx, g_my, x, y, w, h);
-    if (hover) setTip(d.tip);
-    const float hv = hoverAnim(widgetKeyId(3000 + i, widgetX(x), widgetY(y)), hover);
-
-    float lx = (float)opContentX();
-    float ly = (float)(y + (h - LP_EM) / 2);
-    setCol(0.95f, 0.95f, 0.95f, 1.f);
-    drawText(lx, ly, 1.0f, d.label);
-
-    // the value box
-    rect((float)x, (float)y, (float)w, (float)h,
-         0.08f + 0.04f * hv, 0.08f + 0.07f * hv, 0.10f + 0.10f * hv, 0.9f);
-    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
-               0.60f + 0.20f * hv, 0.60f + 0.25f * hv,
-               0.60f + 0.30f * hv, 1.f);
-    const int v = cycleValue(i);
-    const char* txt = cycleLabel(i, v);
-    const bool leftHover  = hover && (g_mx < x + w / 2);
-    const bool rightHover = hover && (g_mx >= x + w / 2);
-    setCol(1.f, 1.f, 1.f, leftHover ? 1.f : 0.55f);
-    drawText((float)x + 10.f, ly, 1.0f, "<");
-    setCol(1.f, 1.f, 1.f, rightHover ? 1.f : 0.55f);
-    drawText((float)(x + w - 10 - textW(">", 1.0f)), ly, 1.0f, ">");
-    setCol(0.85f, 0.85f, 0.60f, 1.f);
-    const float tw = (float)textW(txt, 1.0f);
-    drawText((float)x + (w - tw) * 0.5f, ly, 1.0f, txt);
-    if (i == 1) { // the engine only changes on the next start
-        setCol(0.70f, 0.70f, 0.75f, 1.f);
-        drawText((float)(x + w - 84), ly, 1.0f, "(restart)");
-    }
-}
-
-void sliderDraw(int i) {
-    const SliderDef& d = SLIDER_DEFS[i];
-    float v = *sliderValuePtr(i);
-    int lx, ly, tx, ty, tw, th;
-    sliderLabelPos(i, lx, ly);
-    sliderTrackRect(i, tx, ty, tw, th);
-    const bool locked = sliderLocked(i);
-    if (inRect(g_mx, g_my, tx - 6, ty - 8, tw + 12, th + 16) ||
-        inRect(g_mx, g_my, lx, ly - 4, tw, 22))
-        setTip(d.tip);
-    char val[40];
-    if (i == G_RES_MULT) snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 2)     snprintf(val, sizeof(val), "%d%%", (int)(v * 100.f + 0.5f));
-    else if (i == 3)     snprintf(val, sizeof(val), "%d", (int)v);
-    else if (i == 4 || i == 5) snprintf(val, sizeof(val), "%.2fX", v);
-    else if (i == 10)    snprintf(val, sizeof(val), "%dX", (int)v);
-    else                 snprintf(val, sizeof(val), "%d CHK", (int)(v + 0.5f));
-    // rows owned by a cycling switch: their own widget carries the value
-    const bool cycleRow = sliderIsCycleRow(i);
-    if (!cycleRow) {
-        if (locked) {   // the adaptive resolution owns it: state it, do not lie
-            setCol(0.55f, 0.55f, 0.60f, 1.f);
-            drawText((float)lx, (float)ly, 1.0f, d.label);
-            setCol(0.55f, 0.55f, 0.60f, 1.f);
-            drawText((float)(lx + textW(d.label, 1.0f) + 14), (float)ly, 1.0f, "AUTO");
-        } else {
-            setCol(0.95f, 0.95f, 0.95f, 1.f);
-            drawText((float)lx, (float)ly, 1.0f, d.label);
-            setCol(0.85f, 0.85f, 0.60f, 1.f);
-            drawText((float)(lx + textW(d.label, 1.0f) + 14), (float)ly, 1.0f, val);
-        }
-        rect((float)tx, (float)ty, (float)tw, (float)th,
-             locked ? 0.06f : 0.08f, locked ? 0.06f : 0.08f,
-             locked ? 0.07f : 0.10f, 0.9f);
-        float t = (v - d.lo) / (d.hi - d.lo);
-        // the knob glides to the value; the value itself is applied at once
-        g_sliderAnim[i] = smoothTo(g_sliderAnim[i], t, 0.05f, g_dt);
-        const float ta = g_sliderAnim[i];
-        rect((float)tx, (float)ty, tw * ta, (float)th,
-             locked ? 0.25f : 0.30f, locked ? 0.28f : 0.55f,
-             locked ? 0.32f : 0.90f, 1.f);
-        borderRect((float)tx, (float)ty, (float)tw, (float)th, 1.f,
-                   locked ? 0.35f : 0.6f, locked ? 0.35f : 0.6f,
-                   locked ? 0.38f : 0.65f, 1.f);
-        float kx = tx + tw * ta;
-        rect(kx - 4.f, ty - 4.f, 8.f, th + 8.f,
-             locked ? 0.45f : 0.95f, locked ? 0.45f : 0.95f,
-             locked ? 0.48f : 0.95f, 1.f);
-        return;
-    }
-    // reserved slot for the cycling row that is drawn on top of it: nothing
-    // to paint here, the switch row carries both label and value
-}
-// ---------------------------------------------------------------- renderer tab
-// 20 rows (0..19); the panel is tall enough that the last row stays above
-// the tooltip line at opY()+20.
-constexpr int RN_ROW = 30;
-constexpr int RN_ROWS = 20;
-float g_rnAnim[RN_ROWS] = {};   // eased knob positions of the renderer tab
-int rnRowY(int i) { return opRowY(6 + i * RN_ROW); }
-constexpr int RN_LBL_W = 150;
-constexpr int RN_CTRL_W = 320;
-constexpr int RN_CTRL_H = 24;
-int rnCtrlX() { return opContentX() + RN_LBL_W; }
-
-// dropdown box rects: which 0 = preset (row 0), 1 = temporal (row 3),
-//                     2 = clouds (row 11), 3 = tonemap (row 14)
-void ddBoxRect(int which, int& x, int& y, int& w, int& h) {
-    x = rnCtrlX();
-    int row = (which == 0) ? 0 : (which == 1) ? 3 : (which == 2) ? 11 : 14;
-    y = rnRowY(row) + 4;
-    w = RN_CTRL_W; h = RN_CTRL_H;
-}
-
-// The open list unfolds out of its box: the rows slide into place one after
-// the other (and fade in), so the list reads as one movement.
-float ddItemAlpha(int opt) {
-    return clamp01((g_ddAnim * 1.7f - opt * 0.08f) / 0.55f);
-}
-
-// open-list option rect (stacked downward from the box)
-void ddOptionRect(int which, int opt, int& x, int& y, int& w, int& h) {
-    int bx, by, bw, bh;
-    ddBoxRect(which, bx, by, bw, bh);
-    x = bx; w = bw; h = 22;
-    y = by - opt * (h - 2);
-    // while the list unfolds, a row slides down from the box into its slot
-    const float a = ddItemAlpha(opt);
-    y += (int)lroundf((1.f - a) * (float)(opt * (h - 2)));
-}
-
-// slider rows: 1 = SAMPLES, 2 = TRACE DIST, 5 = BURST, 7 = BOUNCES,
-//              12 = CLOUD DENSITY, 13 = WIND SPEED, 15 = DENOISE STRENGTH,
-//              16 = MAX ACCUM
-void rnSliderRect(int i, int& x, int& y, int& w, int& h) {
-    x = rnCtrlX(); y = rnRowY(i) + 2; w = RN_CTRL_W; h = 12;
-}
-
-// toggle rows: 4 = DENOISER, 6 = FREEZE, 8 = SHADOWS, 9 = GI, 10 = AO
-void rnToggleRect(int i, int& x, int& y, int& w, int& h) {
-    x = rnCtrlX(); y = rnRowY(i) + 4; w = 64; h = RN_CTRL_H;
-}
-
-void rnLabel(int i, const char* s) {
-    setCol(0.95f, 0.95f, 0.95f, 1.f);
-    drawText((float)opContentX(), (float)rnRowY(i) + 6.f, 1.0f, s);
+    return 3;
 }
 
 void rnValueText(int i, const char* v) {
@@ -456,154 +385,12 @@ void rnValueText(int i, const char* v) {
     drawText((float)(rnCtrlX() + RN_CTRL_W + 14), (float)rnRowY(i) + 6.f, 1.0f, v);
 }
 
-// manual option override -> preset becomes CUSTOM (caller then saves)
-void markRenderCustom() {
-    if (g_cfg.renderPreset != RP_CUSTOM) g_cfg.renderPreset = RP_CUSTOM;
-}
-
-void rnSliderApplyMouse(int i, int mouseX) {
-    int x, y, w, h;
-    rnSliderRect(i, x, y, w, h);
-    float t = (float)(mouseX - x) / (float)w;
-    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
-    if (i == 1) { // samples per pixel 1..64
-        int v = 1 + (int)(t * 63.f);
-        if (v != g_cfg.renderSamples) {
-            g_cfg.renderSamples = v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 2) { // GPU ray trace distance 64..1024, step 64
-        int v = (int)roundf((64.f + t * (1024.f - 64.f)) / 64.f) * 64;
-        if (v < 64) v = 64;
-        if (v > 1024) v = 1024;
-        if ((int)g_cfg.traceDist != v) {
-            g_cfg.traceDist = (float)v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 7) { // max path bounce depth 1..16
-        int v = 1 + (int)(t * 15.f);
-        if (v != g_cfg.renderBounces) {
-            g_cfg.renderBounces = v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 12) { // cloud density 0.2..1.6
-        float v = roundf((0.2f + t * 1.4f) / 0.05f) * 0.05f;
-        if (v < 0.2f) v = 0.2f;
-        if (v > 1.6f) v = 1.6f;
-        if (fabsf(v - g_cfg.cloudDensity) > 1e-4f) {
-            g_cfg.cloudDensity = v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 13) { // cloud wind speed 0..3
-        float v = roundf(t * 3.f / 0.1f) * 0.1f;
-        if (v < 0.f) v = 0.f;
-        if (v > 3.f) v = 3.f;
-        if (fabsf(v - g_cfg.windSpeed) > 1e-4f) {
-            g_cfg.windSpeed = v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 15) { // denoise strength 0.4..2.0
-        float v = roundf((0.4f + t * 1.6f) / 0.1f) * 0.1f;
-        if (v < 0.4f) v = 0.4f;
-        if (v > 2.0f) v = 2.0f;
-        if (fabsf(v - g_cfg.denoiseStrength) > 1e-4f) {
-            g_cfg.denoiseStrength = v;
-            markRenderCustom();
-            config_save();
-        }
-    } else if (i == 16) { // max accumulation frames 32..1024
-        int v = 32 + (int)(t * (1024.f - 32.f));
-        if (v < 32) v = 32;
-        if (v > 1024) v = 1024;
-        if ((int)g_cfg.maxAccumFrames != v) {
-            g_cfg.maxAccumFrames = (float)v;
-            markRenderCustom();
-            config_save();
-        }
-    } else {      // burst samples 0..1024, step 32
-        int v = ((int)(t * 1024.f) / 32) * 32;
-        if (v != g_cfg.renderBurst) {
-            g_cfg.renderBurst = v;
-            markRenderCustom();
-            config_save();
-        }
-    }
-}
-
-// dropdown BOX only; the open option list is drawn separately (ddDrawList)
-// at the very end of the options screen so it paints on top of every row
-void ddDrawBox(int which, const char* cur, const char* tip) {
-    int x, y, w, h;
-    ddBoxRect(which, x, y, w, h);
-    bool open = g_ddOpen == which;
-    bool hover = inRect(g_mx, g_my, x, y, w, h);
-    if (hover) setTip(tip);
-    const float hv = hoverAnim(widgetKeyId(1000 + which, widgetX(x), widgetY(y)), hover);
-    if (open)      rect((float)x, (float)y, (float)w, (float)h,
-                        0.30f, 0.55f, 0.90f, 0.9f);
-    else           rect((float)x, (float)y, (float)w, (float)h,
-                         0.10f + 0.25f * hv, 0.10f + 0.45f * hv,
-                         0.14f + 0.71f * hv, 0.85f + 0.05f * hv);
-    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
-               0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
-    setCol(1.f, 1.f, 1.f, 1.f);
-    drawText((float)(x + 8), y + (h - LP_EM) * 0.5f, 1.0f, cur);
-    // down-arrow indicator
-    int ty = y + h / 2;
-    setCol(0.8f, 0.8f, 0.85f, 1.f);
-    glBegin(GL_TRIANGLES);
-    glVertex2f((float)(x + w - 16), (float)(ty + 3));
-    glVertex2f((float)(x + w - 6),  (float)(ty + 3));
-    glVertex2f((float)(x + w - 11), (float)(ty - 4));
-    glEnd();
-}
-
-// the open option list (drawn last, above all other option rows)
-void ddDrawList(int which) {
-    int n = (which == 0) ? (int)RP_CUSTOM : (which == 1) ? (int)TEMP_COUNT
-            : (which == 2) ? (int)CQ_COUNT : (int)TM_COUNT;
-    for (int o = 0; o < n; ++o) {
-        int ox, oy, ow, oh;
-        ddOptionRect(which, o, ox, oy, ow, oh);
-        const char* lbl = (which == 0) ? renderPresetName(o)
-                        : (which == 1) ? renderTemporalName(o)
-                        : (which == 2) ? cloudQualityName(o)
-                        : tonemapCurveName(o);
-        bool sel;
-        if (which == 0)      sel = (o == g_cfg.renderPreset);
-        else if (which == 1) sel = (o == g_cfg.renderTemporal);
-        else if (which == 2) sel = (o == g_cfg.cloudQuality);
-        else                 sel = (o == g_cfg.tonemapCurve);
-        bool ohov = inRect(g_mx, g_my, ox, oy, ow, oh);
-        const float a = ddItemAlpha(o);
-        if (ohov)   rect((float)ox, (float)oy, (float)ow, (float)oh,
-                         0.35f, 0.55f, 0.85f, 0.95f * a);
-        else if (sel) rect((float)ox, (float)oy, (float)ow, (float)oh,
-                           0.20f, 0.35f, 0.55f, 0.95f * a);
-        else        rect((float)ox, (float)oy, (float)ow, (float)oh,
-                         0.06f, 0.06f, 0.09f, 0.95f * a);
-        borderRect((float)ox, (float)oy, (float)ow, (float)oh, 1.f,
-                   0.4f, 0.4f, 0.45f, 0.8f * a);
-        setCol(1.f, 1.f, 1.f, a);
-        drawText((float)(ox + 8), oy + (oh - LP_EM) * 0.5f, 1.0f, lbl);
-    }
-}
-
-// the eased state of every on/off switch (the row index)
-float g_toggleAnim[RN_ROWS] = {};
-
 void rnToggleDraw(int i, bool on, const char* tip) {
     int x, y, w, h;
     rnToggleRect(i, x, y, w, h);
     bool hover = inRect(g_mx, g_my, x, y, w, h);
     if (hover) setTip(tip);
     const float hv = hoverAnim(widgetKeyId(2000 + i, widgetX(x), widgetY(y)), hover);
-    // the switch morphs between its two colours instead of jumping
     const float k = on ? 1.f : 0.f;
     const float o = g_toggleAnim[i] = smoothTo(g_toggleAnim[i], k, 0.07f, g_dt);
     if (o > 0.002f)
@@ -619,7 +406,6 @@ void rnToggleDraw(int i, bool on, const char* tip) {
     drawTextCentered(x + w * 0.5f, y + h * 0.5f, 1.0f, on ? "ON" : "OFF");
 }
 
-// mark > 0 draws an "optimal" yellow tick on the track at that value
 void rnSliderDraw(int i, float value, float lo, float hi, const char* fmt,
                   const char* tip, float mark = -1.f) {
     int x, y, w, h;
@@ -644,71 +430,185 @@ void rnSliderDraw(int i, float value, float lo, float hi, const char* fmt,
     rect(kx - 4.f, y - 4.f, 8.f, h + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
 }
 
-void rendererTabDraw() {
-    // ---- sampling
-    rnLabel(0, "PRESET");
-    rnLabel(1, "SAMPLES");
-    rnSliderDraw(1, (float)g_cfg.renderSamples, 1, 64, "%.0f",
-                 "Paths per pixel per frame");
-    rnLabel(2, "TRACE DIST");
-    rnSliderDraw(2, g_cfg.traceDist, 64, 1024, "%.0f BLK",
-                 "Near ray budget; far LOD extends it to the outer radius");
-    rnLabel(7, "BOUNCES");
-    rnSliderDraw(7, (float)g_cfg.renderBounces, 1, 16, "%.0f",
-                 "Maximum path bounce depth (more = indirect detail)");
-    // ---- lighting
-    rnLabel(8, "SHADOWS");
-    rnToggleDraw(8, g_cfg.shadowsEnabled != 0,
-                 "Sun shadow rays (off = flat, unshadowed sun light)");
-    rnLabel(9, "GI");
-    rnToggleDraw(9, g_cfg.giEnabled != 0,
-                 "Indirect global illumination (off = dimmer ambient; indirect bounces stay enabled)");
-    rnLabel(10, "AO");
-    rnToggleDraw(10, g_cfg.aoEnabled != 0,
-                 "Contact occlusion sampling in corners and creases");
-    // ---- temporal
-    rnLabel(3, "TEMPORAL");
-    rnLabel(4, "DENOISER");
-    rnToggleDraw(4, g_cfg.renderDenoise != 0,
-                 "Edge-aware A-Trous denoiser");
-    rnLabel(5, "BURST SAMPLES");
-    rnSliderDraw(5, (float)g_cfg.renderBurst, 0, 1024, "%.0f",
-                 "True accumulation samples after a camera move (FAST mode)");
-    rnLabel(6, "FREEZE");
-    rnToggleDraw(6, g_cfg.renderFreeze != 0,
-                 "Freeze the frame once converged (time paused)");
-    // ---- atmosphere & output
-    rnLabel(11, "CLOUDS");
-    rnLabel(12, "CLOUD DENSITY");
-    rnSliderDraw(12, g_cfg.cloudDensity, 0.2f, 1.6f, "%.2f",
-                 "Cloud density multiplier (requires volumetric clouds)");
-    rnLabel(13, "WIND SPEED");
-    rnSliderDraw(13, g_cfg.windSpeed, 0.f, 3.f, "%.1fX",
-                 "Cloud wind drift speed multiplier");
-    rnLabel(14, "TONEMAP");
-    rnLabel(15, "DENOISE STRENGTH");
-    rnSliderDraw(15, g_cfg.denoiseStrength, 0.4f, 2.0f, "%.1fX",
-                 "Denoiser edge sensitivity (higher = smoother)");
-    rnLabel(16, "MAX ACCUM");
-    rnSliderDraw(16, g_cfg.maxAccumFrames, 32.f, 1024.f, "%.0f S",
-                 "Maximum accumulated samples; accumulation stops there "
-                 "(230 = optimal; noise grows beyond it)", 230.f);
+// manual option override -> preset becomes CUSTOM (caller then saves)
+void markRenderCustom() {
+    if (g_cfg.renderPreset != RP_CUSTOM) g_cfg.renderPreset = RP_CUSTOM;
+}
 
-    rnLabel(17,"REPROJECT");
-    rnToggleDraw(17,g_cfg.historyReprojection!=0,"Reuse motion history with depth/normal rejection and neighborhood clipping");
-    rnLabel(18,"CLOUD CACHE");
-    rnToggleDraw(18,g_cfg.cloudCache!=0,"Faster low-frequency volumetric clouds; slightly softer edges (optional)");
-    rnLabel(19,"LIGHT CACHE");
-    rnToggleDraw(19,g_cfg.lightCache!=0,"Cached indirect light (irradiance probes). Off = every bounce traced fresh");
-    // dropdown boxes (the open list itself is drawn at the very end)
-    ddDrawBox(0, renderPresetName(g_cfg.renderPreset),
-              "Quality preset (manual changes switch to CUSTOM)");
-    ddDrawBox(1, renderTemporalName(g_cfg.renderTemporal),
-              "Temporal filtering strategy");
-    ddDrawBox(2, cloudQualityName(g_cfg.cloudQuality),
-              "Cloud rendering: off / planar cirrus / volumetric slab");
-    ddDrawBox(3, tonemapCurveName(g_cfg.tonemapCurve),
-              "Tonemapping operator (tone curve)");
+const char* rowText(const RowDef& d, char* buf, int n) {
+    switch (d.kind) {
+        case RK_TRACE:  return *(int*)d.ptr ? "CLEAN" : "RANDOM";
+        case RK_PRESET: return renderPresetName(*(int*)d.ptr);
+        case RK_CYCLE:  return d.cycleName(*(int*)d.ptr);
+        case RK_MAXFPS: {
+            const int v = *(int*)d.ptr;
+            if (v == 0) return "UNLIMITED";
+            snprintf(buf, n, "%d", v);
+            return buf;
+        }
+        case RK_ENGINE: return *(int*)d.ptr ? "OPTIX" : "CUDA DDA";
+        case RK_POOL: {
+            const float s = *(float*)d.ptr;
+            const int mb = (int)(s * 512.f / (1024.f * 1024.f));
+            snprintf(buf, n, "%dK / %d MB", (int)(s / 1024.f), mb);
+            return buf;
+        }
+        default: return "";
+    }
+}
+
+void rnCycleDraw(int i, const char* txt, const char* tip, bool restartHint) {
+    int x, y, w, h;
+    rnCycleRect(i, x, y, w, h);
+    const bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(tip);
+    const float hv = hoverAnim(widgetKeyId(4000 + i, widgetX(x), widgetY(y)), hover);
+    const float ly = (float)(y + (h - LP_EM) / 2);
+    rect((float)x, (float)y, (float)w, (float)h,
+         0.08f + 0.04f * hv, 0.08f + 0.07f * hv, 0.10f + 0.10f * hv, 0.9f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
+               0.60f + 0.20f * hv, 0.60f + 0.25f * hv,
+               0.60f + 0.30f * hv, 1.f);
+    setCol(1.f, 1.f, 1.f, hover && g_mx < x + w / 2 ? 1.f : 0.55f);
+    drawText((float)x + 10.f, ly, 1.0f, "<");
+    setCol(1.f, 1.f, 1.f, hover && g_mx >= x + w / 2 ? 1.f : 0.55f);
+    drawText((float)(x + w - 10 - textW(">", 1.0f)), ly, 1.0f, ">");
+    setCol(0.85f, 0.85f, 0.60f, 1.f);
+    drawText((float)x + (w - textW(txt, 1.0f)) * 0.5f, ly, 1.0f, txt);
+    if (restartHint) {
+        setCol(0.70f, 0.70f, 0.75f, 1.f);
+        drawText((float)(x + w - 84), ly, 1.0f, "(restart)");
+    }
+}
+
+void rnHeaderDraw(int i, const char* label) {
+    const int y = rnRowY(i);
+    setCol(0.55f, 0.80f, 0.95f, 1.f);
+    drawText((float)opContentX(), (float)y + 6.f, 1.0f, label);
+    rect((float)opContentX(), (float)(y - 8), (float)opContentW(), 1.f,
+         0.40f, 0.50f, 0.60f, 0.55f);
+}
+
+void rnResetDraw(int i, const char* label, const char* tip) {
+    int x, y, w, h;
+    rnCycleRect(i, x, y, w, h);
+    const bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(tip);
+    const float hv = hoverAnim(widgetKeyId(5000 + i, widgetX(x), widgetY(y)), hover);
+    rect((float)x, (float)y, (float)w, (float)h,
+         0.45f + 0.15f * hv, 0.18f + 0.15f * hv, 0.12f + 0.10f * hv, 0.9f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
+               0.75f, 0.45f, 0.40f, 1.f);
+    setCol(1.f, 1.f, 1.f, 1.f);
+    drawText((float)x + 10.f, (float)(y + (h - LP_EM) / 2), 1.0f, label);
+}
+
+void renderTabDraw() {
+    for (int i = 0; i < RT_ROW_COUNT; ++i) {
+        const RowDef& d = RENDER_ROWS[i];
+        if (d.kind == RK_HDR) { rnHeaderDraw(i, d.label); continue; }
+        if (d.kind == RK_RESET) { rnResetDraw(i, d.label, d.tip); continue; }
+        rnLabel(i, d.label);
+        if (d.kind == RK_TOGGLE) {
+            rnToggleDraw(i, *(int*)d.ptr != 0, d.tip);
+        } else if (d.kind == RK_SLIDER_F) {
+            rnSliderDraw(i, *(float*)d.ptr, d.lo, d.hi, d.fmt, d.tip);
+        } else if (d.kind == RK_SLIDER_I) {
+            rnSliderDraw(i, (float)*(int*)d.ptr, d.lo, d.hi, d.fmt, d.tip);
+        } else if (d.kind == RK_SLIDER_U) {
+            rnSliderDraw(i, (float)*(unsigned*)d.ptr, d.lo, d.hi, d.fmt, d.tip);
+        } else {
+            char buf[40];
+            rnCycleDraw(i, rowText(d, buf, sizeof(buf)), d.tip,
+                        d.kind == RK_ENGINE);
+        }
+    }
+}
+
+void renderTabSliderApply(int i, int mouseX) {
+    if (i < 0 || i >= RT_ROW_COUNT) return;
+    const RowDef& d = RENDER_ROWS[i];
+    if (d.kind != RK_SLIDER_F && d.kind != RK_SLIDER_I && d.kind != RK_SLIDER_U)
+        return;
+    int x, y, w, h;
+    rnSliderRect(i, x, y, w, h);
+    float t = (float)(mouseX - x) / (float)w;
+    t = t < 0.f ? 0.f : (t > 1.f ? 1.f : t);
+    float v = d.lo + t * (d.hi - d.lo);
+    if (d.step > 0.f) v = roundf(v / d.step) * d.step;
+    if (v < d.lo) v = d.lo;
+    if (v > d.hi) v = d.hi;
+    bool changed = false;
+    if (d.kind == RK_SLIDER_F) {
+        if (fabsf(*(float*)d.ptr - v) > 1e-4f) { *(float*)d.ptr = v; changed = true; }
+    } else if (d.kind == RK_SLIDER_I) {
+        const int nv = (int)lroundf(v);
+        if (*(int*)d.ptr != nv) { *(int*)d.ptr = nv; changed = true; }
+    } else {
+        const unsigned nv = (unsigned)lroundf(v);
+        if (*(unsigned*)d.ptr != nv) { *(unsigned*)d.ptr = nv; changed = true; }
+    }
+    if (changed) {
+        if (i < RT_CORE_ROWS) markRenderCustom();
+        config_save();
+    }
+}
+
+void renderTabClick(int x, int y) {
+    for (int i = 0; i < RT_ROW_COUNT; ++i) {
+        const RowDef& d = RENDER_ROWS[i];
+        int rx, ry, rw, rh;
+        if (d.kind == RK_HDR) continue;
+        if (d.kind == RK_SLIDER_F || d.kind == RK_SLIDER_I || d.kind == RK_SLIDER_U) {
+            rnSliderRect(i, rx, ry, rw, rh);
+            if (inRect(x, y, rx - 6, ry - 8, rw + 12, rh + 16)) {
+                g_dragSlider = i;
+                renderTabSliderApply(i, x);
+                return;
+            }
+            continue;
+        }
+        if (d.kind == RK_TOGGLE) rnToggleRect(i, rx, ry, rw, rh);
+        else                     rnCycleRect(i, rx, ry, rw, rh);
+        if (!inRect(x, y, rx, ry, rw, rh)) continue;
+        const int dir = (x < rx + rw / 2) ? -1 : 1;
+        if (d.kind == RK_TOGGLE) {
+            int* p = (int*)d.ptr;
+            *p = *p ? 0 : 1;
+            if (i < RT_CORE_ROWS) markRenderCustom();
+            // a few toggles own runtime state beyond the config value
+            if (d.ptr == &g_cfg.lightCache)
+                rt_enable_light_cache(g_cfg.lightCache != 0);
+            if (d.ptr == &g_cfg.lodEnabled && g_cfg.lodEnabled &&
+                g_cfg.farDistChunks < 16.f)
+                g_cfg.farDistChunks = 96.f;
+        } else if (d.kind == RK_TRACE) {
+            g_cfg.cleanMode = g_cfg.cleanMode ? 0 : 1;
+            rt_set_trace_dist(g_cfg.cleanMode ? fminf(g_cfg.traceDist, 160.f)
+                                              : g_cfg.traceDist);
+        } else if (d.kind == RK_PRESET) {
+            int p = g_cfg.renderPreset + dir;
+            if (p < 0) p = RP_CUSTOM - 1;
+            if (p >= RP_CUSTOM) p = 0;
+            renderPresetApply(p);
+        } else if (d.kind == RK_MAXFPS) {
+            g_cfg.maxFps = maxFpsNext(g_cfg.maxFps, dir);
+        } else if (d.kind == RK_ENGINE) {
+            g_cfg.renderBackend = dir > 0 ? 1 : 0;
+        } else if (d.kind == RK_POOL) {
+            int k = poolSlotsIndex(*(float*)d.ptr) + dir;
+            if (k < 0) k = kPoolSlotsCount - 1;
+            if (k >= kPoolSlotsCount) k = 0;
+            *(float*)d.ptr = kPoolSlots[k];
+        } else if (d.kind == RK_CYCLE) {
+            int* p = (int*)d.ptr;
+            if (d.cycleCount > 0) *p = (*p + dir + d.cycleCount) % d.cycleCount;
+        } else if (d.kind == RK_RESET) {
+            atmoResetDefaults();
+        }
+        config_save();
+        return;
+    }
 }
 
 // ---------------------------------------------------------------- infra tab
@@ -987,208 +887,6 @@ void overlayTabDraw() {
 }
 
 
-// ---------------------------------------------------------------- atmosphere tab
-// Data-driven scrollable controls for every Eclipse atmosphere setting.
-enum AtmoCtrlKind { AC_HDR = 0, AC_CYCLE, AC_TOGGLE, AC_SLIDER_F, AC_SLIDER_I, AC_RESET };
-
-struct AtmoRowDef {
-    AtmoCtrlKind kind;
-    const char*  label;
-    void*        ptr;
-    float        lo, hi, step;
-    const char*  fmt;
-    int          cycleCount;
-    const char* (*cycleName)(int);
-    const char*  tip;
-};
-
-static const AtmoRowDef ATMO_ROWS[] = {
-    { AC_RESET,    "RESET ECLIPSE DEFAULTS", nullptr, 0,0,0, nullptr, 0, nullptr, "Restore all atmosphere settings to Eclipse defaults" },
-    { AC_HDR,      "SKY SCATTERING", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_CYCLE,    "ATMOS MODEL",    &g_cfg.atmoModel, 0,0,0, nullptr, ATMO_COUNT, atmoModelName, "Eclipse physical Rayleigh+Mie+Ozone atmosphere vs Classic sky" },
-    { AC_SLIDER_F, "SKY BRIGHTNESS", &g_cfg.atmoSkyBrightness, 0.2f, 4.0f, 0.05f, "%.2fX", 0, nullptr, "Overall Eclipse sky luminance multiplier" },
-    { AC_SLIDER_F, "RAYLEIGH R",     &g_cfg.atmoRayleighR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Red Rayleigh scattering coefficient (x1e-6)" },
-    { AC_SLIDER_F, "RAYLEIGH G",     &g_cfg.atmoRayleighG, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr, "Green Rayleigh scattering coefficient (x1e-5)" },
-    { AC_SLIDER_F, "RAYLEIGH B",     &g_cfg.atmoRayleighB, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr, "Blue Rayleigh scattering coefficient (x1e-5)" },
-    { AC_SLIDER_F, "MIE R",          &g_cfg.atmoMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Red aerosol Mie scattering coefficient (x1e-6)" },
-    { AC_SLIDER_F, "MIE G",          &g_cfg.atmoMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Green aerosol Mie scattering coefficient (x1e-6)" },
-    { AC_SLIDER_F, "MIE B",          &g_cfg.atmoMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Blue aerosol Mie scattering coefficient (x1e-6)" },
-    { AC_SLIDER_F, "MIE PHASE G",    &g_cfg.atmoMieGPhase, 0.f, 0.98f, 0.02f, "%.2f", 0, nullptr, "Forward scattering anisotropy around sun/moon" },
-    { AC_TOGGLE,   "SKY GROUND",     &g_cfg.atmoSkyGround, 0,0,0, nullptr, 0, nullptr, "Darken lower hemisphere below horizon" },
-    { AC_SLIDER_I, "SKY STEPS",      &g_cfg.atmoSkySteps, 4.f, 24.f, 1.f, "%.0f", 0, nullptr, "Ray-march steps through the planetary atmosphere" },
-
-    { AC_HDR,      "SUN & MOON", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_SLIDER_F, "SUN TEMP",       &g_cfg.atmoSunTemp, 1500.f, 12000.f, 100.f, "%.0f K", 0, nullptr, "Solar blackbody color temperature (Kelvin)" },
-    { AC_SLIDER_F, "SUN SIZE",       &g_cfg.atmoSunSize, 0.2f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Solar disk angular size multiplier" },
-    { AC_SLIDER_F, "MOON TEMP",      &g_cfg.atmoMoonTemp, 2000.f, 15000.f, 100.f, "%.0f K", 0, nullptr, "Lunar blackbody color temperature (Kelvin)" },
-    { AC_SLIDER_F, "MOON SIZE",      &g_cfg.atmoMoonSize, 0.2f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Lunar disk angular size multiplier" },
-    { AC_TOGGLE,   "CUSTOM MOON",    &g_cfg.atmoCustomMoon, 0,0,0, nullptr, 0, nullptr, "Independent tilted moon orbit (phases & solar eclipses)" },
-    { AC_SLIDER_F, "MOON TILT",      &g_cfg.atmoMoonTilt, -45.f, 45.f, 1.f, "%.0f DEG", 0, nullptr, "Moon orbital plane axial tilt" },
-    { AC_SLIDER_F, "MOON LATITUDE",  &g_cfg.atmoMoonLat, -89.f, 89.f, 1.f, "%.0f DEG", 0, nullptr, "Moon orbital latitude inclination" },
-    { AC_SLIDER_F, "MOON OFFSET",    &g_cfg.atmoMoonOffset, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Moon orbital phase offset (cycles)" },
-    { AC_TOGGLE,   "REAL MOON",      &g_cfg.atmoRealMoon, 0,0,0, nullptr, 0, nullptr, "Procedural lunar craters, maria & sun-lit phases" },
-
-    { AC_HDR,      "STARS & AURORA", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_CYCLE,    "STAR MODE",      &g_cfg.atmoStarMode, 0,0,0, nullptr, STAR_COUNT, starModeName, "Off / Classic grid / Blackbody Starbox" },
-    { AC_SLIDER_F, "STARS AMOUNT",   &g_cfg.atmoStarsAmount, 0.2f, 3.0f, 0.05f, "%.2f", 0, nullptr, "Star field density" },
-    { AC_SLIDER_F, "STARS BRIGHT",   &g_cfg.atmoStarsBrightness, 0.f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Star field brightness multiplier" },
-    { AC_CYCLE,    "AURORA",         &g_cfg.atmoAuroraMode, 0,0,0, nullptr, AURORA_COUNT, auroraModeName, "Night aurora curtains: Off / Cold biomes / Always" },
-    { AC_SLIDER_F, "AURORA BRIGHT",  &g_cfg.atmoAuroraBrightness, 0.f, 5.0f, 0.1f, "%.1fX", 0, nullptr, "Aurora intensity multiplier" },
-    { AC_SLIDER_F, "AURORA R",       &g_cfg.atmoAuroraR, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase R" },
-    { AC_SLIDER_F, "AURORA G",       &g_cfg.atmoAuroraG, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase G" },
-    { AC_SLIDER_F, "AURORA B",       &g_cfg.atmoAuroraB, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Aurora color phase B" },
-    { AC_TOGGLE,   "AURORA MOON FADE", &g_cfg.atmoAuroraMoonFade, 0,0,0, nullptr, 0, nullptr, "Dim aurora when the moon is high in the sky" },
-    { AC_SLIDER_I, "AURORA SAMPLES", &g_cfg.atmoAuroraSamples, 6.f, 24.f, 1.f, "%.0f", 0, nullptr, "Ray-march steps for aurora curtains" },
-
-    { AC_HDR,      "ECLIPSE CLOUDS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_CYCLE,    "CLOUD PHASE",    &g_cfg.atmoCloudPhase, 0,0,0, nullptr, CP_COUNT, cloudPhaseName, "Cloud scattering phase function (HG / Cornette-Shanks / HG-Draine)" },
-    { AC_SLIDER_F, "CLOUD SHADOWS",  &g_cfg.atmoCloudShadows, 0.f, 1.f, 0.05f, "%.2f", 0, nullptr, "Strength of cloud shadows cast onto terrain & fog" },
-    { AC_TOGGLE,   "L0 SMALL CUMULUS", &g_cfg.atmoCloudL0, 0,0,0, nullptr, 0, nullptr, "Enable lower cumulus layer" },
-    { AC_SLIDER_F, "L0 COVERAGE",    &g_cfg.atmoCloudL0Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Small cumulus coverage" },
-    { AC_SLIDER_F, "L0 HEIGHT",      &g_cfg.atmoCloudL0Height, 80.f, 500.f, 4.f, "%.0f", 0, nullptr, "Small cumulus base altitude" },
-    { AC_SLIDER_F, "L0 TALLNESS",    &g_cfg.atmoCloudL0Tall, 10.f, 200.f, 2.f, "%.0f", 0, nullptr, "Small cumulus vertical thickness" },
-    { AC_SLIDER_F, "L0 SCALE",       &g_cfg.atmoCloudL0Scale, 0.2f, 3.0f, 0.05f, "%.2f", 0, nullptr, "Cumulus horizontal noise scale" },
-    { AC_TOGGLE,   "L1 LARGE CUMULUS", &g_cfg.atmoCloudL1, 0,0,0, nullptr, 0, nullptr, "Enable mid-altitude large cumulus layer" },
-    { AC_SLIDER_F, "L1 COVERAGE",    &g_cfg.atmoCloudL1Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Large cumulus coverage" },
-    { AC_SLIDER_F, "L1 HEIGHT",      &g_cfg.atmoCloudL1Height, 120.f, 800.f, 10.f, "%.0f", 0, nullptr, "Large cumulus base altitude" },
-    { AC_SLIDER_F, "L1 TALLNESS",    &g_cfg.atmoCloudL1Tall, 20.f, 300.f, 5.f, "%.0f", 0, nullptr, "Large cumulus vertical thickness" },
-    { AC_TOGGLE,   "L2 ALTOSTRATUS", &g_cfg.atmoCloudL2, 0,0,0, nullptr, 0, nullptr, "Enable mid-high altostratus sheet" },
-    { AC_SLIDER_F, "L2 COVERAGE",    &g_cfg.atmoCloudL2Cov, 0.f, 2.f, 0.05f, "%.2f", 0, nullptr, "Altostratus coverage" },
-    { AC_SLIDER_F, "L2 HEIGHT",      &g_cfg.atmoCloudL2Height, 200.f, 1200.f, 10.f, "%.0f", 0, nullptr, "Altostratus altitude" },
-    { AC_TOGGLE,   "L3 CIRRUS",      &g_cfg.atmoCloudL3, 0,0,0, nullptr, 0, nullptr, "Enable high-altitude curl-noise cirrus filaments" },
-    { AC_SLIDER_F, "L3 COVERAGE",    &g_cfg.atmoCloudL3Cov, 0.f, 1.f, 0.02f, "%.2f", 0, nullptr, "Cirrus filament coverage" },
-    { AC_SLIDER_F, "L3 HEIGHT",      &g_cfg.atmoCloudL3Height, 300.f, 2000.f, 20.f, "%.0f", 0, nullptr, "Cirrus altitude" },
-    { AC_CYCLE,    "CUMULONIMBUS",   &g_cfg.atmoCumulonimbus, 0,0,0, nullptr, CB_COUNT, cumulonimbusModeName, "Giant storm anvil towers: Off / Weather / Always" },
-    { AC_TOGGLE,   "CLOUD LIGHTNING",&g_cfg.atmoLightning, 0,0,0, nullptr, 0, nullptr, "Internal storm cloud lightning flashes" },
-    { AC_SLIDER_F, "LIGHTNING BRIGHT",&g_cfg.atmoLightningBright, 0.f, 3.f, 0.1f, "%.1fX", 0, nullptr, "Cloud lightning flash intensity" },
-
-    { AC_HDR,      "VOLUMETRIC FOG & HAZE", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_TOGGLE,   "VOLUMETRIC FOG", &g_cfg.atmoVlFog, 0,0,0, nullptr, 0, nullptr, "Enable volumetric light shafts & ground fog" },
-    { AC_SLIDER_F, "ATMOS HAZE",     &g_cfg.atmoHaze, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr, "Rayleigh+Mie aerial perspective haze on distant terrain" },
-    { AC_TOGGLE,   "TIME-OF-DAY FOG",&g_cfg.atmoTodFog, 0,0,0, nullptr, 0, nullptr, "Modulate fog density across morning/noon/evening/night" },
-    { AC_SLIDER_F, "TOD FOG MULT",   &g_cfg.atmoTodFogMult, 0.f, 5.f, 0.05f, "%.2fX", 0, nullptr, "Global multiplier for time-of-day fog" },
-    { AC_SLIDER_F, "FOG HEIGHT",     &g_cfg.atmoFogHeight, -64.f, 200.f, 2.f, "%.0f", 0, nullptr, "Base altitude for ground fog falloff" },
-    { AC_SLIDER_F, "MORNING FOG",    &g_cfg.atmoFogMorning, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Morning mist density" },
-    { AC_SLIDER_F, "NOON FOG",       &g_cfg.atmoFogNoon, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Noon fog density" },
-    { AC_SLIDER_F, "EVENING FOG",    &g_cfg.atmoFogEvening, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Evening fog density" },
-    { AC_SLIDER_F, "NIGHT FOG",      &g_cfg.atmoFogNight, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Night fog density" },
-    { AC_SLIDER_F, "RAIN FOG",       &g_cfg.atmoFogRain, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr, "Extra fog density during rain" },
-    { AC_SLIDER_F, "FOG MIE R",      &g_cfg.atmoFogMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie red extinction" },
-    { AC_SLIDER_F, "FOG MIE G",      &g_cfg.atmoFogMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie green extinction" },
-    { AC_SLIDER_F, "FOG MIE B",      &g_cfg.atmoFogMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr, "Aerial haze Mie blue extinction" },
-
-    { AC_HDR,      "RAINBOW", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { AC_CYCLE,    "RAINBOW",        &g_cfg.atmoRainbowMode, 0,0,0, nullptr, RB_COUNT, rainbowModeName, "Anti-solar rainbow: Off / After Rain / Always" },
-    { AC_SLIDER_F, "RAINBOW BRIGHT", &g_cfg.atmoRainbowBright, 0.f, 3.f, 0.05f, "%.2fX", 0, nullptr, "Rainbow arc intensity" },
-    { AC_SLIDER_F, "RAINBOW DIST",   &g_cfg.atmoRainbowDist, 50.f, 1000.f, 10.f, "%.0f", 0, nullptr, "Distance threshold for rainbow appearance" },
-};
-constexpr int ATMO_ROW_COUNT = (int)(sizeof(ATMO_ROWS) / sizeof(ATMO_ROWS[0]));
-float g_atmoSliderAnim[ATMO_ROW_COUNT] = {};
-float g_atmoToggleAnim[ATMO_ROW_COUNT] = {};
-
-void atmoSliderApply(int i, int mouseX) {
-    if (i < 0 || i >= ATMO_ROW_COUNT) return;
-    const AtmoRowDef& d = ATMO_ROWS[i];
-    if (d.kind != AC_SLIDER_F && d.kind != AC_SLIDER_I) return;
-    int x, y, w, h;
-    rnSliderRect(i, x, y, w, h);
-    float t = (float)(mouseX - x) / (float)w;
-    if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
-    float v = d.lo + t * (d.hi - d.lo);
-    if (d.step > 0.f) v = roundf(v / d.step) * d.step;
-    if (v < d.lo) v = d.lo; else if (v > d.hi) v = d.hi;
-    if (d.kind == AC_SLIDER_F) {
-        float* p = (float*)d.ptr;
-        if (fabsf(*p - v) > 1e-5f) { *p = v; config_save(); }
-    } else {
-        int* p = (int*)d.ptr;
-        int iv = (int)lroundf(v);
-        if (*p != iv) { *p = iv; config_save(); }
-    }
-}
-
-void atmosTabDraw() {
-    for (int i = 0; i < ATMO_ROW_COUNT; ++i) {
-        const AtmoRowDef& d = ATMO_ROWS[i];
-        int y = rnRowY(i);
-        if (y < opViewBottom() - 60 || y > opViewTop() + 60) continue;
-
-        if (d.kind == AC_HDR) {
-            setCol(0.55f, 0.85f, 1.f, 0.95f);
-            drawText((float)opContentX(), (float)y + 5.f, 1.0f, d.label);
-            rect((float)opContentX(), (float)y + 1.f, (float)opContentW(), 1.f,
-                 0.45f, 0.70f, 0.90f, 0.35f);
-            continue;
-        }
-        if (d.kind == AC_RESET) {
-            int bx = opContentX(), by = y + 2, bw = 210, bh = RN_CTRL_H;
-            bool hover = inRect(g_mx, g_my, bx, by, bw, bh);
-            if (hover) setTip(d.tip);
-            const float hv = hoverAnim(widgetKeyId(4900, widgetX(bx), widgetY(by)), hover);
-            rect((float)bx, (float)by, (float)bw, (float)bh,
-                 0.16f + 0.25f * hv, 0.12f + 0.20f * hv, 0.14f + 0.25f * hv, 0.9f);
-            borderRect((float)bx, (float)by, (float)bw, (float)bh, 1.f,
-                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
-            setCol(1.f, 1.f, 1.f, 1.f);
-            drawTextCentered(bx + bw * 0.5f, by + bh * 0.5f, 1.0f, d.label);
-            continue;
-        }
-
-        rnLabel(i, d.label);
-
-        if (d.kind == AC_TOGGLE) {
-            int* p = (int*)d.ptr;
-            bool on = (*p != 0);
-            int x, ty, w, h;
-            rnToggleRect(i, x, ty, w, h);
-            bool hover = inRect(g_mx, g_my, x, ty, w, h);
-            if (hover) setTip(d.tip);
-            const float hv = hoverAnim(widgetKeyId(4000 + i, widgetX(x), widgetY(ty)), hover);
-            const float o = g_atmoToggleAnim[i] = smoothTo(g_atmoToggleAnim[i], on ? 1.f : 0.f, 0.07f, g_dt);
-            if (o > 0.002f)
-                rect((float)x, (float)ty, (float)w, (float)h,
-                     0.10f + 0.20f * o, 0.10f + 0.45f * o, 0.14f + 0.76f * o, 0.85f + 0.05f * o);
-            if (hv > 0.002f && o < 0.5f)
-                rect((float)x, (float)ty, (float)w, (float)h,
-                     0.35f, 0.55f, 0.85f, 0.9f * hv * (1.f - o * 2.f));
-            borderRect((float)x, (float)ty, (float)w, (float)h, 1.f,
-                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
-            setCol(1.f, 1.f, 1.f, 1.f);
-            drawTextCentered(x + w * 0.5f, ty + h * 0.5f, 1.0f, on ? "ON" : "OFF");
-        } else if (d.kind == AC_CYCLE) {
-            int* p = (int*)d.ptr;
-            int x = rnCtrlX(), ty = y + 4, w = RN_CTRL_W, h = RN_CTRL_H;
-            bool hover = inRect(g_mx, g_my, x, ty, w, h);
-            if (hover) setTip(d.tip);
-            const float hv = hoverAnim(widgetKeyId(4500 + i, widgetX(x), widgetY(ty)), hover);
-            rect((float)x, (float)ty, (float)w, (float)h,
-                 0.10f + 0.25f * hv, 0.10f + 0.45f * hv,
-                 0.14f + 0.71f * hv, 0.85f + 0.05f * hv);
-            borderRect((float)x, (float)ty, (float)w, (float)h, 1.f,
-                       0.6f + 0.4f * hv, 0.6f + 0.4f * hv, 0.65f + 0.35f * hv, 1.f);
-            setCol(1.f, 1.f, 1.f, 1.f);
-            drawTextCentered(x + w * 0.5f, ty + h * 0.5f, 1.0f, d.cycleName(*p));
-        } else {
-            float val = (d.kind == AC_SLIDER_F) ? *(float*)d.ptr : (float)(*(int*)d.ptr);
-            int x, sy, w, h;
-            rnSliderRect(i, x, sy, w, h);
-            if (inRect(g_mx, g_my, x - 6, sy - 8, w + 12, h + 16)) setTip(d.tip);
-            char vbuf[32];
-            snprintf(vbuf, sizeof(vbuf), d.fmt, val);
-            rnValueText(i, vbuf);
-            rect((float)x, (float)sy, (float)w, (float)h, 0.08f, 0.08f, 0.10f, 0.9f);
-            float t = (val - d.lo) / (d.hi - d.lo);
-            if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
-            g_atmoSliderAnim[i] = smoothTo(g_atmoSliderAnim[i], t, 0.05f, g_dt);
-            const float ta = g_atmoSliderAnim[i];
-            rect((float)x, (float)sy, w * ta, (float)h, 0.30f, 0.55f, 0.90f, 1.f);
-            borderRect((float)x, (float)sy, (float)w, (float)h, 1.f, 0.6f, 0.6f, 0.65f, 1.f);
-            float kx = x + w * ta;
-            rect(kx - 4.f, sy - 4.f, 8.f, h + 8.f, 0.95f, 0.95f, 0.95f, 1.f);
-        }
-    }
-}
-
 // ---------------------------------------------------------------- legal tab
 // Third-party notices (THIRD_PARTY_NOTICES.md, compiled in through
 // src/third_party_notices.h). The body is plain wrapped text; the rows are
@@ -1330,11 +1028,9 @@ int optContentHeight() {
     int last = 0, below = 0;
     switch (g_optTab) {
         case TAB_LEGAL: return uiLegalContentHeight();
-        case TAB_GRAPHICS: last = 12 + (G_ROWS - 1) * G_ROW_PITCH; below = 12; break;
-        case TAB_RENDERER: last = 6 + 19 * RN_ROW;           below = 4;  break;
-        case TAB_OVERLAY:  last = 6 + 11 * RN_ROW;           below = 4;  break;
-        case TAB_ATMOS:    last = 6 + (ATMO_ROW_COUNT - 1) * RN_ROW; below = 8; break;
-        case TAB_INFRA:
+        case TAB_RENDER:    last = 6 + (RT_ROW_COUNT - 1) * RN_ROW; below = 10; break;
+        case TAB_INTERFACE: last = 6 + 11 * RN_ROW;           below = 4;  break;
+        case TAB_HARDWARE:
             below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
             break;
         default: {
@@ -1403,8 +1099,6 @@ void keyName(int ks, char* out, int outSize) {
 void uiOptionsDraw() {
     g_tooltip[0] = 0; // rebuilt from hover every frame
     optScrollStep();
-    for (int i = 0; i < G_CYCLES; ++i)
-        for (int k = 0; k < 4; ++k) g_cycRect[i][k] = -1;
     rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.55f);
     rect((float)opX(), (float)opY(), OP_W, OP_H, 0.05f, 0.05f, 0.08f, 0.92f);
     borderRect((float)opX(), (float)opY(), OP_W, OP_H, 2.f,
@@ -1415,7 +1109,7 @@ void uiOptionsDraw() {
     drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
     // same order as the enum: display, overlay, render core, hardware,
     // controls, legal
-    const char* tabs[OPT_TAB_COUNT] = { "Graphics", "Overlay", "Renderer", "Infra", "Keybind", "Legal", "Atmosphere" };
+    const char* tabs[OPT_TAB_COUNT] = { "Render", "Interface", "Hardware", "Controls", "Legal" };
     // the selected tab keeps a bar that slides between the rows
     {
         const float want = (float)(opY() + OP_H - 90 - g_optTab * 46);
@@ -1450,22 +1144,15 @@ void uiOptionsDraw() {
     const float saveFade = g_fade;
     g_fade = saveFade * g_tabAnim;
     optContentClipBegin();
-    if (g_optTab == TAB_GRAPHICS) {
-        for (int i = 0; i < SLIDERS; ++i) sliderDraw(i);
-        for (int i = 0; i < G_CYCLES; ++i) cycleDraw(i);
-        defaultTip = "Changes are saved instantly  -  wheel scrolls";
-    } else if (g_optTab == TAB_RENDERER) {
-        rendererTabDraw();
-        defaultTip = "Preset switches to CUSTOM when you adjust options";
-    } else if (g_optTab == TAB_OVERLAY) {
+    if (g_optTab == TAB_RENDER) {
+        renderTabDraw();
+        defaultTip = "Trace mode and the whole render pipeline, ordered by impact  -  wheel scrolls";
+    } else if (g_optTab == TAB_INTERFACE) {
         overlayTabDraw();
         defaultTip = "Crosshair / voxel outline / placement preview - changes apply instantly";
-    } else if (g_optTab == TAB_INFRA) {
+    } else if (g_optTab == TAB_HARDWARE) {
         infraTabDraw();
         defaultTip = "GPU strategy applies instantly (the world re-uploads)";
-    } else if (g_optTab == TAB_ATMOS) {
-        atmosTabDraw();
-        defaultTip = "Eclipse atmospheric scattering, clouds, fog, aurora & rainbow (wheel scrolls)";
     } else if (g_optTab == TAB_LEGAL) {
         legalTabDraw();
         defaultTip = "Third-party licenses of everything bundled or linked";
@@ -1519,8 +1206,6 @@ void uiOptionsDraw() {
         drawText((float)opContentX(), opY() + 20.f, 1.0f, g_tipShown);
     }
 
-    // open dropdown list last: it must paint over every other row
-    if (g_optTab == TAB_RENDERER && g_ddOpen >= 0) ddDrawList(g_ddOpen);
 }
 
 void uiOptionsClick(int x, int y) {
@@ -1536,7 +1221,7 @@ void uiOptionsClick(int x, int y) {
         return;
     }
 
-    if (g_optTab == TAB_INFRA) {
+    if (g_optTab == TAB_HARDWARE) {
         if (inRect(x, y, g_ifModeRect[0], g_ifModeRect[1],
                    g_ifModeRect[2], g_ifModeRect[3])) {
             int nModes = rt_gpu_count() >= 2 ? 3 : 1;
@@ -1554,186 +1239,12 @@ void uiOptionsClick(int x, int y) {
         return;
     }
 
-    if (g_optTab == TAB_RENDERER) {
-        // open dropdown option selection first
-        if (g_ddOpen == 0) {
-            for (int o = 0; o < RP_CUSTOM; ++o) {
-                int ox, oy, ow, oh;
-                ddOptionRect(0, o, ox, oy, ow, oh);
-                if (inRect(x, y, ox, oy, ow, oh)) {
-                    if (o != g_cfg.renderPreset) {
-                        renderPresetApply(o);
-                        config_save();
-                    }
-                    g_ddOpen = -1;
-                    return;
-                }
-            }
-            g_ddOpen = -1; // clicked outside the list
-            return;
-        }
-        if (g_ddOpen == 1) {
-            for (int o = 0; o < TEMP_COUNT; ++o) {
-                int ox, oy, ow, oh;
-                ddOptionRect(1, o, ox, oy, ow, oh);
-                if (inRect(x, y, ox, oy, ow, oh)) {
-                    if (o != g_cfg.renderTemporal) {
-                        g_cfg.renderTemporal = o;
-                        markRenderCustom();
-                        config_save();
-                    }
-                    g_ddOpen = -1;
-                    return;
-                }
-            }
-            g_ddOpen = -1;
-            return;
-        }
-        if (g_ddOpen == 2) { // cloud quality
-            for (int o = 0; o < CQ_COUNT; ++o) {
-                int ox, oy, ow, oh;
-                ddOptionRect(2, o, ox, oy, ow, oh);
-                if (inRect(x, y, ox, oy, ow, oh)) {
-                    if (o != g_cfg.cloudQuality) {
-                        g_cfg.cloudQuality = o;
-                        markRenderCustom();
-                        config_save();
-                    }
-                    g_ddOpen = -1;
-                    return;
-                }
-            }
-            g_ddOpen = -1;
-            return;
-        }
-        if (g_ddOpen == 3) { // tonemap curve
-            for (int o = 0; o < TM_COUNT; ++o) {
-                int ox, oy, ow, oh;
-                ddOptionRect(3, o, ox, oy, ow, oh);
-                if (inRect(x, y, ox, oy, ow, oh)) {
-                    if (o != g_cfg.tonemapCurve) {
-                        g_cfg.tonemapCurve = o;
-                        markRenderCustom();
-                        config_save();
-                    }
-                    g_ddOpen = -1;
-                    return;
-                }
-            }
-            g_ddOpen = -1;
-            return;
-        }
-
-        int bx, by, bw, bh;
-        ddBoxRect(0, bx, by, bw, bh);
-        if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 0; return; }
-        ddBoxRect(1, bx, by, bw, bh);
-        if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 1; return; }
-        ddBoxRect(2, bx, by, bw, bh);
-        if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 2; return; }
-        ddBoxRect(3, bx, by, bw, bh);
-        if (inRect(x, y, bx, by, bw, bh)) { g_ddOpen = 3; return; }
-
-        // sliders: 1 samples, 2 trace dist, 5 burst, 7 bounces,
-        //          12 cloud density, 13 wind speed, 15 denoise strength,
-        //          16 max accum frames
-        const int sliders[8] = { 1, 2, 5, 7, 12, 13, 15, 16 };
-        for (int k = 0; k < 8; ++k) {
-            int i = sliders[k];
-            rnSliderRect(i, bx, by, bw, bh);
-            if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
-                g_dragSlider = i;
-                rnSliderApplyMouse(i, x);
-                return;
-            }
-        }
-
-        // toggles: 4 denoiser, 6 freeze, 8 shadows, 9 gi, 10 ao
-        const int toggles[8] = {4,6,8,9,10,17,18,19};
-        for(int k=0;k<8;++k) {
-            int i = toggles[k];
-            rnToggleRect(i, bx, by, bw, bh);
-            if (inRect(x, y, bx, by, bw, bh)) {
-                if (i == 4)      g_cfg.renderDenoise = g_cfg.renderDenoise ? 0 : 1;
-                else if (i == 6) g_cfg.renderFreeze = g_cfg.renderFreeze ? 0 : 1;
-                else if (i == 8) g_cfg.shadowsEnabled = g_cfg.shadowsEnabled ? 0 : 1;
-                else if (i == 9) g_cfg.giEnabled = g_cfg.giEnabled ? 0 : 1;
-                else if(i==10)g_cfg.aoEnabled=!g_cfg.aoEnabled;
-                else if(i==17)g_cfg.historyReprojection=!g_cfg.historyReprojection;
-                else if(i==18)g_cfg.cloudCache=!g_cfg.cloudCache;
-                else if(i==19){
-                    g_cfg.lightCache=!g_cfg.lightCache;
-                    rt_enable_light_cache(g_cfg.lightCache!=0);
-                }
-                markRenderCustom();
-                config_save();
-                return;
-            }
-        }
+    if (g_optTab == TAB_RENDER) {
+        renderTabClick(x, y);
         return;
     }
 
-    if (g_optTab == TAB_GRAPHICS) {
-        for (int i = 0; i < SLIDERS; ++i) {
-            // reserved rows are the cycling switches: they handle their
-            // own clicks below; a locked row does nothing at all
-            if (sliderIsCycleRow(i) || sliderLocked(i)) continue;
-            int tx, ty, tw, th;
-            sliderTrackRect(i, tx, ty, tw, th);
-            if (inRect(x, y, tx - 6, ty - 8, tw + 12, th + 16)) {
-                g_dragSlider = i;
-                sliderApplyMouse(i, x);
-                return;
-            }
-        }
-        for (int i = 0; i < G_CYCLES; ++i) {
-            const int* r = g_cycRect[i];
-            if (inRect(x, y, r[0], r[1], r[2], r[3])) {
-                cycleApply(i, (x < r[0] + r[2] / 2) ? -1 : 1);
-                return;
-            }
-        }
-    } else if (g_optTab == TAB_ATMOS) {
-        for (int i = 0; i < ATMO_ROW_COUNT; ++i) {
-            const AtmoRowDef& d = ATMO_ROWS[i];
-            int ry = rnRowY(i);
-            if (ry < opViewBottom() - 40 || ry > opViewTop() + 40) continue;
-            if (d.kind == AC_RESET) {
-                int bx = opContentX(), by = ry + 2, bw = 210, bh = RN_CTRL_H;
-                if (inRect(x, y, bx, by, bw, bh)) {
-                    atmoResetDefaults();
-                    config_save();
-                    return;
-                }
-            } else if (d.kind == AC_TOGGLE) {
-                int bx, by, bw, bh;
-                rnToggleRect(i, bx, by, bw, bh);
-                if (inRect(x, y, bx, by, bw, bh)) {
-                    int* p = (int*)d.ptr;
-                    *p = *p ? 0 : 1;
-                    config_save();
-                    return;
-                }
-            } else if (d.kind == AC_CYCLE) {
-                int bx = rnCtrlX(), by = ry + 4, bw = RN_CTRL_W, bh = RN_CTRL_H;
-                if (inRect(x, y, bx, by, bw, bh)) {
-                    int* p = (int*)d.ptr;
-                    int dir = (x < bx + bw / 2) ? -1 : 1;
-                    *p = (*p + dir + d.cycleCount) % d.cycleCount;
-                    config_save();
-                    return;
-                }
-            } else if (d.kind == AC_SLIDER_F || d.kind == AC_SLIDER_I) {
-                int bx, by, bw, bh;
-                rnSliderRect(i, bx, by, bw, bh);
-                if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
-                    g_dragSlider = i;
-                    atmoSliderApply(i, x);
-                    return;
-                }
-            }
-        }
-    } else if (g_optTab == TAB_OVERLAY) {
+    if (g_optTab == TAB_INTERFACE) {
         int bx, by, bw, bh;
         for (int k = 0; k < 8; ++k) {
             int i = OV_SLIDERS[k];
@@ -1752,7 +1263,7 @@ void uiOptionsClick(int x, int y) {
                 return;
             }
         }
-    } else if (g_optTab == TAB_KEYBIND) {
+    } else if (g_optTab == TAB_CONTROLS) {
         int rows[ACT_COUNT];
         int n = keybindRows(rows);
         for (int r = 0; r < n; ++r) {
@@ -1776,24 +1287,20 @@ void uiOptionsAnimStep() {
 g_tabAnim = smoothTo(g_tabAnim, 1.f, 0.065f, g_dt);
 // and slides in from the right while it fades
 g_contentShiftX = (g_screen == SCR_OPTIONS) ? (1.f - g_tabAnim) * 8.f : 0.f;
-// the renderer dropdown unfolds
-g_ddAnim = smoothTo(g_ddAnim, g_ddOpen >= 0 ? 1.f : 0.f, 0.06f, g_dt);
 }
 
 // a slider drag follows the mouse (called from uiSetMouse while the
 // button is held)
 void uiOptionsMouseDrag() {
     if (g_dragSlider < 0) return;
-    if (g_optTab == TAB_RENDERER) rnSliderApplyMouse(g_dragSlider, g_mx);
-    else if (g_optTab == TAB_GRAPHICS) sliderApplyMouse(g_dragSlider, g_mx);
-    else if (g_optTab == TAB_OVERLAY) overlaySliderApply(g_dragSlider, g_mx);
-    else if (g_optTab == TAB_ATMOS) atmoSliderApply(g_dragSlider, g_mx);
-    else if (g_optTab == TAB_INFRA && g_dragSlider == IF_DRAG_SPLIT)
+    if (g_optTab == TAB_RENDER) renderTabSliderApply(g_dragSlider, g_mx);
+    else if (g_optTab == TAB_INTERFACE) overlaySliderApply(g_dragSlider, g_mx);
+    else if (g_optTab == TAB_HARDWARE && g_dragSlider == IF_DRAG_SPLIT)
         infraSplitApply(g_mx);
 }
 void uiOptionsMouseUp() { g_dragSlider = -1; }
 void uiOptionsEndInteract() { g_bindWait = -1; g_dragSlider = -1; }
-void uiOptionsCloseOverlay() { g_bindWait = -1; g_dragSlider = -1; g_ddOpen = -1; }
+void uiOptionsCloseOverlay() { g_bindWait = -1; g_dragSlider = -1; }
 void uiOptionsSetTab(int tab) { setOptTab(tab); }
 bool uiOptionsWaitingForKey() { return g_bindWait >= 0; }
 
