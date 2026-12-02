@@ -302,6 +302,14 @@ target_compile_options(entitytest PRIVATE
     ${VOXELRT_CUDA_OPT})
 add_test(NAME entity_physics COMMAND entitytest)
 set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
+# Config table round trip: every key written and read back (CPU only).
+add_executable(configtest src/test_config.cpp src/config.cpp src/materials.cpp)
+target_include_directories(configtest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_link_libraries(configtest PRIVATE CUDA::cudart)
+target_compile_options(configtest PRIVATE ${VOXELRT_CXX_O2})
+add_test(NAME config_roundtrip COMMAND configtest
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+set_tests_properties(config_roundtrip PROPERTIES TIMEOUT 60)
 # Adaptive-resolution controller state machine (CPU only: it links main.cpp
 # for the controller and drives it through the adaptiveSimulate hook - no
 # window, no world, no GPU work).
