@@ -2976,8 +2976,7 @@ void drawDebugPanels() {
                  g_cfg.shadowsEnabled, g_cfg.giEnabled, g_cfg.aoEnabled,
                  g_cfg.renderDenoise, cloudQualityName(g_cfg.cloudQuality));
         snprintf(fr[5], 160, "backend %s  gpu mode %d  split %.2f",
-                 rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
-                 rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                 rt_backend_name(rt_backend()),
                  rt_gpu_mode(), g_cfg.gpuSplit);
         snprintf(fr[6], 160, "budget %.1f ms  host floor %.1f  cap %d vsync %d",
                  (double)adaptiveBudgetMs(), (double)g_costFloor, g_cfg.maxFps,
@@ -3932,8 +3931,7 @@ void cmdBackend(int argc, char** argv) {
         return;
     }
     consoleLogf(0, "backend %s",
-                g_cfg.renderBackend == RT_BACKEND_OPTIX ? "OptiX" :
-                g_cfg.renderBackend == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA");
+                rt_backend_name(g_cfg.renderBackend));
 }
 
 void cmdGpu(int argc, char** argv) {
@@ -4147,8 +4145,7 @@ void cmdPerf(int, char**) {
     else
         consoleLogf(0, "cost model: not learned yet (needs two settled sizes)");
     consoleLogf(0, "backend %s  gpu mode %d  vsync %d  cap %d",
-                rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
-                rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                rt_backend_name(rt_backend()),
                 rt_gpu_mode(), g_cfg.vsync, g_cfg.maxFps);
     if (rt_pass_timing_enabled()) {
         RtPassTimes t = rt_pass_times();
@@ -4355,7 +4352,7 @@ int main() {
     const double splashT0 = nowSeconds();
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
     fprintf(stderr,"renderer: backend %s, %d GPU(s)\n",
-            rt_backend()==RT_BACKEND_OPTIX?"OptiX":(rt_backend()==RT_BACKEND_RT3?"RT3":"CUDA DDA"),
+            rt_backend_name(rt_backend()),
             rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
     // keep the card on screen through the slow CPU work, with its sweep

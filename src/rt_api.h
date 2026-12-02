@@ -244,10 +244,9 @@ int          rt_gpu_mode(); // effective strategy currently in use
 uint64_t     rt_world_epoch(); // advances only when device world storage is recreated
 
 // ------------------------------------------------------------- backends
-// 0 = software DDA path (default), 1 = hardware ray tracing (OptiX / RT Cores)
-#define RT_BACKEND_DDA   0
-#define RT_BACKEND_OPTIX 1
-#define RT_BACKEND_RT3   2   // VoxelRT3: cell GAS -> cluster IAS -> TLAS
+// The identifiers and names live in backend.h so the UI can use them
+// without pulling this header.
+#include "backend.h"
 int rt_set_backend(int backend);   // call before rt_init
 int rt_backend();
 int rt_apply_backend(int backend); // switch at runtime (rebuilds the devices)

@@ -611,6 +611,14 @@ int rt_set_backend(int backend) {
              : RT_BACKEND_DDA;
     return g_backend;
 }
+const char* rt_backend_name(int backend) {
+    switch (backend) {
+        case RT_BACKEND_OPTIX: return "OptiX";
+        case RT_BACKEND_RT3:   return "RT3";
+        default:               return "CUDA DDA";
+    }
+}
+
 int rt_backend() { return g_backend; }
 
 // Switch the renderer backend at runtime. Mirrors rt_apply_gpu_config: the
