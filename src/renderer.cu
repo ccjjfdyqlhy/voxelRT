@@ -125,10 +125,10 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
     if(x>=width||y>=height)return;
     const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
-    SkyParams sky=makeSky(cam.dayTime);sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
-    weatherSky(sky,cam.overcast);
+    SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
+    sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+cam.frame*2891336453u+277803737u;
-    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission,cam.cloudTowers);
+    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission,cam.cloudTowers,cam.cloudQuality);
     cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
@@ -1093,6 +1093,7 @@ void updateCloudCache(DevCtx& d,const CamParams& c) {
         c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||
         c.cloudTowers!=d.cloudCam.cloudTowers||c.overcast!=d.cloudCam.overcast||
         c.rngSeed!=d.cloudCam.rngSeed||fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||
+        memcmp(&c.atmo,&d.cloudCam.atmo,sizeof(c.atmo))!=0||
         c.frame%4==0;
     if(changed){dim3 block(16,8),grid((width+15)/16,(height+7)/8);
         cloudCacheKernel<<<grid,block,0,d.stream>>>(c,d.cloudMap,width,height);d.cloudCam=c;d.cloudValid=true;}

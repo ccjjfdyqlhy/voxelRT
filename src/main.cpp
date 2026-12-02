@@ -176,6 +176,102 @@ double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 // ---- tools (tools.h declares the state)
 WeatherSystem g_weather;       // biome-driven weather state machine
 int      g_weatherBiome = -1;  // biome id sampled every 0.5 s
+float    g_rainbowAmount = 0.f;
+float    g_prevRain = 0.f;
+
+static AtmoParams buildAtmoFromConfig(bool withWeather) {
+    AtmoParams a{};
+    a.model = g_cfg.atmoModel;
+    a.skyBrightness = g_cfg.atmoSkyBrightness;
+    a.rayleighR = g_cfg.atmoRayleighR;
+    a.rayleighG = g_cfg.atmoRayleighG;
+    a.rayleighB = g_cfg.atmoRayleighB;
+    a.mieR = g_cfg.atmoMieR;
+    a.mieG = g_cfg.atmoMieG;
+    a.mieB = g_cfg.atmoMieB;
+    a.mieAnisotropy = g_cfg.atmoMieGPhase;
+    a.skyGround = g_cfg.atmoSkyGround;
+    a.skySteps = g_cfg.atmoSkySteps;
+
+    a.sunTemp = g_cfg.atmoSunTemp;
+    a.sunSize = g_cfg.atmoSunSize;
+    a.moonTemp = g_cfg.atmoMoonTemp;
+    a.moonSize = g_cfg.atmoMoonSize;
+    a.customMoon = g_cfg.atmoCustomMoon;
+    a.moonTilt = g_cfg.atmoMoonTilt;
+    a.moonLatitude = g_cfg.atmoMoonLat;
+    a.moonOffset = g_cfg.atmoMoonOffset;
+    a.realMoon = g_cfg.atmoRealMoon;
+
+    a.starMode = g_cfg.atmoStarMode;
+    a.starsAmount = g_cfg.atmoStarsAmount;
+    a.starsBrightness = g_cfg.atmoStarsBrightness;
+
+    a.auroraMode = g_cfg.atmoAuroraMode;
+    a.auroraBrightness = g_cfg.atmoAuroraBrightness;
+    a.auroraR = g_cfg.atmoAuroraR;
+    a.auroraG = g_cfg.atmoAuroraG;
+    a.auroraB = g_cfg.atmoAuroraB;
+    a.auroraMoonFade = g_cfg.atmoAuroraMoonFade;
+    a.auroraSamples = g_cfg.atmoAuroraSamples;
+
+    a.cloudPhase = g_cfg.atmoCloudPhase;
+    a.cloudShadowAmount = g_cfg.atmoCloudShadows;
+    a.cloudL0Enabled = g_cfg.atmoCloudL0;
+    a.cloudL0Coverage = g_cfg.atmoCloudL0Cov;
+    a.cloudL0Height = g_cfg.atmoCloudL0Height;
+    a.cloudL0Tallness = g_cfg.atmoCloudL0Tall;
+    a.cloudL0Scale = g_cfg.atmoCloudL0Scale;
+    a.cloudL1Enabled = g_cfg.atmoCloudL1;
+    a.cloudL1Coverage = g_cfg.atmoCloudL1Cov;
+    a.cloudL1Height = g_cfg.atmoCloudL1Height;
+    a.cloudL1Tallness = g_cfg.atmoCloudL1Tall;
+    a.cloudL2Enabled = g_cfg.atmoCloudL2;
+    a.cloudL2Coverage = g_cfg.atmoCloudL2Cov;
+    a.cloudL2Height = g_cfg.atmoCloudL2Height;
+    a.cloudL3Enabled = g_cfg.atmoCloudL3;
+    a.cloudL3Coverage = g_cfg.atmoCloudL3Cov;
+    a.cloudL3Height = g_cfg.atmoCloudL3Height;
+    a.cumulonimbusMode = g_cfg.atmoCumulonimbus;
+    a.lightningEnabled = g_cfg.atmoLightning;
+    a.lightningBrightness = g_cfg.atmoLightningBright;
+
+    a.vlFogEnabled = g_cfg.atmoVlFog;
+    a.hazeAmount = g_cfg.atmoHaze;
+    a.todFogEnabled = g_cfg.atmoTodFog;
+    a.todFogMult = g_cfg.atmoTodFogMult;
+    a.fogStartHeight = g_cfg.atmoFogHeight;
+    a.fogMorning = g_cfg.atmoFogMorning;
+    a.fogNoon = g_cfg.atmoFogNoon;
+    a.fogEvening = g_cfg.atmoFogEvening;
+    a.fogNight = g_cfg.atmoFogNight;
+    a.fogRainAmount = g_cfg.atmoFogRain;
+    a.fogMieR = g_cfg.atmoFogMieR;
+    a.fogMieG = g_cfg.atmoFogMieG;
+    a.fogMieB = g_cfg.atmoFogMieB;
+
+    a.rainbowMode = g_cfg.atmoRainbowMode;
+    a.rainbowBrightness = g_cfg.atmoRainbowBright;
+    a.rainbowDistance = g_cfg.atmoRainbowDist;
+
+    if (withWeather) {
+        a.rainStrength = (g_weather.precip == 1)
+            ? clampf(g_weather.precipRate / 200.f, 0.f, 1.f) : 0.f;
+        a.thunderStrength = g_weather.cloudTowers;
+        a.sandStorm = (g_weatherBiome == BIOME_DESERT &&
+                       (g_weather.cur == W_STORM || g_weather.cur == W_FOG))
+            ? clampf(g_weather.overcast, 0.f, 1.f) : 0.f;
+        a.snowStorm = (g_weather.precip == 2)
+            ? clampf(g_weather.precipRate / 80.f, 0.f, 1.f) : 0.f;
+        a.biomeAurora = (g_weatherBiome == BIOME_ICE_SHEET ||
+                         g_weatherBiome == BIOME_TUNDRA ||
+                         g_weatherBiome == BIOME_TAIGA ||
+                         g_weatherBiome == BIOME_PEAK) ? 1.0f
+                      : (g_weatherBiome == BIOME_MOUNTAIN ? 0.5f : 0.0f);
+        a.rainbowAmount = g_rainbowAmount;
+    }
+    return a;
+}
 double   g_weatherBiomeAt = 0.0;
 int      g_paintHeld = 0;      // 0 none, 1 painting (LMB), 2 erasing (RMB)
 char     g_selChord = 0;       // pending R/M transform chord
@@ -519,6 +615,7 @@ static void renderLoadingGameFrame() {
     cam.cloudTowers = g_weather.cloudTowers;
     cam.overcast = g_weather.overcast;
     cam.fogDensity = g_weather.fog;
+    cam.atmo = buildAtmoFromConfig(true);
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
@@ -3182,6 +3279,7 @@ void renderMenuFrame() {
     cam.cloudQuality = g_cfg.cloudQuality;
     cam.cloudDensity = g_cfg.cloudDensity;
     cam.windSpeed = g_cfg.windSpeed;
+    cam.atmo = buildAtmoFromConfig(false);
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
@@ -4706,14 +4804,15 @@ int VOXELRT_MAIN() {
         if (!strcmp(sui, "options") || !strcmp(sui, "graphics") ||
             !strcmp(sui, "renderer") || !strcmp(sui, "overlay") ||
             !strcmp(sui, "infra") || !strcmp(sui, "keybind") ||
-            !strcmp(sui, "legal")) {
+            !strcmp(sui, "legal") || !strcmp(sui, "atmosphere")) {
             uiShowOptions();
-            // tab order: 0 Graphics, 1 Overlay, 2 Renderer, 3 Infra, 4 Keybind
-            if (!strcmp(sui, "overlay"))  uiOptionsTab(1);
-            if (!strcmp(sui, "renderer")) uiOptionsTab(2);
-            if (!strcmp(sui, "infra"))    uiOptionsTab(3);
-            if (!strcmp(sui, "keybind"))  uiOptionsTab(4);
-            if (!strcmp(sui, "legal"))    uiOptionsTab(5);
+            // tab order: 0 Graphics, 1 Overlay, 2 Renderer, 3 Infra, 4 Keybind, 5 Legal, 6 Atmosphere
+            if (!strcmp(sui, "overlay"))    uiOptionsTab(1);
+            if (!strcmp(sui, "renderer"))   uiOptionsTab(2);
+            if (!strcmp(sui, "infra"))      uiOptionsTab(3);
+            if (!strcmp(sui, "keybind"))    uiOptionsTab(4);
+            if (!strcmp(sui, "legal"))      uiOptionsTab(5);
+            if (!strcmp(sui, "atmosphere")) uiOptionsTab(6);
         }
         // scroll the options content by N wheel notches (for smoke checks)
         if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))
@@ -5145,6 +5244,16 @@ int VOXELRT_MAIN() {
             }
             g_weather.update(g_weatherBiome, dt);
             weatherPrecip(dt);
+            float curRain = (g_weather.precip == 1)
+                ? clampf(g_weather.precipRate / 200.f, 0.f, 1.f) : 0.f;
+            if (curRain > 0.1f) {
+                g_prevRain = fmaxf(g_prevRain, curRain);
+            } else if (g_prevRain > 0.1f) {
+                g_rainbowAmount = fminf(1.f, g_rainbowAmount + dt * 0.6f);
+                if (g_rainbowAmount >= 0.99f) g_prevRain = 0.f;
+            } else if (g_rainbowAmount > 0.f) {
+                g_rainbowAmount = fmaxf(0.f, g_rainbowAmount - dt / 45.f);
+            }
         }
 
         // smoke runs can walk the player, to measure the moving-view cost
@@ -5216,6 +5325,13 @@ int VOXELRT_MAIN() {
         bool timeFlowing = g_cfg.timeSpeed > 0.01f;
         static int previousCloudCache=g_cfg.cloudCache;
         if(previousCloudCache!=g_cfg.cloudCache){previousCloudCache=g_cfg.cloudCache;g_needReset=true;g_frozen=false;}
+        static AtmoParams prevAtmoCfg = buildAtmoFromConfig(false);
+        static bool prevAtmoInit = false;
+        AtmoParams curAtmoCfg = buildAtmoFromConfig(false);
+        if (prevAtmoInit && memcmp(&curAtmoCfg, &prevAtmoCfg, sizeof(AtmoParams)) != 0) {
+            g_accumSamples = 0; g_frozen = false; g_needReset = true;
+        }
+        prevAtmoCfg = curAtmoCfg; prevAtmoInit = true;
         bool postChanged=g_prevExposure>=0 &&
             (fabsf(exposure-g_prevExposure)>1e-4f || fabsf(g_cfg.contrast-g_prevContrast)>1e-4f ||
              g_cfg.renderDenoise!=g_prevDenoise || g_cfg.tonemapCurve!=g_prevTonemap ||
@@ -5339,6 +5455,7 @@ int VOXELRT_MAIN() {
         cam.cloudTowers = g_weather.cloudTowers;
         cam.overcast = g_weather.overcast;
         cam.fogDensity = g_weather.fog;
+        cam.atmo = buildAtmoFromConfig(true);
         cam.tonemapCurve = g_cfg.tonemapCurve;
         cam.denoiseStrength = g_cfg.denoiseStrength;
         cam.denoiseRadius = g_cfg.denoiseRadius;
