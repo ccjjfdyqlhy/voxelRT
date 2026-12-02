@@ -3321,7 +3321,7 @@ static void debugPanel(const char* title, const char* const* lines, int n,
 }
 
 void drawDebugPanels() {
-    static char fr[8][160], wd[9][160], sm[9][160];
+    static char fr[9][160], wd[9][160], sm[9][160];
     static int tick = 0;
     if ((tick++ & 15) == 0) {   // refresh the text ~4x/s, draw every frame
         snprintf(fr[0], 160, "fps %d   frame %.1f ms (work %.1f)",
@@ -3353,6 +3353,16 @@ void drawDebugPanels() {
                      g_adaptiveParked ? "PARKED" : "measuring");
         else
             snprintf(fr[7], 160, "cost model: needs two settled sizes");
+        if (rt_pass_timing_enabled()) {
+            RtPassTimes t = rt_pass_times();
+            if (t.frames > 0)
+                snprintf(fr[8], 160,
+                         "gpu trace %.1f  hist %.1f  dn %.1f  present %.1f  cpu %.1f ms",
+                         (double)t.trace, (double)t.history, (double)t.denoise,
+                         (double)t.present, (double)t.cpu);
+            else
+                snprintf(fr[8], 160, "gpu pass timing: collecting...");
+        }
 
         snprintf(wd[0], 160, "origin ch %lld %lld %lld  window %d^3 chunks",
                  (long long)g_world.winCX, (long long)g_world.winCY,
@@ -3415,8 +3425,9 @@ void drawDebugPanels() {
     // left column: HUD (5 lines) -> FRAME panel below it
     float yLeft = (float)g_winH - 6.f;
     if (g_showHud) yLeft -= (float)(5 * lineH + 16);
-    const char* frLines[8] = { fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7] };
-    debugPanel("FRAME", frLines, 8, false, yLeft);
+    const char* frLines[9] = { fr[0], fr[1], fr[2], fr[3], fr[4], fr[5],
+                               fr[6], fr[7], fr[8] };
+    debugPanel("FRAME", frLines, rt_pass_timing_enabled() ? 9 : 8, false, yLeft);
     // right column: below the corner minimap (176 px + padding)
     float yRight = (float)g_winH - (26.f + 176.f + 22.f);
     if (g_dbgWorld) {
@@ -4510,6 +4521,17 @@ void cmdPerf(int, char**) {
                 rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
                 rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
                 rt_gpu_mode(), g_cfg.vsync, g_cfg.maxFps);
+    if (rt_pass_timing_enabled()) {
+        RtPassTimes t = rt_pass_times();
+        if (t.frames > 0)
+            consoleLogf(0, "gpu trace %.1f  history %.1f  denoise %.1f  present %.1f  cpu %.1f ms (n=%d)",
+                        (double)t.trace, (double)t.history, (double)t.denoise,
+                        (double)t.present, (double)t.cpu, t.frames);
+        else
+            consoleLogf(0, "gpu pass timing: no frames collected yet");
+    } else {
+        consoleLogf(0, "gpu pass timing off (run with VOXELRT_PASS_TIMING=1)");
+    }
 }
 
 // ---- registration -----------------------------------------------------------
@@ -4660,6 +4682,8 @@ int VOXELRT_MAIN() {
     config_load();
     rt_set_pool_slots((int)g_cfg.subdivPoolSlots); // sub-grid pool capacity
     rt_enable_light_cache(g_cfg.lightCache != 0);  // stable-light cache toggle
+    // per-pass GPU timings in the FRAME panel and `perf`; off unless asked
+    if (getenv("VOXELRT_PASS_TIMING")) rt_set_pass_timing(true);
     // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
     // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
     // (or 2) to the VoxelRT3 cell/cluster topology

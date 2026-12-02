@@ -525,6 +525,27 @@ const float*         rt_depth();  // per-pixel scene depth for GL occlusion,
 int                rt_width();
 int                rt_height();
 
+// ---------------------------------------------------------------- pass timing
+// Per-pass GPU timings, off by default. Enable with VOXELRT_PASS_TIMING=1 or
+// rt_set_pass_timing(true). While off no CUDA events are recorded, so the
+// cost is zero. The values are averages over the last ~120 rendered frames,
+// in milliseconds. Multi-GPU reports the slowest device per pass, because the
+// frame waits for it. `denoise` includes the tonemap. Uploads and streaming
+// hitches are not part of it. The profiler synchronizes on the frame, so
+// `cpu` is inflated by its own wait; compare the GPU passes against each
+// other, not `cpu` against the game's frame counter.
+struct RtPassTimes {
+    float trace = 0.f;    // cloud cache + path trace (or OptiX / RT3 launch)
+    float history = 0.f;  // temporal reprojection and history commit
+    float denoise = 0.f;  // ATrous iterations and tonemap
+    float present = 0.f;  // GL interop copy; 0 on the host-readback path
+    float cpu = 0.f;      // wall time of rt_render, including the profiler sync
+    int   frames = 0;     // samples in the average, 0 = no data yet
+};
+void        rt_set_pass_timing(bool on);
+bool        rt_pass_timing_enabled();
+RtPassTimes rt_pass_times();
+
 // ------------------------------------------------------------- multi-GPU
 int          rt_gpu_count();       // CUDA devices visible to the runtime
 const char*  rt_gpu_name(int i);   // device marketing name ("" when invalid)
