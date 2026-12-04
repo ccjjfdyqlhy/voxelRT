@@ -3,6 +3,8 @@
 A voxel sandbox engine built on a CUDA path tracer, with an **infinite**,
 procedurally generated world and arbitrary-precision coordinates.
 
+<p align="right"><a href="README_zh.md">简体中文</a></p>
+
 <p align="center">
   <img src="docs/images/hero.png" alt="A quartz arch bridge running from a sandy bank out over a path-traced lake, with grass, dunes and distant ridges under a blue sky" width="900">
 </p>

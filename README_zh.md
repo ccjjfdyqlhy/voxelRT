@@ -2,6 +2,8 @@
 
 基于 CUDA 路径追踪的体素沙盒引擎，拥有**无限**的程序化生成世界与任意精度坐标。
 
+<p align="right"><a href="README.md">English</a></p>
+
 <p align="center">
   <img src="docs/images/hero.png" alt="石英拱桥从沙滩伸入路径追踪的湖面，四周是草地、沙滩与远山，天空湛蓝" width="900">
 </p>
