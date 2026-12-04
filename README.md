@@ -3,6 +3,24 @@
 A voxel sandbox engine built on a CUDA path tracer, with an **infinite**,
 procedurally generated world and arbitrary-precision coordinates.
 
+<p align="center">
+  <img src="docs/images/hero.png" alt="A quartz arch bridge running from a sandy bank out over a path-traced lake, with grass, dunes and distant ridges under a blue sky" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/images/sunset.png" alt="Dusk, close to the water: the bridge and its lamp posts reflected in the surface, a shallow sand bar glowing through the translucent water" width="230">
+  <img src="docs/images/causeway.png" alt="Looking straight down the axis of the arch, the bridge reflected in the still lake" width="230">
+  <img src="docs/images/aerial.png" alt="Aerial view: the bridge crosses the lake between a grassy shore and the sand bars, all of it procedurally generated" width="230">
+  <img src="docs/images/optix.png" alt="The same camera position as the hero shot, rendered with the OptiX hardware ray-tracing backend" width="230">
+</p>
+
+<p align="center">
+  <sub>Rendered by the engine itself — every frame above is a path-traced image
+  produced by <code>voxelshot</code>, the headless renderer, from a save file.
+  Rebuild the scene with <code>tools/showcase_build.py</code> and re-render it
+  with <a href="tools/shoot.sh">tools/shoot.sh</a>.</sub>
+</p>
+
 ## Features
 
 - **GPU path tracing** (CUDA) with temporal accumulation for progressive
@@ -472,6 +490,29 @@ Defaults, rebindable in `ESC → OPTIONS → CONTROLS`.
 - `config.cfg` — graphics / renderer / infra options and key bindings,
   written on every change.
 
+## Screenshots
+
+Every image above is rendered by the engine itself. The scene is authored
+with the same save-format tooling that `v2sl` exposes to agents, then
+rendered headlessly:
+
+```bash
+cmake --build build --target voxelshot -j$(nproc)
+
+# 1. author the scene: a quartz arch bridge, a sand bar and lamp posts,
+#    written straight into a copy of a save as journal records
+python3 tools/showcase_build.py --saves /path/to/saves --scene showcase
+
+# 2. render the camera list
+bash tools/shoot.sh
+```
+
+`showcase_build.py` writes through the save journal — the same format the game
+writes — so the scene can also be opened and walked around in the game itself.
+The camera list in `shoot.sh` is plain text:
+`name|pos x y z|target x y z|daytime|backend`, and `W`/`H`/`SPP`/`FRAMES`
+control the output.
+
 ## Project layout
 
 ```
@@ -531,6 +572,8 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   test_render.cpp    offline render test (PPM output, no X11)
 tools/build.sh       reproducible CUDA build (sm_75 default)
 tools/v2sl/     agent access to the saves: CLI + MCP server, no build needed
+  showcase_build.py  authors the screenshot scene straight into a save (journal)
+tools/shoot.sh   renders the screenshot camera list with the headless renderer
   v2sl.sh       launcher for the CLI (JSON output; also an MCP server)
   selftest.py        cross-checks the reader against verify_format.cpp
 src/voxelshot.cpp    offline renderer for a save scene (drives `v2sl render`)

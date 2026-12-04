@@ -2,6 +2,24 @@
 
 基于 CUDA 路径追踪的体素沙盒引擎，拥有**无限**的程序化生成世界与任意精度坐标。
 
+<p align="center">
+  <img src="docs/images/hero.png" alt="石英拱桥从沙滩伸入路径追踪的湖面，四周是草地、沙滩与远山，天空湛蓝" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/images/sunset.png" alt="黄昏贴水面机位：桥梁与灯柱在水面留下倒影，浅滩透过半透明水体发亮" width="230">
+  <img src="docs/images/causeway.png" alt="沿桥轴正视：拱桥与它在静水中的倒影" width="230">
+  <img src="docs/images/aerial.png" alt="高空俯视：桥横跨在草地岸边与沙洲之间，这一带地形全部是程序化生成的" width="230">
+  <img src="docs/images/optix.png" alt="与主图同一机位、改用 OptiX 硬件光线追踪后端渲染的结果" width="230">
+</p>
+
+<p align="center">
+  <sub>以上画面全部由引擎自身渲染 —— 每一帧都是无头渲染器
+  <code>voxelshot</code> 从存档文件生成的路径追踪图像。场景由
+  <code>tools/showcase_build.py</code> 重建，出图见
+  <a href="tools/shoot.sh">tools/shoot.sh</a>。</sub>
+</p>
+
 ## 特性
 
 - **GPU 路径追踪**（CUDA），配合时间累积实现渐进式无噪渲染，并内置边缘感知
@@ -312,6 +330,26 @@ peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对�
   详见 [tools/v2sl/README.md](tools/v2sl/README.md)。
 - `config.cfg` — 图形 / 渲染器 / Infra 选项与按键绑定，改动即保存。
 
+## 截图
+
+上面每一张图都由引擎自己渲染：场景用 `v2sl` 暴露给 Agent 的同一套存档工具
+搭建，再交给无头渲染器离线出图。
+
+```bash
+cmake --build build --target voxelshot -j$(nproc)
+
+# 1. 搭建场景：石英拱桥、沙洲与灯柱，直接以 journal 记录写进存档副本
+python3 tools/showcase_build.py --saves /path/to/saves --scene showcase
+
+# 2. 按机位表渲染
+bash tools/shoot.sh
+```
+
+`showcase_build.py` 走的是存档 journal —— 与游戏本身写入的格式一致 —— 因此
+这个场景也能直接在游戏里打开、走动。`shoot.sh` 里的机位表是纯文本：
+`name|pos x y z|target x y z|daytime|backend`，输出尺寸由
+`W`/`H`/`SPP`/`FRAMES` 控制。
+
 ## 项目结构
 
 ```
@@ -342,6 +380,8 @@ src/                 game: 主循环、世界、物理、UI、渲染器、配置
   test_render.cpp    离线渲染测试（PPM 输出，无需 X11）
 tools/build.sh        CUDA sm_75 默认构建与测试入口
 tools/v2sl/      Agent 访问存档：CLI + MCP 服务器，无需构建
+  showcase_build.py  把截图场景直接写进存档（journal）
+tools/shoot.sh   用无头渲染器按机位表批量出图
   v2sl.sh        命令行入口（JSON 输出；亦可作为 MCP 服务器）
   selftest.py         用 verify_format.cpp 交叉校验存档读取器
 src/voxelshot.cpp     存档场景离线渲染器（`v2sl render` 的后端）
