@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-This project bundles/link against third-party components that are NOT covered
-by the MIT license above. See THIRD_PARTY_NOTICES.md for the full list and the
-obligations that come with them (notably the LGPL-3.0 GMP library, the
-OFL-1.1 LanaPixel font atlas and the NVIDIA OptiX / CUDA agreements).

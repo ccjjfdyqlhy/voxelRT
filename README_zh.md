@@ -2,6 +2,15 @@
 
 基于 CUDA 路径追踪的体素沙盒引擎，拥有**无限**的程序化生成世界与任意精度坐标。
 
+<p align="center">
+  <img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT 许可">
+  <img src="https://img.shields.io/badge/%E6%B8%B2%E6%9F%93%E5%99%A8-CUDA%20%E8%B7%AF%E5%BE%84%E8%BF%BD%E8%B8%A2-76b5ea" alt="CUDA 路径追踪">
+  <img src="https://img.shields.io/badge/%E5%90%8E%E7%AB%AF-OptiX%20RT%20Core-e8732a" alt="OptiX RT Core 后端">
+  <img src="https://img.shields.io/badge/%E5%9D%90%E6%A0%87-int64%20%2B%20GMP%20%E4%BB%BB%E6%84%8F%E7%B2%BE%E5%BA%A6-8a8a8a" alt="int64 + GMP 任意精度坐标">
+  <img src="https://img.shields.io/badge/%E7%B4%A0%E8%B4%A8-32%20%E4%B8%AA%E5%AE%9A%E4%B9%89%20%2B%2010%20%E8%87%AA%E7%84%B6%E7%B3%BB%E5%88%97-8a8a8a" alt="32 个材质定义 + 10 个自然系列材质">
+</p>
+
+
 <p align="right"><a href="README.md">English</a></p>
 
 <p align="center">
