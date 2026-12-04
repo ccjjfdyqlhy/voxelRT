@@ -114,6 +114,7 @@
     X(menuMode,             "menu_mode",              0,    CFG_NO_I, CFG_NO_I, "%d") \
     X(slideshowRandom,      "slideshow_random",       0,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderPreset,         "render_preset",          2,    CFG_NO_I, CFG_NO_I, "%d") \
+    X(lowSpec,              "low_spec",               0,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderSamples,        "render_samples",         4,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderBounces,        "render_bounces",         6,    CFG_NO_I, CFG_NO_I, "%d") \
     X(shadowsEnabled,       "shadows_enabled",        1,    CFG_NO_I, CFG_NO_I, "%d") \

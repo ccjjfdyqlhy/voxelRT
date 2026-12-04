@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     bool daytimeSet = false;
     int backend = RT_BACKEND_DDA;
     bool infoOnly = false;
+    int lowSpec = 0;
 
     for (int i = 1; i < argc; ++i) {
         const char* key = argv[i];
@@ -141,6 +142,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(key, "--height")) height = atoi(need("--height"));
         else if (!strcmp(key, "--frames")) frames = atoi(need("--frames"));
         else if (!strcmp(key, "--spp")) spp = atoi(need("--spp"));
+        else if (!strcmp(key, "--lowspec")) lowSpec = atoi(need("--lowspec"));
         else if (!strcmp(key, "--dist")) dist = atoi(need("--dist"));
         else if (!strcmp(key, "--exposure")) exposure = float(atof(need("--exposure")));
         else if (!strcmp(key, "--contrast")) contrast = float(atof(need("--contrast")));
@@ -172,7 +174,8 @@ int main(int argc, char** argv) {
                    "          [--shot px,py,pz,tx,ty,tz]... [--out FILE.ppm]\n"
                    "          [--width N --height N --frames N --spp N --dist N]\n"
                    "          [--fov DEG --exposure F --contrast F --daytime S]\n"
-                   "          [--backend dda|optix|rt3] [--saves DIR] [--info]\n");
+                   "          [--backend dda|optix|rt3] [--saves DIR] [--info]\n"
+                   "          [--lowspec 0|1]  low-spec route (no traced GI, bloom)\n");
             return 0;
         } else {
             fprintf(stderr, "unknown option: %s\n", key);
@@ -378,10 +381,16 @@ int main(int argc, char** argv) {
         cam.tonemapCurve = 0;
         cam.rngSeed = 123;
         cam.frame = 1;
+        if (lowSpec) {
+            // one deterministic frame is complete as drawn, so the whole
+            // accumulation loop collapses to a single render
+            rt_apply_low_spec(cam);
+            rt_set_trace_dist(160.f);
+        }
 
         for (int f = 1; f <= frames; ++f) {
             cam.frame = f;
-            cam.blend = 1.f / float(f);
+            cam.blend = lowSpec ? 1.f : 1.f / float(f);
             rt_render(cam);
         }
 

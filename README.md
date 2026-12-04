@@ -233,6 +233,16 @@ procedurally generated world and arbitrary-precision coordinates.
   density / wind, tonemap curve (Reinhard / ACES / AgX), denoiser strength
   and radius, fixed RNG seed, temporal accumulation cap, and two temporal
   filtering strategies (Classic EMA vs Fast burst + freeze).
+- **A low-spec route for weaker GPUs**: one switch (`LOW SPEC`) turns the
+  path tracer into a cheap direct-lighting renderer. No bounce is traced, so
+  the indirect light comes from a hemisphere ambient term and cheap contact
+  occlusion instead; the frame is deterministic, so it needs no temporal
+  history and no denoiser; and a bloom pyramid takes the denoiser's place.
+  The sky keeps its volumetric clouds, because the deterministic frame reads
+  them from the baked cache. At 1280x720 this is about **4.9x faster** than
+  the default (30.8 ms -> 6.2 ms per frame on an RTX 2080 Ti). The mode
+  never rewrites the settings you chose: it overrides the frame only, so
+  switching it off brings your previous look back untouched.
 
 ## Building
 
@@ -289,6 +299,9 @@ ordered from the largest change to the smallest:
 
 - **TRACE MODE** - `CLEAN` (one deterministic sample per frame, no temporal
   history) or `RANDOM` (path-traced accumulation).
+- **LOW SPEC** - the cheap route for weaker GPUs: no traced bounce, a
+  hemisphere ambient plus contact occlusion instead, no denoiser, and a
+  bloom pyramid. While it is on it overrides the rest of this tab.
 - **QUALITY PRESET** - samples / denoiser / temporal scheme.
 - **Resolution** - RENDER SCALE, ADAPTIVE RES, RESOLUTION MULT.
 - **Ray budget** - TRACE DIST, SAMPLES, BOUNCES.

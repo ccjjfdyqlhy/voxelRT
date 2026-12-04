@@ -107,6 +107,8 @@ struct Config {
     int   slideshowRandom;    // 0 = sequential, 1 = random order
     // ---- Renderer (path-tracing pipeline)
     int   renderPreset;     // RenderPreset
+    int   lowSpec;          // 0/1 low-spec route: no path-traced GI, hemisphere
+                            // ambient + cheap AO + bloom (see main.cpp)
     int   renderSamples;    // paths per pixel per frame
     float traceDist;        // GPU ray trace distance (blocks)
     int   renderBounces;    // max path bounce depth (>= 1)
