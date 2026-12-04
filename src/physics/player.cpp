@@ -1,4 +1,5 @@
 #include "physics.h"
+#include "solver.h"
 #include "materials.h"
 #include "entities.h"
 #include <cmath>
@@ -112,7 +113,7 @@ static void recordBodyContact(VoxelBody* b, int axis, float approach,
 
 // Move the player along one axis and resolve collisions at small-block
 // resolution. Scan ranges perpendicular to the motion are inset by INSET.
-void moveAxis(Player& p, World& w, int axis, float d) {
+void moveAxis(Player& p, World& w, int axis, float d, bool recordContacts = true) {
     if (axis == 0) p.pos.x += d;
     if (axis == 1) p.pos.y += d;
     if (axis == 2) p.pos.z += d;
@@ -144,18 +145,55 @@ void moveAxis(Player& p, World& w, int axis, float d) {
                 if (!solidAt(w, sx, sy, sz)) continue;
                 // does this solid cell belong to a live rigid body? Then the
                 // player and the body exchange momentum (see playerStep).
+                VoxelBody* body = nullptr;
                 if (entityCount() > 0) {
                     int64_t ax = w.originBlockX() * SUB_SCALE + sx;
                     int64_t ay = w.originBlockY() * SUB_SCALE + sy;
                     int64_t az = w.originBlockZ() * SUB_SCALE + sz;
-                    if (VoxelBody* b = entityAtCellBody(ax, ay, az))
-                        recordBodyContact(b, axis, vApp,
+                    body = entityAtCellBody(ax, ay, az);
+                    if (body && recordContacts)
+                        recordBodyContact(body, axis, vApp,
                                           f3((sx + 0.5f) * S, (sy + 0.5f) * S,
                                              (sz + 0.5f) * S));
                 }
                 float cminx = sx * S, cmaxx = cminx + S;
                 float cminy = sy * S, cmaxy = cminy + S;
                 float cminz = sz * S, cmaxz = cminz + S;
+                if (!body) {
+                    // Static world contact through the shared impulse solver.
+                    // The player is kinematic, so the solver's job here is to
+                    // remove the closing velocity and hand the equal/opposite
+                    // momentum to the static-world ledger.
+                    phys::BodyState P;
+                    double ox = w.originX(), oy = w.originY(), oz = w.originZ();
+                    P.px = ox + p.pos.x; P.py = oy + p.pos.y; P.pz = oz + p.pos.z;
+                    P.vel = p.vel; P.q = float4{0, 0, 0, 1};
+                    P.invMass = 1.f / Player::MASS; P.invInertia = f3(0, 0, 0);
+                    P.active = true;
+                    phys::Contact c;
+                    c.a = &P; c.b = nullptr;
+                    c.n = axis == 0 ? f3(d > 0 ? 1.f : -1.f, 0, 0)
+                        : axis == 1 ? f3(0, d > 0 ? 1.f : -1.f, 0)
+                                    : f3(0, 0, d > 0 ? 1.f : -1.f);
+                    if (axis == 0) {
+                        c.px = ox + (d > 0 ? cminx : cmaxx);
+                        c.py = oy + p.pos.y + Player::HEIGHT * 0.5f;
+                        c.pz = oz + p.pos.z;
+                    } else if (axis == 1) {
+                        c.px = ox + p.pos.x;
+                        c.py = oy + (d > 0 ? cminy : cmaxy);
+                        c.pz = oz + p.pos.z;
+                    } else {
+                        c.px = ox + p.pos.x;
+                        c.py = oy + p.pos.y + Player::HEIGHT * 0.5f;
+                        c.pz = oz + (d > 0 ? cminz : cmaxz);
+                    }
+                    c.restitution = 0.f;
+                    c.friction = 0.f;
+                    phys::solveContact(c, recordContacts ? phys::activeLedger()
+                                                        : nullptr);
+                    p.vel = P.vel;
+                }
                 if (axis == 0) {
                     if (d > 0) p.pos.x -= (maxx - cminx);
                     else       p.pos.x += (cmaxx - minx);
@@ -179,9 +217,9 @@ void spherePushout(Player& p, World& w) {
     float minx = p.pos.x - Player::HALF_W, maxx = p.pos.x + Player::HALF_W;
     float miny = p.pos.y,                  maxy = p.pos.y + Player::HEIGHT;
     float minz = p.pos.z - Player::HALF_W, maxz = p.pos.z + Player::HALF_W;
-    double ox = w.originX(), oz = w.originZ();
+    double ox = w.originX(), oy = w.originY(), oz = w.originZ();
     for (const SphereD& s : w.spheres) {
-        float3 c = f3((float)(s.x - ox), (float)s.y, (float)(s.z - oz));
+        float3 c = f3((float)(s.x - ox), (float)(s.y - oy), (float)(s.z - oz));
         if (c.x < minx - s.r - 1 || c.x > maxx + s.r + 1 ||
             c.y < miny - s.r - 1 || c.y > maxy + s.r + 1 ||
             c.z < minz - s.r - 1 || c.z > maxz + s.r + 1) continue;
@@ -270,16 +308,24 @@ void playerStep(Player& p, World& w, float dt) {
                 p.vel.x += (want.x - p.vel.x) * k;
                 p.vel.z += (want.z - p.vel.z) * k;
             } else {
-                p.vel.x = want.x;
-                p.vel.z = want.z;
+                // Blend instead of hard-overwriting. A body impulse can
+                // arrive between two physics ticks; the old assignment erased
+                // that recoil 8 ms later. A high ground-control rate still
+                // feels instant on normal terrain.
+                const float k = 1.f - expf(-24.f * dt);
+                p.vel.x += (want.x - p.vel.x) * k;
+                p.vel.z += (want.z - p.vel.z) * k;
             }
         } else {
-            p.vel.x = want.x;
-            p.vel.z = want.z;
+            // Air control preserves an incoming collision response too.
+            const float k = 1.f - expf(-10.f * dt);
+            p.vel.x += (want.x - p.vel.x) * k;
+            p.vel.z += (want.z - p.vel.z) * k;
         }
     }
 
     const float3 start = p.pos;
+    const float preVelX = p.vel.x, preVelZ = p.vel.z;
     const float dx = p.vel.x * dt, dz = p.vel.z * dt, dy = p.vel.y * dt;
     const float halfCell = SMALL_SIZE * 0.5f;
 
@@ -300,18 +346,25 @@ void playerStep(Player& p, World& w, float dt) {
         Player q = p;
         q.pos = start;
         q.onGround = false;
-        moveAxis(q, w, 1, STEP_H);                 // lift (capped by ceilings)
+        q.vel.x = preVelX; q.vel.z = preVelZ;
+        // This is a speculative probe: it must not stamp body contacts into
+        // the real global queue or charge the momentum ledger for a move
+        // that is about to be rejected.
+        moveAxis(q, w, 1, STEP_H, false);          // lift (capped by ceilings)
         float lifted = q.pos.y - start.y;
         for (int i = 0; i < stepsH; ++i) {
-            moveAxis(q, w, 0, dx / stepsH);
-            moveAxis(q, w, 2, dz / stepsH);
+            moveAxis(q, w, 0, dx / stepsH, false);
+            moveAxis(q, w, 2, dz / stepsH, false);
         }
         float gained2 = hypotf(q.pos.x - start.x, q.pos.z - start.z);
-        moveAxis(q, w, 1, -(lifted + 0.0625f));    // settle onto the step
+        moveAxis(q, w, 1, -(lifted + 0.0625f), false); // settle onto the step
         if (gained2 > gained + 1e-4f && q.onGround) {
             p.pos = q.pos;
-            p.vel.x = q.vel.x;
-            p.vel.z = q.vel.z;
+            // Keep the horizontal momentum that brought the player to the
+            // step. q had its velocity zeroed by the rejected collision
+            // sweep, which made every 0.125 stair stop an ice slide dead.
+            p.vel.x = preVelX;
+            p.vel.z = preVelZ;
             p.onGround = true;
         }
     }
@@ -322,25 +375,55 @@ void playerStep(Player& p, World& w, float dt) {
         moveAxis(p, w, 1, dy / stepsV);
 
     // ---------------- momentum exchange with rigid bodies
-    // The player is a physical entity of mass Player::MASS: every contact
-    // with a body's cells becomes an impulse pair, MP*dvp + mb*dvb = 0.
-    // Standing on a body transfers weight (gravity re-approaches each
-    // frame); walking into one shoves it and costs speed.
+    // The player is a particle body of mass Player::MASS. The contact is
+    // resolved by the same impulse solver as body/body and debris contacts:
+    // the impulse given to the body is taken from the player, and the
+    // contact point (not the COM) carries the torque.
     for (int i = 0; i < g_npcontacts; ++i) {
-        BodyContact& c = g_pcontacts[i];
-        float3 n = c.axis == 0 ? f3(c.approach > 0 ? 1.f : -1.f, 0, 0)
-                 : c.axis == 1 ? f3(0, c.approach > 0 ? 1.f : -1.f, 0)
-                               : f3(0, 0, c.approach > 0 ? 1.f : -1.f);
-        float vAlongN = n.x * c.approach + n.y * c.approach + n.z * c.approach;
-        float vbn = c.body->vel.x * n.x + c.body->vel.y * n.y +
-                    c.body->vel.z * n.z;
-        float vn = vbn - fabsf(vAlongN); // player moves along n at impact
-        if (vn >= 0.f) continue;         // separating: nothing to exchange
-        float jn = -vn / (1.f / Player::MASS + c.body->invMass); // e = 0
+        BodyContact& bc = g_pcontacts[i];
+        float3 n = bc.axis == 0 ? f3(bc.approach > 0 ? 1.f : -1.f, 0, 0)
+                  : bc.axis == 1 ? f3(0, bc.approach > 0 ? 1.f : -1.f, 0)
+                                 : f3(0, 0, bc.approach > 0 ? 1.f : -1.f);
         double ox = w.originX(), oy = w.originY(), oz = w.originZ();
-        entityImpulse(c.body, ox + c.point.x, oy + c.point.y, oz + c.point.z,
-                      n * jn);
-        p.vel = p.vel - n * (jn / Player::MASS); // recoil
+        phys::BodyState P;
+        // P (the player) and B (the body) must share the absolute frame: the
+        // solver computes rA/rB as contact - centre. An absolute contact
+        // with a window-local player centre gave a torque arm of thousands
+        // of blocks and the impulse vanished.
+        P.px = ox + p.pos.x;
+        P.py = oy + p.pos.y + Player::HEIGHT * 0.5;
+        P.pz = oz + p.pos.z;
+        P.vel = p.vel;
+        // moveAxis already stopped the player on the collision axis; the
+        // contact solver must see the approach velocity, or there is nothing
+        // to exchange and the body never moves.
+        if (bc.axis == 0) P.vel.x = bc.approach;
+        else if (bc.axis == 1) P.vel.y = bc.approach;
+        else P.vel.z = bc.approach;
+        P.q = float4{0, 0, 0, 1};
+        P.invMass = 1.f / Player::MASS; P.invInertia = f3(0, 0, 0);
+        P.active = true;
+        phys::BodyState B;
+        B.px = bc.body->px; B.py = bc.body->py; B.pz = bc.body->pz;
+        B.vel = bc.body->vel; B.angvel = bc.body->angvel; B.q = bc.body->q;
+        B.invMass = bc.body->invMass; B.invInertia = bc.body->invInertia;
+        B.mat = bc.body->surfaceMat; B.active = !bc.body->dead;
+        phys::Contact c;
+        c.a = &P; c.b = &B;
+        c.px = ox + bc.point.x; c.py = oy + bc.point.y; c.pz = oz + bc.point.z;
+        c.n = n; c.restitution = 0.f;
+        c.friction = 0.5f * (0.5f + matFriction(bc.body->surfaceMat));
+        const float jn = phys::solveContact(c, phys::activeLedger());
+        if (jn > 0.f) {
+            p.vel = P.vel;
+            bc.body->vel = B.vel;
+            bc.body->angvel = B.angvel;
+            if (bc.body->asleep) {
+                bc.body->asleep = false;
+                bc.body->sleepTimer = 0.f;
+                bc.body->warmup = fmaxf(bc.body->warmup, 0.15f);
+            }
+        }
     }
     g_npcontacts = 0;
 

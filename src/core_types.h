@@ -195,5 +195,5 @@ HD inline float  len3(float3 a) { return sqrtf(dot3(a, a)); }
 HD inline float3 norm3(float3 a) { float l = len3(a); return l > 1e-12f ? a / l : f3(0,0,0); }
 HD inline float3 fmin3(float3 a, float3 b) { return f3(fminf(a.x,b.x), fminf(a.y,b.y), fminf(a.z,b.z)); }
 HD inline float3 fmax3(float3 a, float3 b) { return f3(fmaxf(a.x,b.x), fmaxf(a.y,b.y), fmaxf(a.z,b.z)); }
-HD inline float  clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+HD inline float  clampf(float v, float lo, float hi) { return v != v ? lo : (v < lo ? lo : (v > hi ? hi : v)); }
 HD inline float3 lerp3(float3 a, float3 b, float t) { return a * (1.0f - t) + b * t; }
