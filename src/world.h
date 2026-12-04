@@ -214,6 +214,11 @@ public:
     // ---- absolute edits (journal replay, demo construction)
     bool setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m);
     bool setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m);
+    // While set, edits reach the window/GPU mirror but are NOT added to
+    // touchedSets. Dynamic stamps (rigid bodies, fluid voxels) use this so a
+    // periodic save cannot freeze transient geometry into the set snapshot.
+    void setTransientWrites(bool on) { m_transientWrites = on; }
+    bool transientWrites() const { return m_transientWrites; }
 
     // ---- water sources for the fluid simulation
     // The water the player places is a source: it feeds the simulation
@@ -397,6 +402,7 @@ private:
     // the host probe mirror fits the budget (see PROBE_MIRROR_BUDGET in
     // world.cpp); oversized windows run the GI fully fresh instead
     bool              m_probesEnabled = true;
+    bool              m_transientWrites = false;
 
     // one-entry read cache: physics queries cluster in a few chunks
     const Chunk* m_lastChunk = nullptr;
