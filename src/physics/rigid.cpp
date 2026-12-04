@@ -77,6 +77,22 @@ inline bool solidForBody(World& w, VoxelBody& self, int lx, int ly, int lz,
 
 std::vector<VoxelBody> g_bodies;
 
+// Is this absolute small cell stamped by a live body other than `self`?
+// Those cells are transient geometry: the pair pass at the end of the tick
+// owns body-vs-body, so neither the sweeps nor depenetrate() may treat them
+// like static world (a body resting on another one would be ejected through
+// it, or wedged between its stamps).
+inline bool claimedByOtherBody(int64_t ax, int64_t ay, int64_t az,
+                               const VoxelBody* self) {
+    if (g_bodies.size() < 2) return false;
+    const int64_t key = cellKey(ax, ay, az);
+    for (const VoxelBody& b : g_bodies) {
+        if (&b == self || b.dead) continue;
+        if (b.stampedSet.count(key)) return true;
+    }
+    return false;
+}
+
 // world AABB (absolute blocks) of the rotated body
 void bodyAABB(const VoxelBody& b, double& mnx, double& mny, double& mnz,
               double& mxx, double& mxy, double& mxz) {
@@ -123,16 +139,89 @@ void wakeBody(VoxelBody& b) {
     }
 }
 
+// Push the body out of the cells its bounding box already overlaps.
+//
+// The sweeps treat EVERY solid cell inside the moved box as a contact - that
+// is what stops a body from sinking through a one-block floor - but they can
+// only do that if the box starts out clear, and a rotated voxel grid's box
+// never does: a body that lands on a corner dips its box into the floor, and
+// one that leans against a wall grows its box into it. Those pre-existing
+// overlaps used to be filtered out of the sweeps, which made the floor
+// invisible to a resting body - it sank row by row and walked straight
+// through anything one block thick (and the filter also blocked the push the
+// horizontal sweeps were meant to allow).
+//
+// Resolve them here instead: per overlapped cell take the cheapest way out
+// (the smallest of the six exit distances), apply the deepest of those per
+// direction, and repeat a few rounds. The cap keeps a body that is properly
+// embedded from being teleported out in a single frame.
+void depenetrate(World& w, VoxelBody& b, float maxPush) {
+    const double wox = w.originX(), woy = w.originY(), woz = w.originZ();
+    const int64_t obx = w.originBlockX() * SUB_SCALE,
+                  oby = w.originBlockY() * SUB_SCALE,
+                  obz = w.originBlockZ() * SUB_SCALE;
+    const float S = SMALL_SIZE;
+    float budget = maxPush;
+    for (int round = 0; round < 4 && budget > 1e-4f; ++round) {
+        double mnx, mny, mnz, mxx, mxy, mxz;
+        bodyAABB(b, mnx, mny, mnz, mxx, mxy, mxz);
+        mnx -= wox; mny -= woy; mnz -= woz;
+        mxx -= wox; mxy -= woy; mxz -= woz;
+        const int x0 = (int)floorf((float)mnx / S),
+                  x1 = (int)floorf((float)(mxx - 1e-6) / S);
+        const int y0 = (int)floorf((float)mny / S),
+                  y1 = (int)floorf((float)(mxy - 1e-6) / S);
+        const int z0 = (int)floorf((float)mnz / S),
+                  z1 = (int)floorf((float)(mxz - 1e-6) / S);
+        // deepest "cheapest way out" per direction: +x -x +y -y +z -z
+        float deepest[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        bool any = false;
+        for (int sz = z0; sz <= z1; ++sz)
+            for (int sy = y0; sy <= y1; ++sy)
+                for (int sx = x0; sx <= x1; ++sx) {
+                    if (!solidForBody(w, b, sx, sy, sz, obx, oby, obz)) continue;
+                    if (claimedByOtherBody(obx + sx, oby + sy, obz + sz, &b)) continue;
+                    const double c0x = (double)sx * S, c0y = (double)sy * S,
+                                 c0z = (double)sz * S;
+                    const float e[6] = {
+                        (float)(c0x + S - mnx), (float)(mxx - c0x),
+                        (float)(c0y + S - mny), (float)(mxy - c0y),
+                        (float)(c0z + S - mnz), (float)(mxz - c0z)};
+                    int k = 0;
+                    for (int i = 1; i < 6; ++i) if (e[i] < e[k]) k = i;
+                    if (e[k] <= 0.f) continue;
+                    any = true;
+                    if (e[k] > deepest[k]) deepest[k] = e[k];
+                }
+        if (!any) return;
+        int k = 0;
+        for (int i = 1; i < 6; ++i) if (deepest[i] > deepest[k]) k = i;
+        const float push = fminf(deepest[k] + 1e-5f, budget);
+        switch (k) {
+            case 0: b.px += push; break;
+            case 1: b.px -= push; break;
+            case 2: b.py += push; break;
+            case 3: b.py -= push; break;
+            case 4: b.pz += push; break;
+            default: b.pz -= push; break;
+        }
+        budget -= push;
+    }
+}
+
 // Sweep one axis of a body's AABB through the voxel grid (the same scheme
 // as the player's moveAxis, at small resolution). The body is moved by d,
 // then pushed back out of whatever it ended up inside of. It only reports
 // the contact - velocities are the caller's business, so a contact no
 // longer silently deletes the body's motion.
 //
-// The contact point is where the body's face actually meets the cell it
-// hit, not the centre of that cell: an off-centre contact has to produce
-// the right torque, and a centre-of-cell contact made every dropped block
-// settle without ever tipping over.
+// The contact point is the centroid of the patch of cells the body's face
+// actually meets, not the centre of one cell: an off-centre contact has to
+// produce the right torque (a corner or edge hit still tips the body), while
+// a body lying flat on a whole row of cells gets its contact under the centre
+// of mass instead of under whichever corner the scan happened to reach first -
+// that spurious torque stood every resting body up on its bounding-box corner
+// and kept it there.
 bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
                float3& n, double& cx, double& cy, double& cz,
                uint8_t& worldMat) {
@@ -173,6 +262,7 @@ bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
     float pushback = 0.f;
     uint8_t hmat = MAT_STONE;
     double hcx = 0, hcy = 0, hcz = 0;
+    double patchW = 0, patchX = 0, patchY = 0, patchZ = 0; // contact patch
     const int64_t obx = w.originBlockX() * SUB_SCALE,
                   oby = w.originBlockY() * SUB_SCALE,
                   obz = w.originBlockZ() * SUB_SCALE;
@@ -180,55 +270,63 @@ bool sweepAxis(World& w, VoxelBody& b, int axis, float d,
         for (int sy2 = y0; sy2 <= y1; ++sy2)
             for (int sx2 = x0; sx2 <= x1; ++sx2) {
                 if (!solidForBody(w, b, sx2, sy2, sz2, obx, oby, obz)) continue;
-                // Ignore cells the body already overlapped before this
-                // axis move. A body resting with a millimetre of the floor
-                // inside its AABB otherwise found that floor cell on every
-                // horizontal sweep and could never be pushed.
-                const double c0x = (double)sx2 * S, c0y = (double)sy2 * S,
-                             c0z = (double)sz2 * S;
-                const double c1x = c0x + S, c1y = c0y + S, c1z = c0z + S;
-                if (c1x > pmnx && c0x < pmxx && c1y > pmny && c0y < pmxy &&
-                    c1z > pmnz && c0z < pmxz)
-                    continue;
+                // Ignore a cell the body already overlapped before this axis
+                // move IF another body stamped it: two rotated boxes always
+                // interpenetrate a little, and a body that found the stamps
+                // under it on every sweep could never be pushed off them.
+                // The static world gets no such excuse - depenetrate() clears
+                // the box before the sweeps, and anything left over stops the
+                // body instead of letting it sink through a one-block floor.
+                if (claimedByOtherBody(obx + sx2, oby + sy2, obz + sz2, &b)) {
+                    const double c0x = (double)sx2 * S, c0y = (double)sy2 * S,
+                                 c0z = (double)sz2 * S;
+                    if (c0x + S > pmnx && c0x < pmxx && c0y + S > pmny &&
+                        c0y < pmxy && c0z + S > pmnz && c0z < pmxz)
+                        continue;
+                }
                 uint8_t cm = w.voxelAtSmall(sx2, sy2, sz2);
-                // the contact point clamps the cell centre onto the body's
-                // face on the swept axis: a corner or edge contact keeps
-                // its offset from the centre of mass, so it tips correctly
+                // this cell's contribution to the contact patch: its face on
+                // the swept axis, its centre on the other two. The deepest
+                // cell still decides how far the body is pushed back.
                 const double ccx = (sx2 + .5) * S, ccy = (sy2 + .5) * S,
                              ccz = (sz2 + .5) * S;
+                float o;
+                double px = ccx, py = ccy, pz = ccz;
                 if (axis == 0) {
-                    float cmin = sx2 * S, cmax = cmin + S;
-                    float o = d > 0 ? (float)mxx - cmin : cmax - (float)mnx;
-                    if (!haveContact || o > pushback) {
-                        haveContact = true;
-                        pushback = o; hmat = cm;
-                        hcx = d > 0 ? cmin : cmax;
-                        hcy = fmax(mny, fmin(ccy, mxy));
-                        hcz = fmax(mnz, fmin(ccz, mxz));
-                    }
+                    const float cmin = sx2 * S, cmax = cmin + S;
+                    o = d > 0 ? (float)mxx - cmin : cmax - (float)mnx;
+                    px = d > 0 ? cmin : cmax;
                 } else if (axis == 1) {
-                    float cmin = sy2 * S, cmax = cmin + S;
-                    float o = d > 0 ? (float)mxy - cmin : cmax - (float)mny;
-                    if (!haveContact || o > pushback) {
-                        haveContact = true;
-                        pushback = o; hmat = cm;
-                        hcy = d > 0 ? cmin : cmax;
-                        hcx = fmax(mnx, fmin(ccx, mxx));
-                        hcz = fmax(mnz, fmin(ccz, mxz));
-                    }
+                    const float cmin = sy2 * S, cmax = cmin + S;
+                    o = d > 0 ? (float)mxy - cmin : cmax - (float)mny;
+                    py = d > 0 ? cmin : cmax;
                 } else {
-                    float cmin = sz2 * S, cmax = cmin + S;
-                    float o = d > 0 ? (float)mxz - cmin : cmax - (float)mnz;
-                    if (!haveContact || o > pushback) {
-                        haveContact = true;
-                        pushback = o; hmat = cm;
-                        hcz = d > 0 ? cmin : cmax;
-                        hcx = fmax(mnx, fmin(ccx, mxx));
-                        hcy = fmax(mny, fmin(ccy, mxy));
-                    }
+                    const float cmin = sz2 * S, cmax = cmin + S;
+                    o = d > 0 ? (float)mxz - cmin : cmax - (float)mnz;
+                    pz = d > 0 ? cmin : cmax;
                 }
+                if (!haveContact || o > pushback) {
+                    haveContact = true;
+                    pushback = o; hmat = cm;
+                }
+                const double wgt = 1.0 + (double)o;
+                patchW += wgt;
+                patchX += wgt * px; patchY += wgt * py; patchZ += wgt * pz;
             }
     if (!haveContact) return false;
+    // contact point = centroid of the patch, clamped onto the body's face on
+    // the two axes it did not sweep
+    hcx = patchX / patchW; hcy = patchY / patchW; hcz = patchZ / patchW;
+    if (axis == 0) {
+        hcy = fmax(mny, fmin(hcy, mxy));
+        hcz = fmax(mnz, fmin(hcz, mxz));
+    } else if (axis == 1) {
+        hcx = fmax(mnx, fmin(hcx, mxx));
+        hcz = fmax(mnz, fmin(hcz, mxz));
+    } else {
+        hcx = fmax(mnx, fmin(hcx, mxx));
+        hcy = fmax(mny, fmin(hcy, mxy));
+    }
     // The overlap must never exceed the distance actually travelled. 'o'
     // measures from the body's far face to the cell's near face, which for
     // a body already overlapping - or for a cell found far away in the
@@ -564,6 +662,11 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
             b.vel = f3(0, 0, 0);
             b.angvel = f3(0, 0, 0);
         } else {
+        // The box must start the frame clear of the world: a rotated body
+        // dips it into the floor it rests on and grows it into the walls it
+        // leans against, and the sweeps below treat every solid cell in the
+        // moved box as a contact.
+        depenetrate(w, b, 1.0f);
         double prePx = b.px, prePy = b.py, prePz = b.pz;
         float3 n; double cx = 0, cy = 0, cz = 0; uint8_t wmat = MAT_STONE;
         bool groundContact = false;
@@ -666,7 +769,15 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
         if (fabs(b.px - prePx) + fabs(b.py - prePy) + fabs(b.pz - prePz) < 1e-6f) {
             b.vel = b.vel * 0.5f;
             b.angvel = b.angvel * 0.5f;
-            b.asleep = false; b.sleepTimer = 0.f;
+            // A body that is merely resting also "moved nowhere": the sweep
+            // pushed it straight back out of the floor it landed on, and the
+            // contact already took the closing speed. Clearing the sleep
+            // timer there kept every resting body awake forever - it never
+            // baked back into the save. Only a body that still carries speed
+            // is the jammed one this detector is for.
+            if (len3(b.vel) > SLEEP_VEL || len3(b.angvel) > SLEEP_ANG) {
+                b.asleep = false; b.sleepTimer = 0.f;
+            }
         }
         // spin: quaternion integration from the world angular velocity
         float wl = len3(b.angvel);
@@ -757,7 +868,14 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
             bodyAABB(B, bx0, by0, bz0, bx1, by1, bz1);
             double ox0 = fmax(ax0, bx0), oy0 = fmax(ay0, by0), oz0 = fmax(az0, bz0);
             double ox1 = fmin(ax1, bx1), oy1 = fmin(ay1, by1), oz1 = fmin(az1, bz1);
-            if (ox0 >= ox1 || oy0 >= oy1 || oz0 >= oz1) continue;
+            // Touching boxes are not colliding: the sweeps leave a hair of
+            // slack and float noise in the rotated AABB makes two stacked
+            // bodies overlap by ~1e-7. Treating that as a contact reset both
+            // sleep timers every few frames, so a stack never settled and
+            // never baked back into the save.
+            const double kTouch = 1e-5;
+            if (ox1 - ox0 <= kTouch || oy1 - oy0 <= kTouch || oz1 - oz0 <= kTouch)
+                continue;
             // smallest push-out axis; normal points from A into B
             double dxs[3] = {ox1 - ox0, oy1 - oy0, oz1 - oz0};
             int axis = 0;

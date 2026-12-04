@@ -156,9 +156,16 @@ int main() {
 
     // ---- 4. rest + bake (the settled pose is journalled, body retires)
     printf("  falling: y0=%.3f\n", b->py);
+    // The platform is ONE layer of large blocks (y = top .. top + 1) and the
+    // body is two blocks tall, so resting on it puts the COM at top + 2.
+    // Track the lowest COM on the way down: a body that sank into - or
+    // through - the platform is the tunnelling bug this test used to miss
+    // (it only checked that the body eventually baked).
+    double lowestY = b->py;
     auto tA = std::chrono::steady_clock::now();
     for (int i = 0; i < 60 * 60 && entityGet((size_t)idx); ++i) {
         entitiesTick(w, p, dt, f3(0, -100.f, 0), f3(0, 1, 0));
+        if (VoxelBody* cur = entityGet((size_t)idx)) lowestY = std::min(lowestY, cur->py);
         if (i == 600) {
             double ms = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - tA).count() / 600.0;
@@ -174,6 +181,10 @@ int main() {
     }
     require(entityGet((size_t)idx) == nullptr,
             "the body settles, bakes and retires");
+    printf("  lowest COM y=%.3f (platform top %d, resting %d)\n", lowestY,
+           top + 1, top + 2);
+    require(lowestY > top + 1.5,
+            "the body rests on the one-block platform, not inside it");
     // the bake wrote the settled pose into the journal buffer: flush it to
     // disk (with an empty state) and confirm the file holds the records
     {

@@ -165,6 +165,68 @@ static void testWorldLedger() {
 }
 
 
+// A body dropped on a floor that is ONE layer of large blocks must rest on
+// it. The collision box is the AABB of the rotated voxel grid, so it dips
+// into the floor as the body turns; while those pre-existing overlaps were
+// filtered out of the sweeps the floor was invisible to a resting body and
+// it sank straight through anything one block thick.
+static void testBodySingleLayerFloor() {
+    printf("rigid body on a single-layer floor\n");
+    World w;
+    initFloorWorld(w);            // exactly one layer of large stone at y=0
+    BoxSel sel;
+    sel.set(1, 3, 1, 2, 4, 2);    // 2x2x2 gold, two blocks above the floor
+    for (int z = 1; z <= 2; ++z)
+        for (int x = 1; x <= 2; ++x)
+            for (int y = 3; y <= 4; ++y) w.setLargeAbs(x, y, z, MAT_GOLD);
+    int idx = entityPhysicalize(w, sel);
+    check(idx >= 0, "the body spawns");
+    Player p; p.pos = f3(-50.f, 1.f, -50.f);
+    ParticleSystem ps; FluidSim fluid; phys::PhysicsWorld world;
+    world.setFixedStep(120.f);
+    double minY = 1e30;
+    for (int i = 0; i < 600 && entityGet(idx); ++i) {
+        world.step(w, p, ps, fluid, 1.f / 60.f, f3(0, -100.f, 0), f3(0, 1, 0));
+        if (VoxelBody* b = entityGet(idx)) minY = fmin(minY, b->py);
+    }
+    printf("  lowest COM y=%.3f (floor top 1.0, resting 2.0)\n", minY);
+    check(minY > 1.9, "the body rests on the single-layer floor (no tunnelling)");
+    check(entityGet(idx) == nullptr, "the resting body settles and bakes");
+    entitiesClear();
+}
+
+// A body dropped onto another one's claimed (stamped) cells must land on
+// them, and the stack must settle: those stamps are transient geometry owned
+// by the body-vs-body pair pass, not static world to be pushed out of.
+static void testBodyOnClaimedBlock() {
+    printf("body on another body's claimed block\n");
+    World w;
+    initFloorWorld(w);
+    BoxSel s1; s1.set(1, 1, 1, 2, 2, 2);          // resting on the floor
+    for (int z = 1; z <= 2; ++z)
+        for (int x = 1; x <= 2; ++x)
+            for (int y = 1; y <= 2; ++y) w.setLargeAbs(x, y, z, MAT_GOLD);
+    int a = entityPhysicalize(w, s1);
+    BoxSel s2; s2.set(1, 6, 1, 2, 7, 2);          // dropped from above
+    for (int z = 1; z <= 2; ++z)
+        for (int x = 1; x <= 2; ++x)
+            for (int y = 6; y <= 7; ++y) w.setLargeAbs(x, y, z, MAT_STONE);
+    int up = entityPhysicalize(w, s2);
+    Player p; p.pos = f3(-50.f, 1.f, -50.f);
+    ParticleSystem ps; FluidSim fluid; phys::PhysicsWorld world;
+    world.setFixedStep(120.f);
+    double minUp = 1e30;
+    for (int i = 0; i < 600 && entityGet(up); ++i) {
+        world.step(w, p, ps, fluid, 1.f / 60.f, f3(0, -100.f, 0), f3(0, 1, 0));
+        if (VoxelBody* b = entityGet(up)) minUp = fmin(minUp, b->py);
+    }
+    printf("  upper body lowest COM y=%.3f (lower body top 3.0)\n", minUp);
+    check(minUp > 3.9, "the upper body lands on the claimed block");
+    check(entityGet(a) == nullptr && entityGet(up) == nullptr,
+          "the stack settles and bakes");
+    entitiesClear();
+}
+
 static void testPlayerStaticContact() {
     printf("player static contact\n");
     World w;
@@ -364,6 +426,8 @@ int main() {
     testDebrisFloor();
     testFixedStep();
     testWorldLedger();
+    testBodySingleLayerFloor();
+    testBodyOnClaimedBlock();
     testPlayerStaticContact();
     testFluidParticles();
     testWaterVsSand();
