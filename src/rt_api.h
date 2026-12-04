@@ -14,6 +14,14 @@ struct CamParams {
     float  exposure;  // tonemap exposure (brightness)
     float  dayTime;   // seconds; drives the sun/moon and daylight
     float  animTime = 0.f; // continuous animation clock (waves, clouds, weather)
+    float  windTime = 0.f; // cloud drift clock: the INTEGRAL of the wind speed
+                      // over time, integrated by the host (main.cpp). The
+                      // clouds move by THIS, never by animTime * speed: the
+                      // wind speed changes at run time (weather blends, the
+                      // WIND SPEED option) while animTime is thousands of
+                      // seconds old, so the product would jump by
+                      // (delta speed * animTime) and the sky would race for
+                      // as long as the speed kept changing.
     float  blend;     // temporal blend factor (1 = replace, 1/N = accumulate,
                       // small const = EMA for smoothly changing scenes)
     float  originX, originY, originZ; // absolute block coords of the window
@@ -30,7 +38,6 @@ struct CamParams {
     int    ao = 0;           // 0/1 contact occlusion sampling
     int    cloudQuality = 2; // 0 off / 1 planar / 2 volumetric (CQ_*)
     float  cloudDensity = 1.f; // cloud density multiplier
-    float  windSpeed = 1.f;    // cloud wind speed multiplier
     float  cloudTowers = 0.f;  // cumulonimbus vertical development 0..1
     float  overcast = 0.f;     // sky desaturation + sun dimming 0..1
     float  fogDensity = 0.f;   // aerial fog extinction (1/m)

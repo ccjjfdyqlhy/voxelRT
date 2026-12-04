@@ -36,6 +36,7 @@ renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* norma
     if (threadIdx.x == 0 && threadIdx.y == 0) {
         *sky = makeSky(cam.dayTime, cam.atmo, cam.overcast, cam.pos.y + cam.originY);
         sky->animTime = cam.animTime;
+        sky->windTime = cam.windTime;
         sky->originX = cam.originX;
         sky->originY = cam.originY;
         sky->originZ = cam.originZ;
@@ -145,6 +146,7 @@ __global__ void skyCacheKernel(CamParams cam,float4* cache,int width,int height,
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
     SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
     sky.animTime=cam.animTime;
+    sky.windTime=cam.windTime;
     sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+277803737u;
     float3 c=skyGradient(sky,d,&seed);
@@ -157,9 +159,10 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
     SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
     sky.animTime=cam.animTime;
+    sky.windTime=cam.windTime;
     sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+cam.frame*2891336453u+277803737u;
-    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission,cam.cloudTowers,cam.cloudQuality);
+    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,&transmission,cam.cloudTowers,cam.cloudQuality);
     cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
@@ -1243,7 +1246,7 @@ void updateCloudCache(DevCtx& d,const CamParams& c) {
     const bool clean = c.deterministic != 0;
     bool changed=!d.cloudValid || (!clean && c.resetHistory) ||
         len3(c.pos-d.cloudCam.pos)>.05f ||
-        c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||
+        c.cloudDensity!=d.cloudCam.cloudDensity||fabsf(c.windTime-d.cloudCam.windTime)>.25f||
         c.cloudTowers!=d.cloudCam.cloudTowers||c.overcast!=d.cloudCam.overcast||
         c.rngSeed!=d.cloudCam.rngSeed||fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||
         fabsf(c.animTime-d.cloudCam.animTime)>.25f||

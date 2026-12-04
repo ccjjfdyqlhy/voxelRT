@@ -110,6 +110,7 @@ int    g_appliedVsync = -1;    // swap interval we last pushed to GLX
 float  g_appliedGpuSplit = 0.5f;
 double g_menuDayTime = 210.0;
 double g_animTime = 210.0;   // continuous animation clock; not reset at midnight
+double g_windTime = 210.0;   // cloud drift clock: the INTEGRAL of the wind speed
 unsigned g_menuAccum = 1;
 Player g_player;
 ParticleSystem g_particles;
@@ -152,7 +153,7 @@ int      g_prevSpp = -1, g_prevDenoise = -1, g_prevTemporal = -1;
 int      g_prevBurst = -1, g_prevFreeze = -1;
 int      g_prevBounces = -1, g_prevShadows = -1, g_prevGi = -1, g_prevAo = -1;
 int      g_prevCloudQ = -1, g_prevTonemap = -1, g_prevDenoiseR = -1;
-float    g_prevCloudDensity = -1.f, g_prevWind = -1.f, g_prevDenoiseS = -1.f;
+float    g_prevCloudDensity = -1.f, g_prevDenoiseS = -1.f;
 float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
 // Shift+F3: every debug overlay at once (the F3 HUD + the frame, world and
@@ -177,6 +178,14 @@ double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 
 // ---- tools (tools.h declares the state)
 WeatherSystem g_weather;       // biome-driven weather state machine
+
+// The wind speed multiplier the sky is drifting at right now: the WIND SPEED
+// option times the weather's gale factor. The menu background is not driven
+// by the weather state machine (and the loading pre-render is, like the game).
+static float currentWindSpeed() {
+    const bool weather = g_app == APP_GAME || g_loading;
+    return g_cfg.windSpeed * (weather ? g_weather.windMul : 1.f);
+}
 int      g_weatherBiome = -1;  // biome id sampled every 0.5 s
 float    g_rainbowAmount = 0.f;
 float    g_prevRain = 0.f;
@@ -329,6 +338,7 @@ void applyState(const WorldState& ws) {
     // Play time is the closest thing the old save format stores; dayTime
     // alone would rewind waves to morning every load.
     g_animTime = ws.playSeconds > 0.0 ? ws.playSeconds : ws.dayTime;
+    g_windTime = g_animTime; // the cloud field resumes where it was saved
     g_world.winCX = ws.winCX; g_world.winCY = ws.winCY; g_world.winCZ = ws.winCZ;
     g_player.pos = f3(ws.px, ws.py, ws.pz);
     g_player.vel = f3(ws.vx, ws.vy, ws.vz);
@@ -621,7 +631,7 @@ static void renderLoadingGameFrame() {
     cam.ao = g_cfg.aoEnabled;
     cam.cloudQuality = g_cfg.cloudQuality;
     cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
-    cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+    cam.windTime = (float)g_windTime;
     cam.cloudTowers = g_weather.cloudTowers;
     cam.overcast = g_weather.overcast;
     cam.fogDensity = g_weather.fog;
@@ -2984,7 +2994,7 @@ void renderMenuFrame() {
     cam.ao = g_cfg.aoEnabled;
     cam.cloudQuality = g_cfg.cloudQuality;
     cam.cloudDensity = g_cfg.cloudDensity;
-    cam.windSpeed = g_cfg.windSpeed;
+    cam.windTime = (float)g_windTime;
     cam.atmo = buildAtmoFromConfig(false);
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
@@ -4711,6 +4721,12 @@ int main() {
         }
 
         g_animTime += dt; // wind, waves and cloud animation keep moving when time is paused
+        // The cloud drift is the INTEGRAL of the wind speed, never
+        // animTime * speed. The weather blend and the WIND SPEED option change
+        // the speed at run time while animTime is thousands of seconds old, so
+        // animTime * speed jumped by (delta speed * animTime): the clouds
+        // raced for the whole ~10 s blend and then looked normal again.
+        g_windTime += (double)dt * currentWindSpeed();
         if (g_app == APP_GAME) {
             // advance the solar clock + total open time. Do not wrap at one
             // day: the lunar month and star rotation need the running count.
@@ -5162,7 +5178,7 @@ int main() {
              g_cfg.renderBurst!=g_prevBurst || g_cfg.renderFreeze!=g_prevFreeze || g_cfg.renderBounces!=g_prevBounces ||
              g_cfg.shadowsEnabled!=g_prevShadows || g_cfg.giEnabled!=g_prevGi || g_cfg.aoEnabled!=g_prevAo ||
              g_cfg.cloudQuality!=g_prevCloudQ || fabsf(g_cfg.cloudDensity-g_prevCloudDensity)>1e-4f ||
-             fabsf(g_cfg.windSpeed-g_prevWind)>1e-4f || fabsf(g_cfg.maxAccumFrames-g_prevMaxAccum)>1e-4f)) {
+             fabsf(g_cfg.maxAccumFrames-g_prevMaxAccum)>1e-4f)) {
             g_accumSamples=0;g_frozen=false;g_needReset=true;
         }
         g_prevExposure = exposure;
@@ -5179,7 +5195,6 @@ int main() {
         g_prevAo = g_cfg.aoEnabled;
         g_prevCloudQ = g_cfg.cloudQuality;
         g_prevCloudDensity = g_cfg.cloudDensity;
-        g_prevWind = g_cfg.windSpeed;
         g_prevTonemap = g_cfg.tonemapCurve;
         g_prevDenoiseS = g_cfg.denoiseStrength;
         g_prevDenoiseR = g_cfg.denoiseRadius;
@@ -5270,7 +5285,7 @@ int main() {
         cam.ao = g_cfg.aoEnabled;
         cam.cloudQuality = g_cfg.cloudQuality;
         cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
-        cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+        cam.windTime = (float)g_windTime;
         cam.cloudTowers = g_weather.cloudTowers;
         cam.overcast = g_weather.overcast;
         cam.fogDensity = g_weather.fog;
