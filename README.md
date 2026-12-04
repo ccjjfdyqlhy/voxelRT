@@ -3,6 +3,15 @@
 A voxel sandbox engine built on a CUDA path tracer, with an **infinite**,
 procedurally generated world and arbitrary-precision coordinates.
 
+<p align="center">
+  <img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License">
+  <img src="https://img.shields.io/badge/renderer-CUDA%20path%20tracer-76b5ea" alt="CUDA path tracer">
+  <img src="https://img.shields.io/badge/backend-OptiX%20RT%20Core-e8732a" alt="OptiX RT Core backend">
+  <img src="https://img.shields.io/badge/coordinates-int64%20%2B%20GMP-8a8a8a" alt="int64 + GMP arbitrary-precision coordinates">
+  <img src="https://img.shields.io/badge/materials-32%20defined%20%2B%2010%20natural-8a8a8a" alt="32 material definitions plus 10 natural-series materials">
+</p>
+
+
 <p align="right"><a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
