@@ -664,6 +664,8 @@ struct SkyParams {
     float3 ambientSky, sunTrans;
     float  sunI, moonI, daylight, time;
     float  animTime = 0.f; // continuous time for wind, waves, clouds, aurora
+    float  windTime = 0.f; // cloud drift clock = the host's integral of the
+                           // wind speed (never animTime * speed, see rt_api.h)
     float  eclipseFactor = 1.f;
     float  originX = 0.f, originY = 0.f, originZ = 0.f;
     float  eyeYAbs = 64.f; // absolute world Y of the eye
@@ -840,9 +842,10 @@ __device__ inline SkyParams makeSky(float t, const AtmoParams& atmo = AtmoParams
 }
 
 __device__ inline void weatherSky(SkyParams& s, float overcast) {
-    const float anim = s.animTime;
+    const float anim = s.animTime, wind = s.windTime;
     s = makeSky(s.time, s.atmo, overcast, fmaxf(0.f, s.originY + 64.f));
     s.animTime = anim;
+    s.windTime = wind;
 }
 
 // ---------------- Eclipse atmospheric scattering (ROBOBO_sky.glsl)
@@ -1284,8 +1287,11 @@ __device__ float cloudTowerField(const CloudProps& cp, float3 pos, float3 wind,
     return t;
 }
 
-__device__ float3 cloudWind(float t, float speed) {
-    return f3(0.02f, 0.002f, 0.01f) * (t * speed);
+// The cloud drift offset. `t` is the integrated wind clock (SkyParams::
+// windTime), so a change of wind speed bends the drift instead of teleporting
+// the whole cloud field.
+__device__ float3 cloudWind(float t) {
+    return f3(0.02f, 0.002f, 0.01f) * t;
 }
 
 __device__ float csPhase(float cosT, float g) {
@@ -1384,7 +1390,7 @@ __device__ float cloudSkyOD(const CloudProps& cp, float3 pos, float3 wind,
 
 __device__ void classicCloudSegment(const SkyParams& s, float3 ro, float3 rd,
                                     float tMax, uint32_t& seed, float density,
-                                    float windSpeed, float towers,
+                                    float towers,
                                     float3& Lout, float& Tout) {
     Lout = f3(0, 0, 0); Tout = 1.f;
     CloudProps cp = cloudProps(density, towers);
@@ -1400,7 +1406,7 @@ __device__ void classicCloudSegment(const SkyParams& s, float3 ro, float3 rd,
         tA = fmaxf(tA, 0.f); tB = fminf(tB, tMax);
         if (tA >= tB) return;
     }
-    float3 wind = cloudWind(s.animTime, windSpeed);
+    float3 wind = cloudWind(s.windTime);
     const int STEPS = 16 + (int)(cp.towers * 16.f);
     float stepLen = (tB - tA) / STEPS;
     float jitter = rnd(seed), lightNoise = rnd(seed);
@@ -1592,14 +1598,14 @@ __device__ inline float ecCumulonimbusShape(int lod, float3 pos, float minY, flo
 
 // Fast 2D cloud shadow on terrain & volumetric fog (GetCloudShadow in volumetricClouds.glsl)
 __device__ inline float eclipseCloudShadow(const SkyParams& s, float3 worldPos,
-                                           float cloudDensity, float windSpeed,
+                                           float cloudDensity,
                                            float cloudTowers) {
     const AtmoParams& a = s.atmo;
     if (a.cloudShadowAmount <= 1e-4f) return 1.f;
     float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
     if (lightDir.y <= 0.04f) return 1.f;
 
-    float windMove = s.animTime * windSpeed;
+    float windMove = s.windTime;
     float3 stepOff = lightDir / fmaxf(lightDir.y, 0.08f);
     float sh = 0.f;
     if (a.cloudL0Enabled && worldPos.y < a.cloudL0Height + a.cloudL0Tallness) {
@@ -1679,7 +1685,7 @@ __device__ inline float eclipseCloudScattering(int layer, float3 pos, float3 lig
 __device__ inline void eclipseMarchSlab(
         int layer, float minY, float maxY, int steps,
         const SkyParams& s, float3 ro, float3 rd, float tMax,
-        float cloudDensity, float windSpeed, float cbStrength,
+        float cloudDensity, float cbStrength,
         float3 sunScat, float3 moonScat, float3 skyScat,
         float backP, float4 lobes, float backP2, float4 lobes2,
         float jitter, float lightJ, float3 hazeCol,
@@ -1701,7 +1707,7 @@ __device__ inline void eclipseMarchSlab(
         if (tA >= tB) return;
     }
 
-    float windMove = s.animTime * windSpeed;
+    float windMove = s.windTime;
     float3 lightVec = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
     float stepLen = (tB - tA) / (float)steps;
     float tallness = fmaxf(maxY - minY, 1.f);
@@ -1797,7 +1803,7 @@ __device__ inline void eclipseMarchSlab(
 // Composite thin high cloud layers (L2 Altostratus & L3 Curl Cirrus)
 __device__ inline void eclipsePlanarLayer(
         int layer, float layerH, const SkyParams& s, float3 ro, float3 rd, float tMax,
-        float cloudDensity, float windSpeed,
+        float cloudDensity,
         float3 sunScat, float3 moonScat, float3 skyScat,
         float backP, float4 lobes, float backP2, float4 lobes2,
         float3 hazeCol, float3& outL, float& outT) {
@@ -1807,7 +1813,7 @@ __device__ inline void eclipsePlanarLayer(
     float t = (layerH - (ro.y + s.originY)) / rd.y;
     if (t <= 0.f || t > tMax) return;
     float3 pos = f3(ro.x + rd.x * t + s.originX, layerH, ro.z + rd.z * t + s.originZ);
-    float shape = ecCloudShape(layer, 1, pos, layerH, layerH + 5.f, s.atmo, cloudDensity, s.animTime * windSpeed);
+    float shape = ecCloudShape(layer, 1, pos, layerH, layerH + 5.f, s.atmo, cloudDensity, s.windTime);
     if (shape <= 1e-4f) return;
 
     float sunShadowMask = shape * 0.45f * (1.f - fabsf(s.sunDir.y) * 0.5f);
@@ -1824,7 +1830,7 @@ __device__ inline void eclipsePlanarLayer(
 
 __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
                                      float tMax, uint32_t& seed, float density,
-                                     float windSpeed, float towers, int quality,
+                                     float towers, int quality,
                                      float3& Lout, float& Tout) {
     Lout = f3(0.f, 0.f, 0.f);
     Tout = 1.f;
@@ -1867,11 +1873,11 @@ __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
     float  cT3 = 1.f, cT2 = 1.f;
     if (a.cloudL3Enabled)
         eclipsePlanarLayer(EC_CIRRUS, a.cloudL3Height, s, ro, rd, tMax,
-                           density, windSpeed, sunScat, moonScat, skyScat,
+                           density, sunScat, moonScat, skyScat,
                            backP, lobes, backP2, lobes2, hazeCol, cL3, cT3);
     if (a.cloudL2Enabled)
         eclipsePlanarLayer(EC_ALTOSTRATUS, a.cloudL2Height, s, ro, rd, tMax,
-                           density, windSpeed, sunScat, moonScat, skyScat,
+                           density, sunScat, moonScat, skyScat,
                            backP, lobes, backP2, lobes2, hazeCol, cL2, cT2);
 
     if (quality < 2) {
@@ -1894,19 +1900,19 @@ __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
     if (a.cloudL0Enabled)
         eclipseMarchSlab(EC_SMALL_CUMULUS, a.cloudL0Height,
                          a.cloudL0Height + a.cloudL0Tallness, 12,
-                         s, ro, rd, tMax, density, windSpeed, 0.f,
+                         s, ro, rd, tMax, density, 0.f,
                          sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
                          jitter, lightJ, hazeCol, cL0, cT0);
     if (a.cloudL1Enabled)
         eclipseMarchSlab(EC_LARGE_CUMULUS, a.cloudL1Height,
                          a.cloudL1Height + a.cloudL1Tallness, 12,
-                         s, ro, rd, tMax, density, windSpeed, 0.f,
+                         s, ro, rd, tMax, density, 0.f,
                          sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
                          jitter, lightJ, hazeCol, cL1, cT1);
     if (cbStr > 0.02f)
         eclipseMarchSlab(EC_CUMULONIMBUS, a.cloudL0Height,
                          a.cloudL0Height + 360.f, 18,
-                         s, ro, rd, tMax, density, windSpeed, cbStr,
+                         s, ro, rd, tMax, density, cbStr,
                          sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
                          jitter, lightJ, hazeCol, cCB, cTCB);
 
@@ -1935,32 +1941,32 @@ __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
 
 __device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
                              float tMax, uint32_t& seed, float density,
-                             float windSpeed, float towers,
+                             float towers,
                              float3& Lout, float& Tout, int quality = 2) {
     if (s.atmo.model == ATMO_CLASSIC) {
-        classicCloudSegment(s, ro, rd, tMax, seed, density, windSpeed, towers, Lout, Tout);
+        classicCloudSegment(s, ro, rd, tMax, seed, density, towers, Lout, Tout);
     } else {
-        eclipseCloudsSegment(s, ro, rd, tMax, seed, density, windSpeed, towers, quality, Lout, Tout);
+        eclipseCloudsSegment(s, ro, rd, tMax, seed, density, towers, quality, Lout, Tout);
     }
 }
 
 __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
                             float3 base, uint32_t& seed, float density,
-                            float windSpeed, float* transmittance=nullptr,
+                            float* transmittance=nullptr,
                             float towers=0.f, int quality = 2) {
     float3 L; float T;
     float cap = (s.atmo.model == ATMO_CLASSIC) ? 1200.f : 2600.f;
-    cloudSegment(s, ro, rd, cap, seed, density, windSpeed, towers, L, T, quality);
+    cloudSegment(s, ro, rd, cap, seed, density, towers, L, T, quality);
     if (transmittance) *transmittance = T;
     return base * T + L;
 }
 
 __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
-                             float3 base, float windSpeed) {
+                             float3 base) {
     if (s.atmo.model != ATMO_CLASSIC) {
         float3 L; float T;
         uint32_t tmpSeed = 1u;
-        eclipseCloudsSegment(s, ro, d, 2600.f, tmpSeed, 1.f, windSpeed, 0.f, 1, L, T);
+        eclipseCloudsSegment(s, ro, d, 2600.f, tmpSeed, 1.f, 0.f, 1, L, T);
         return base * T + L;
     }
     if (fabsf(d.y) < 0.015f) return base;
@@ -1970,7 +1976,7 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
     float dc = t * sqrtf(d.x * d.x + d.z * d.z);
     float warp = 1.f / (1.f + dc * 5e-4f);
     wp = f2(wp.x * warp, wp.y * warp);
-    float3 wind = cloudWind(s.animTime, windSpeed);
+    float3 wind = cloudWind(s.windTime);
     float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
     float2 warpN = f2(vnoise2(f2(pos.x * 0.04f + 9.1f, pos.y * 0.04f + 3.7f)) - 0.5f,
                       vnoise2(f2(pos.x * 0.04f + 71.9f, pos.y * 0.04f + 47.3f)) - 0.5f);
@@ -2034,7 +2040,7 @@ __device__ float4 cloudLookup(const WorldGPU& w,float3 d) {
 }
 
 __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
-                           int quality,float density,float windSpeed,const WorldGPU* world=nullptr,
+                           int quality,float density,const WorldGPU* world=nullptr,
                            float towers=0.f) {
     float3 col;
     if (world && world->skyMap && world->skyMapW > 0) {
@@ -2044,11 +2050,11 @@ __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
         col = skyGradient(s,d,&seed);
     }
     if (s.atmo.model == ATMO_CLASSIC) {
-        if(quality>=1)col=flatClouds(s,ro,d,col,windSpeed);
+        if(quality>=1)col=flatClouds(s,ro,d,col);
         if(quality>=2) {
             if(world && world->cloudMap && dot3(ro-world->cloudCenter,ro-world->cloudCenter)<64.f) {
                 float4 cached=cloudLookup(*world,d);col=col*cached.w+f3(cached.x,cached.y,cached.z);
-            } else col=volClouds(s,ro,d,col,seed,density,windSpeed,nullptr,towers,quality);
+            } else col=volClouds(s,ro,d,col,seed,density,nullptr,towers,quality);
         }
         return col;
     }
@@ -2057,7 +2063,7 @@ __device__ float3 skyColor(const SkyParams& s,float3 ro,float3 d,uint32_t& seed,
         float4 cached = cloudLookup(*world, d);
         col = col * cached.w + f3(cached.x, cached.y, cached.z);
     } else if (quality >= 1) {
-        col = volClouds(s, ro, d, col, seed, density, windSpeed, nullptr, towers, quality);
+        col = volClouds(s, ro, d, col, seed, density, nullptr, towers, quality);
     }
     return col;
 }
@@ -2274,7 +2280,7 @@ struct RenderOpts {
     int   gi;           // 0/1 indirect ambient light
     int   ao;           // 0/1 contact occlusion sampling
     int   cloudQuality; // 0/1/2 (CQ_*)
-    float cloudDensity, windSpeed;
+    float cloudDensity;
     float cloudTowers;  // cumulonimbus development 0..1 (weather)
     float fogDensity;   // aerial fog extinction (weather)
     int   underwater;   // 1 = the eye is below the water surface
@@ -2315,8 +2321,7 @@ __device__ inline void eclipseTodFogDensities(const SkyParams& s,
                                evening * a.fogEvening * 0.5f + night * a.fogNight * 0.4f) / norm;
 }
 
-__device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPos,
-                                                float windSpeed) {
+__device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPos) {
     const AtmoParams& a = s.atmo;
     float fogY = a.fogStartHeight + 3.f;
     float dy = fmaxf(absPos.y - fogY, 0.f);
@@ -2327,7 +2332,7 @@ __device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPo
     float cloudyFog = 0.f;
     if (a.sandStorm < 0.99f && a.snowStorm < 0.99f) {
         float3 sp = f3(absPos.x * 0.055f, absPos.y * 0.042f, absPos.z * 0.055f);
-        float shape = 1.f - vnoise3(sp + f3(s.animTime * windSpeed * 0.02f, 0.f, 0.f));
+        float shape = 1.f - vnoise3(sp + f3(s.windTime * 0.02f, 0.f, 0.f));
         float erosion = 1.f - vnoise3(sp * 3.5f);
         cloudyFog = fmaxf(clampf((shape - 0.55f) * 2.f, 0.f, 1.f) - erosion * 0.35f, 0.f) *
                     expf(-0.05f * fmaxf(absPos.y - (fogY + 18.f), 0.f));
@@ -2437,7 +2442,7 @@ __device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
         }
         float cloudSh = eclipseCloudShadow(
             sky, samplePos + f3(sky.originX, sky.originY, sky.originZ),
-            opts.cloudDensity, opts.windSpeed, opts.cloudTowers);
+            opts.cloudDensity, opts.cloudTowers);
 
         for (int i = 0; i < steps; ++i) {
             float u = ((float)i + jitter) / (float)steps;
@@ -2447,7 +2452,7 @@ __device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
             dPrev = dist;
 
             float3 absP = ray.o + ray.d * dist + f3(sky.originX, sky.originY, sky.originZ);
-            float dens = eclipseFogVolumeDensity(sky, absP, opts.windSpeed) + opts.fogDensity;
+            float dens = eclipseFogVolumeDensity(sky, absP) + opts.fogDensity;
             float alt = fmaxf(0.f, absP.y);
             dens *= expf(-alt * (1.f / 260.f));
             if (dens <= 1e-6f) continue;
@@ -2568,7 +2573,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
         if (b == maxB) {
-            float3 tail = skyColor(sky, ray.o, ray.d, seed, 0, 1.f, 1.f);
+            float3 tail = skyColor(sky, ray.o, ray.d, seed, 0, 1.f);
             if (inWater) {
                 // the same budget rule the miss branch uses below: a diffuse
                 // bounce's ray budget is nearTraceDist, so the assumed water
@@ -2593,7 +2598,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                          ? ((b == 0 && w.cloudMap) ? 2 : 0)
                          : ((b <= 1) ? opts.cloudQuality : 0);
             float3 env = skyColor(sky, ray.o, ray.d, seed, cq,
-                                  opts.cloudDensity, opts.windSpeed,&w,
+                                  opts.cloudDensity,&w,
                                   opts.cloudTowers);
             if (inWater) {
                 // escaped while still submerged: the water column cuts off
@@ -2619,7 +2624,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             hit.t > 1.f) {
             preCloudDone = true;
             cloudSegment(sky, ray.o, ray.d, hit.t, seed, opts.cloudDensity,
-                         opts.windSpeed, opts.cloudTowers, preCloud,
+                         opts.cloudTowers, preCloud,
                          preCloudT, opts.cloudQuality);
         }
         uint8_t m = hit.mat;
@@ -2802,7 +2807,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         if (ndl > 0.f && sky.sunI > 0.01f) {
             float cSh = (sky.atmo.model == ATMO_ECLIPSE && opts.cloudQuality >= 1)
                 ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
-                                     opts.cloudDensity, opts.windSpeed, opts.cloudTowers)
+                                     opts.cloudDensity, opts.cloudTowers)
                 : 1.f;
             if (!opts.shadows) {
                 // no shadow rays: unoccluded sun light everywhere
@@ -2873,7 +2878,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             if (mndl > 0.f) {
                 float mcSh = (opts.cloudQuality >= 1)
                     ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
-                                         opts.cloudDensity, opts.windSpeed, opts.cloudTowers)
+                                         opts.cloudDensity, opts.cloudTowers)
                     : 1.f;
                 bool moonLit = true;
                 if (opts.shadows) {
@@ -3087,7 +3092,6 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.ao           = cam.ao;
     opts.cloudQuality = cam.cloudQuality;
     opts.cloudDensity = cam.cloudDensity;
-    opts.windSpeed    = cam.windSpeed;
     opts.cloudTowers  = cam.cloudTowers;
     opts.fogDensity   = cam.fogDensity;
     opts.underwater   = cam.underwater;

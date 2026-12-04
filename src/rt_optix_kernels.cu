@@ -52,6 +52,7 @@ extern "C" __global__ void __raygen__renderFrame() {
     SkyParams sky=makeSky(params.cam.dayTime,params.cam.atmo,params.cam.overcast,
                           params.cam.pos.y+params.cam.originY);
     sky.animTime=params.cam.animTime;
+    sky.windTime=params.cam.windTime;
     sky.originX=params.cam.originX;
     sky.originY=params.cam.originY;
     sky.originZ=params.cam.originZ;
