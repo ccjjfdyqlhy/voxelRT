@@ -3,6 +3,24 @@
 A voxel sandbox engine built on a CUDA path tracer, with an **infinite**,
 procedurally generated world and arbitrary-precision coordinates.
 
+<p align="center">
+  <img src="docs/images/hero.png" alt="A quartz arch bridge running from a sandy bank out over a path-traced lake, with grass, dunes and distant ridges under a blue sky" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/images/sunset.png" alt="Dusk, close to the water: the bridge and its lamp posts reflected in the surface, a shallow sand bar glowing through the translucent water" width="230">
+  <img src="docs/images/causeway.png" alt="Looking straight down the axis of the arch, the bridge reflected in the still lake" width="230">
+  <img src="docs/images/aerial.png" alt="Aerial view: the bridge crosses the lake between a grassy shore and the sand bars, all of it procedurally generated" width="230">
+  <img src="docs/images/optix.png" alt="The same camera position as the hero shot, rendered with the OptiX hardware ray-tracing backend" width="230">
+</p>
+
+<p align="center">
+  <sub>Rendered by the engine itself — every frame above is a path-traced image
+  produced by <code>voxelshot</code>, the headless renderer, from a save file.
+  Rebuild the scene with <code>tools/showcase_build.py</code> and re-render it
+  with <a href="tools/shoot.sh">tools/shoot.sh</a>.</sub>
+</p>
+
 ## Features
 
 - **GPU path tracing** (CUDA) with temporal accumulation for progressive
@@ -34,7 +52,7 @@ procedurally generated world and arbitrary-precision coordinates.
   caves, tiny standalone blocks and plants may be simplified or omitted.
   Analytic spheres outside the fine window are not yet represented by LOD;
   collision and picking still use exact near-world data. Configure LOD start/radius
-  under OPTIONS → GRAPHICS; set the far radius to 0 to disable it.
+  under OPTIONS → RENDER; set the far radius to 0 to disable it.
 - **Earth-like biome system**: temperature and humidity fields drive a
   Whittaker-style classification - polar ice, tundra, taiga, temperate
   grassland / forest / rainforest, desert, savanna, tropical seasonal forest
@@ -108,10 +126,14 @@ procedurally generated world and arbitrary-precision coordinates.
   leaving the surface throws a splash of droplets, and the whole image is
   attenuated and tinted when the eye goes under.
 - **Flowing water**: water the player places is a *source* and feeds a
-  bounded cellular-automaton fluid simulation that runs at a fixed tick rate
-  with a per-tick budget, so a big spill settles over a few ticks instead of
-  stalling the frame. The sea and the lakes are scenery: they are not
-  sources and never drain. Sources are journalled with the save, the flow
+  bounded small-block particle fluid that runs at 120 Hz with a per-tick
+  particle budget, so a big spill settles instead of stalling the frame.
+  A placed water or sand block breaks into 8^3 small particles. The particles
+  are the authoritative state and are voxelized back for rendering and saving;
+  water spreads into a layer and evaporates in clear weather, sand keeps a
+  pile with an angle of repose. The sea and the lakes are scenery:
+  they are not sources and never drain. Sources are journalled with the save,
+  the flow
   they produce is derived (and carried by the chunk snapshots), so a reload
   brings the whole thing back.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
@@ -251,27 +273,40 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 
 ## Frame rate, resolution and render engine
 
-The **GRAPHICS** tab is ordered "what you see first": the internal resolution,
-then the render view, then the world view, and finally the frame pacing and
-the engine that needs a restart. Every row is saved instantly.
+The **RENDER** tab groups everything that changes the render pipeline,
+ordered from the largest change to the smallest:
 
-| # | Row | What it does |
-|---|-----|--------------|
-| 0 | **RESOLUTION MULT** | Manual internal resolution (50%..100% of the window). Only adjustable while **ADAPTIVE RES** is off |
-| 1 | **ADAPTIVE RES** | ON/OFF: the controller owns the resolution (default ON) |
-| 2 | **RENDER SCALE** | Ceiling of the adaptive resolution (35%..150%); shows `AUTO` while ADAPTIVE RES is on |
-| 3 | **FOV** | Camera field of view |
-| 4 | **BRIGHTNESS** | Exposure |
-| 5 | **CONTRAST** | Shadow strength |
-| 6 | **RENDER DISTANCE** | Near render window (chunks) |
-| 7 | **LOD START** | Full-detail radius before 2/4-block LOD |
-| 8 | **FAR LOD RADIUS** | Coarse distant proxy radius, up to 1024 chunks (0 disables) |
-| 9 | **TIME SPEED** | Day/night cycle (0 pauses time, which enables the freeze) |
-| 10 | **RENDER ENGINE** | `CUDA DDA` (default) / `OPTIX`, applies on the next start |
-| 11 | **MAX FPS** | `UNLIMITED` (default) or 300 down to 24 |
-| 12 | **VSYNC** | Locks to the display refresh (off by default) |
+- **TRACE MODE** - `CLEAN` (one deterministic sample per frame, no temporal
+  history) or `RANDOM` (path-traced accumulation).
+- **QUALITY PRESET** - samples / denoiser / temporal scheme.
+- **Resolution** - RENDER SCALE, ADAPTIVE RES, RESOLUTION MULT.
+- **Ray budget** - TRACE DIST, SAMPLES, BOUNCES.
+- **Lighting** - SHADOWS, GI, AO, LIGHT CACHE.
+- **Post** - DENOISER, strength/radius, TEMPORAL, REPROJECT, BURST, FREEZE,
+  MAX ACCUM, RNG SEED.
+- **SKY & CLOUDS** - atmosphere model and scattering, cloud quality, cache
+  and the four cloud layers.
+- **SUN, MOON, STARS** - blackbody temperatures, moon orbit, star mode,
+  aurora.
+- **FOG & RAINBOW** - volumetric fog, aerial haze, time-of-day fog, rainbow.
+- **WORLD & GEOMETRY** - RENDER DISTANCE, LOD, LOD START, FAR LOD RADIUS,
+  SUBDIV POOL.
+- **OUTPUT & PACING** - TONEMAP, FOV, BRIGHTNESS, CONTRAST, TIME SPEED,
+  MAX FPS, VSYNC, RENDER ENGINE.
+
+The other tabs are **INTERFACE** (crosshair, voxel outline, placement
+preview), **HARDWARE** (GPU strategy and the live hardware monitor),
+**CONTROLS** (key bindings) and **LEGAL**.
+
+**INTERFACE** also chooses the main-menu background: **HOME BACKGROUND** is
+the ray-traced sandbox or a slideshow. The slideshow scans
+`config/slideshow` next to the executable for PNG files, so you can drop your
+own images there and press **RESCAN** to pick them up. **SLIDE SECONDS** sets
+the dwell time, **SLIDE ORDER** chooses sequential or random playback, and
+every change is a 0.5 s fade through black.
 
 Click the left half of a cycling box to step down, the right half to step up.
+Every row is saved instantly.
 
 The third backend, RT3 (cell GAS → cluster IAS → TLAS), left the options UI
 — it crashed for players and OptiX covers the hardware path. It stays
@@ -313,6 +348,23 @@ When ADAPTIVE RES is turned off the internal resolution is exactly
 **RESOLUTION MULT**, so switching the mode back and forth restores the
 hand-picked value instead of inheriting the last scale the controller chose.
 
+### Clean frames
+
+`clean` (or `clean_mode 1` in `config.cfg`) switches the renderer to a
+deterministic frame: one sample per pixel, no temporal history and no
+stochastic shading. Diffuse GI comes from the irradiance probes, refraction
+and frost use stable choices, clouds sample the cached sky, and a small FXAA
+pass softens the edges. The image is complete on the frame it is drawn, and
+two renders of the same view are byte-identical.
+
+The probes are warmed by the loading screen; after a significant daylight
+change they fall back to the analytic sun plus sky ambient until the view is
+reloaded. The clear sky is baked into a 512x256 directional LUT in eight
+bands per frame while the sun moves. Clean mode also keeps the fine-ray
+budget at 160 blocks; the far LOD covers beyond it.
+
+`clean off` returns to the path-traced temporal mode.
+
 The **LEGAL** tab lists the licenses of everything bundled or linked (GMP,
 LanaPixel, NVIDIA OptiX/CUDA); the same text is in `THIRD_PARTY_NOTICES.md`.
 
@@ -331,7 +383,7 @@ is drawn from concentric bands of cells that get coarser with the distance:
 | chunk band | 8 blocks (one cell per chunk) | up to 256 chunks |
 | coarse shell | 16 blocks, doubled as the radius grows | out to **FAR LOD RADIUS** |
 
-Set **LOD START** and **FAR LOD RADIUS** under OPTIONS → GRAPHICS; a zero far
+Set **LOD START** and **FAR LOD RADIUS** under OPTIONS → RENDER; a zero far
 radius disables both. The far radius now goes up to **1024 chunks**; each
 band only stores the Y rows that carry something (the air above the terrain
 is not stored at all), and the coarse shell keeps its cell count at 512 per
@@ -369,7 +421,7 @@ unsupported hardware or when `VOXELRT_NO_INTEROP=1`.
 
 ## Controls
 
-Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
+Defaults, rebindable in `ESC → OPTIONS → CONTROLS`.
 
 | Key | Action |
 | --- | --- |
@@ -438,6 +490,29 @@ Defaults, rebindable in `ESC → OPTIONS → KEYBIND`.
 - `config.cfg` — graphics / renderer / infra options and key bindings,
   written on every change.
 
+## Screenshots
+
+Every image above is rendered by the engine itself. The scene is authored
+with the same save-format tooling that `v2sl` exposes to agents, then
+rendered headlessly:
+
+```bash
+cmake --build build --target voxelshot -j$(nproc)
+
+# 1. author the scene: a quartz arch bridge, a sand bar and lamp posts,
+#    written straight into a copy of a save as journal records
+python3 tools/showcase_build.py --saves /path/to/saves --scene showcase
+
+# 2. render the camera list
+bash tools/shoot.sh
+```
+
+`showcase_build.py` writes through the save journal — the same format the game
+writes — so the scene can also be opened and walked around in the game itself.
+The camera list in `shoot.sh` is plain text:
+`name|pos x y z|target x y z|daytime|backend`, and `W`/`H`/`SPP`/`FRAMES`
+control the output.
+
 ## Project layout
 
 ```
@@ -454,20 +529,28 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   test_optimizations.cpp  GPU regression suite
   world.cpp          infinite chunked world + picking + savegame interface
   terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
-  physics.cpp        AABB player physics (large + small blocks + spheres,
-                     plus momentum exchange with the rigid bodies)
-  particles.cpp      break-debris particles (voxel collision, GL overlay)
+  physics/           the unified particle physics: one fixed-step clock and one
+                     impulse solver for every dynamic entity
+  physics/player.cpp capsule player body (large + small blocks + spheres,
+                     momentum exchange with the rigid bodies and the fluid)
+  physics/debris.cpp break-debris particles (voxel collision, GL overlay)
+  physics/physics_world.cpp  fixed-step world, debris particle solver,
+                     fluid particle view and buoyancy/drag coupling
+  physics/solver.cpp shared equal/opposite impulse contact solver + ledger
+  physics/rigid.cpp  voxel rigid bodies: impulse dynamics at the contact
+                     point, sleep + bake back into the save
+  physics/fluid.cpp  the small-block particle fluid (water pressure, sand
+                     falling cells, evaporation, voxelization)
   water.h            the shared wave field + water optics constants
                      (one field for the renderer AND the physics)
-  fluid.cpp          the fluid simulation (sources, levels, bounded tick)
   test_water.cpp     headless water tests (waves, buoyancy, swimming, fluid)
   tools.cpp          the three edit tools: single, brush, define/hand
                      (the define transforms mirror the v2sl ops)
-  entities.cpp       voxel rigid bodies: impulse dynamics at the contact
-                     point, sleep + bake back into the save
   weather.cpp        biome-driven weather state machine (clouds, fog,
                      overcast, precipitation), eased over ~10 s
   test_entities.cpp  headless rigid-body tests (entitytest)
+  physics/test_particle_physics.cpp  headless solver/particle tests
+                     (particletest)
   ui_engine.h/.cpp   the shared UI engine: animation kernel, drawing
                      primitives, screen manager, input dispatch
   ui_game.cpp        hotbar, the Alt inventory column, the item catalog
@@ -489,6 +572,8 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   test_render.cpp    offline render test (PPM output, no X11)
 tools/build.sh       reproducible CUDA build (sm_75 default)
 tools/v2sl/     agent access to the saves: CLI + MCP server, no build needed
+  showcase_build.py  authors the screenshot scene straight into a save (journal)
+tools/shoot.sh   renders the screenshot camera list with the headless renderer
   v2sl.sh       launcher for the CLI (JSON output; also an MCP server)
   selftest.py        cross-checks the reader against verify_format.cpp
 src/voxelshot.cpp    offline renderer for a save scene (drives `v2sl render`)
@@ -552,5 +637,8 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
 Implementation notes and reproducible measurements: [`docs/render-optimization.md`](docs/render-optimization.md).
 The water model (optics, swimming, the fluid simulation) and its measurements:
 [`docs/water.md`](docs/water.md).
+The unified particle physics (water/sand small particles, rigid bodies, debris,
+120 Hz clock) and how to test it in game:
+[`docs/particle-physics.md`](docs/particle-physics.md).
 
 Next-stage engine plan (RT Core grid ray tracing, VoxelRT3): [`docs/rt-core-engine-plan.md`](docs/rt-core-engine-plan.md).

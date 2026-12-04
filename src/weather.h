@@ -5,7 +5,7 @@
 // value the renderer consumes is blended, so a storm rolling in darkens the
 // sky and stacks cumulonimbus towers over ~10 seconds instead of popping.
 
-#include "renderer.h"
+#include "core_types.h"
 
 enum WeatherId {
     W_CLEAR = 0,   // scattered fair-weather cumulus

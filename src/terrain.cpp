@@ -193,7 +193,7 @@ Shape terrainShape(int64_t bx, int64_t bz) {
 // Natural terrain height (first empty Y above the surface, like the old
 // generator). Flat zone returns 1 (ground occupies Y=0). Blends the shape
 // out around the flat spawn zone.
-float terrainHeight(int64_t bx, int64_t bz) {
+[[maybe_unused]] float terrainHeight(int64_t bx, int64_t bz) {
     float flat = flatMask(bx, bz);
     if (flat >= 1.f) return 1.f;
     return 1.f + (terrainShape(bx, bz).h - 1.f) * (1.f - flat);
@@ -314,17 +314,17 @@ NatMats natMats() {
 // slope = max height difference to the four neighbour columns (from the
 // chunk's cached height ring), strat = 3D strata noise in [0,1].
 uint8_t columnBlock(const Climate& c, float h, float river, int depth,
-                    float slope, float strat, int64_t ax, int64_t ay,
+                    float slope, float strat, int64_t ax, int64_t /*ay*/,
                     int64_t az) {
     const NatMats M = natMats();
 
     // riverbeds: gravel, with sand banks where the channel is shallow
     if (river > 0.5f && depth <= 2)
-        return hashf2(ax * 3 + 5, az * 3 + 9) < 0.5f ? M.gravel : MAT_SAND;
+        return hashf2(ax * 3 + 5, az * 3 + 9) < 0.5f ? M.gravel : (uint8_t)MAT_SAND;
 
     switch (c.biome) {
         case BIOME_DESERT:
-            if (depth <= 3) return slope > 1.1f ? M.sandstone : MAT_SAND;
+            if (depth <= 3) return slope > 1.1f ? M.sandstone : (uint8_t)MAT_SAND;
             if (depth <= 8) return M.sandstone;
             break;
         case BIOME_BEACH:
@@ -333,7 +333,7 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
                 // lowland meets the water, plain sand otherwise
                 if (h < SEA_LEVEL - 4)
                     return strat > 0.62f ? M.clay :
-                           (strat < 0.34f ? M.gravel : MAT_SAND);
+                           (strat < 0.34f ? M.gravel : (uint8_t)MAT_SAND);
                 if (h <= SEA_LEVEL && c.hum > 0.52f && strat > 0.55f)
                     return M.mud;
                 return MAT_SAND;
@@ -345,18 +345,18 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
             if (depth <= 5) return strat > 0.70f ? M.ice : M.permafrost;
             break;
         case BIOME_TUNDRA:
-            if (depth == 0) return c.temp < 0.28f ? MAT_SNOW : M.permafrost;
+            if (depth == 0) return c.temp < 0.28f ? (uint8_t)MAT_SNOW : M.permafrost;
             if (depth <= 4) return M.permafrost;
             break;
         case BIOME_TAIGA:
-            if (depth == 0) return strat > 0.80f ? M.permafrost : MAT_GRASS;
+            if (depth == 0) return strat > 0.80f ? M.permafrost : (uint8_t)MAT_GRASS;
             if (depth <= 3) return MAT_DIRT;
             break;
         case BIOME_MOUNTAIN:
             if (depth == 0) {
                 // scree: gravel on the steep faces, granite spines on top
                 if (slope > 1.1f)
-                    return strat > 0.55f ? M.gravel : MAT_STONE;
+                    return strat > 0.55f ? M.gravel : (uint8_t)MAT_STONE;
                 if (h > 68.f && strat > 0.45f) return M.granite;
                 return MAT_STONE;
             }
@@ -372,15 +372,15 @@ uint8_t columnBlock(const Climate& c, float h, float river, int depth,
             if (depth <= 5) return h > 100.f ? M.basalt : M.granite;
             break;
         case BIOME_TEMPERATE_RAINFOREST:
-            if (depth == 0) return strat > 0.42f ? M.moss : MAT_GRASS;
+            if (depth == 0) return strat > 0.42f ? M.moss : (uint8_t)MAT_GRASS;
             if (depth <= 3) return MAT_DIRT;
             break;
         case BIOME_TROPICAL_RAINFOREST:
             if (depth == 0) {
                 if (strat > 0.70f) return M.mud;
-                return strat > 0.40f ? M.moss : MAT_GRASS;
+                return strat > 0.40f ? M.moss : (uint8_t)MAT_GRASS;
             }
-            if (depth <= 3) return strat > 0.75f ? M.clay : MAT_DIRT;
+            if (depth <= 3) return strat > 0.75f ? M.clay : (uint8_t)MAT_DIRT;
             break;
         default: // grassland / forest / savanna / tropical seasonal
             if (depth == 0) {
@@ -473,8 +473,10 @@ void plantTuft(Chunk& ch, int slx, int sly, int slz, int64_t ax, int64_t az) {
             g[((size_t)z * SUB_SCALE + (sly & 7) + i) * SUB_SCALE + x] = MAT_PLANT;
             x += (int)((h >> (6 + i * 2)) & 3) - 1;
             z += (int)((h >> (8 + i * 2)) & 3) - 1;
-            if (x < 1) x = 1; if (x > 6) x = 6;
-            if (z < 1) z = 1; if (z > 6) z = 6;
+            if (x < 1) x = 1;
+            if (x > 6) x = 6;
+            if (z < 1) z = 1;
+            if (z > 6) z = 6;
         }
         // a wider tip so the blade ends read as a leaf and not a stick
         g[((size_t)z * SUB_SCALE + (sly & 7) + len) * SUB_SCALE + x] = MAT_PLANT;
@@ -650,7 +652,7 @@ void writeLeafClump(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
 void stampTree(Chunk& ch, int64_t c0x, int64_t c0y, int64_t c0z,
                int64_t ax, int64_t ay, int64_t az, const TreePlan& t) {
     const NatMats M = natMats();
-    TreeStamp st{&ch, c0x, c0y, c0z};
+    TreeStamp st{&ch, c0x, c0y, c0z, 0, {}};
     const uint64_t s = t.seed;
 
     switch (t.species) {
@@ -919,7 +921,7 @@ SkyCol skyProfile(int64_t bx, int64_t bz) {
 
 // material of one sky cell: depth counts from the band's top surface,
 // under from its bottom; strat is the 3D strata noise
-uint8_t skyBlock(const SkyCol& sc, int band, float slabTop, int depth,
+uint8_t skyBlock(const SkyCol& /*sc*/, int band, float slabTop, int depth,
                  int under, float slope, float strat) {
     const NatMats M = natMats();
     // the mountain slab reports depth from its own surface
@@ -927,14 +929,14 @@ uint8_t skyBlock(const SkyCol& sc, int band, float slabTop, int depth,
         float alt = slabTop + depth; // height above the slab
         if (depth <= 0 && alt > 150.f) return MAT_SNOW;   // the snow caps
         if (depth == 0) return alt > 110.f ? MAT_STONE : MAT_GRASS;
-        if (depth <= 2 && alt > 110.f) return slope > 1.2f ? M.gravel : MAT_STONE;
+        if (depth <= 2 && alt > 110.f) return slope > 1.2f ? M.gravel : (uint8_t)MAT_STONE;
         if (depth <= 3) return MAT_DIRT;
     } else {
-        if (depth == 0) return strat > 0.78f ? M.moss : MAT_GRASS;
-        if (depth <= 3) return strat > 0.85f ? M.clay : MAT_DIRT;
+        if (depth == 0) return strat > 0.78f ? M.moss : (uint8_t)MAT_GRASS;
+        if (depth <= 3) return strat > 0.85f ? M.clay : (uint8_t)MAT_DIRT;
     }
     // the underside drips away: the first layers under the core are bare rock
-    if (under < 3) return strat > 0.55f ? M.gravel : MAT_STONE;
+    if (under < 3) return strat > 0.55f ? M.gravel : (uint8_t)MAT_STONE;
     if (depth > 16) return strat > 0.60f ? M.basalt : M.granite;
     if (depth > 5) {
         if (strat > 0.64f) return M.granite;
@@ -1174,7 +1176,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                     if (ch.cells[idx] != MAT_EMPTY) continue;
                     bool ice = freeze &&
                                (colDepth <= 3 || ay >= waterTop - 1);
-                    ch.cells[idx] = ice ? natMats().ice : MAT_WATER;
+                    ch.cells[idx] = ice ? natMats().ice : (uint8_t)MAT_WATER;
                 }
             }
 
@@ -1186,7 +1188,7 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
                 hashf2(ax * 5 + 11, az * 5 + 3) < 0.015f) {
                 int li = (lz * CHUNK + (topAir - c0y)) * CHUNK + lx;
                 float strat = hashf2(ax * 7 + 1, az * 11 + 4);
-                ch.cells[li] = strat < 0.45f ? MAT_STONE
+                ch.cells[li] = strat < 0.45f ? (uint8_t)MAT_STONE
                              : strat < 0.75f ? natMats().granite
                                              : natMats().gravel;
             }
@@ -1219,7 +1221,6 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     // anchors in a margin around itself and stamps only the blocks that
     // land inside it. Trees root up to MAX_TREE_H below the chunk's top and
     // can reach into it from the neighbouring chunks.
-    constexpr int MAX_TREE_H = 11;
     for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
         for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz) {
             int64_t ax = c0x + lx, az = c0z + lz;

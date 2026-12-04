@@ -113,6 +113,8 @@ int main(int argc, char** argv) {
         else if (!strcmp(key, "--csv")) csv = v;
         else { fprintf(stderr, "unknown option %s\n", key); return 2; }
     }
+    (void)frames; // parsed for CLI compatibility, not used by the spike
+
 
     int deviceCount = 0;
     if (cudaGetDeviceCount(&deviceCount) != cudaSuccess || deviceCount < 1) {

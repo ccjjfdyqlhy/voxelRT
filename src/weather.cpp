@@ -34,7 +34,6 @@ const BiomeWeather& biomeWeights(int biome) {
     static const BiomeWeather polar       = {{0.25f,0.20f,0.15f,0.f,0.f,0.30f,0.10f}};
     static const BiomeWeather taiga       = {{0.28f,0.22f,0.15f,0.15f,0.f,0.18f,0.02f}};
     static const BiomeWeather mountain    = {{0.35f,0.28f,0.12f,0.05f,0.02f,0.10f,0.08f}};
-    static const BiomeWeather fallback    = {{0.40f,0.25f,0.12f,0.10f,0.05f,0.03f,0.05f}};
     switch (biome) {
         case BIOME_DESERT:            return desert;
         case BIOME_SAVANNA:           return savanna;

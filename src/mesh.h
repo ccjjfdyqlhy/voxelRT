@@ -11,7 +11,7 @@
 // sub-grids; UVs retain their original per-block repeat frequency. Chunk LOD
 // meshes use the same conservative 2/4-unit representatives as CUDA.
 
-#include "renderer.h"
+#include "core_types.h"
 #include <cstdint>
 #include <vector>
 

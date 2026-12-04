@@ -101,6 +101,10 @@ struct Config {
     float previewThickness;    // preview wire border width (px)
     float previewBrightness;   // 0..1 preview colour scale
     float previewOpacity;      // 0..1 preview fill alpha
+    // ---- Menu background (Interface tab)
+    int   menuMode;           // 0 = ray-traced sandbox, 1 = image slideshow
+    float slideshowSeconds;   // seconds per slideshow image
+    int   slideshowRandom;    // 0 = sequential, 1 = random order
     // ---- Renderer (path-tracing pipeline)
     int   renderPreset;     // RenderPreset
     int   renderSamples;    // paths per pixel per frame
@@ -122,6 +126,74 @@ struct Config {
     int   renderDenoise;    // 0/1 ATrous edge-aware denoiser
     int   renderBurst;      // burst samples before EMA (TEMP_FAST); 0 = off
     int   renderFreeze;     // 0/1 freeze frame when converged (TEMP_FAST)
+    int   cleanMode;        // 0/1 Plan B: deterministic 1-spp frames
+    // ---- Atmosphere (Eclipse port, Atmosphere tab)
+    int   atmoModel;             // 0 = Classic, 1 = Eclipse (default)
+    float atmoSkyBrightness;     // 0.2..4.0
+    float atmoRayleighR;         // 0.0..12.0 (default 5.8)
+    float atmoRayleighG;         // 0.0..12.0 (default 1.35)
+    float atmoRayleighB;         // 0.0..12.0 (default 3.31)
+    float atmoMieR;              // 0.0..12.0 (default 3.0)
+    float atmoMieG;              // 0.0..12.0 (default 3.0)
+    float atmoMieB;              // 0.0..12.0 (default 3.0)
+    float atmoMieGPhase;         // 0.0..0.98 (default 0.80)
+    int   atmoSkyGround;         // 0/1 darken ground hemisphere
+    int   atmoSkySteps;          // 4..24 integration steps
+    float atmoSunTemp;           // 1500..12000 K (default 6300)
+    float atmoSunSize;           // 0.2..5.0 (default 1.0)
+    float atmoMoonTemp;          // 2000..15000 K (default 8000)
+    float atmoMoonSize;          // 0.2..5.0 (default 1.0)
+    int   atmoCustomMoon;        // 0/1 tilted independent moon orbit + eclipse
+    float atmoMoonTilt;          // -45..45 deg (default 14)
+    float atmoMoonLat;           // -89..89 deg (default 40)
+    float atmoMoonOffset;        // 0..1 cycle offset (default 0.042)
+    int   atmoRealMoon;          // 0/1 craters + lunar phases
+    int   atmoStarMode;          // 0 Off / 1 Classic / 2 Blackbody Starbox
+    float atmoStarsAmount;       // 0.2..3.0
+    float atmoStarsBrightness;   // 0.0..5.0
+    int   atmoAuroraMode;        // 0 Off / 1 Cold Biomes / 2 Always
+    float atmoAuroraBrightness;  // 0.0..5.0
+    float atmoAuroraR;           // -3.0..5.0
+    float atmoAuroraG;           // -3.0..5.0
+    float atmoAuroraB;           // -3.0..5.0
+    int   atmoAuroraMoonFade;    // 0/1
+    int   atmoAuroraSamples;     // 6..24
+    int   atmoCloudPhase;        // 0 HG / 1 CS / 2 HG-Draine
+    float atmoCloudShadows;      // 0.0..1.0
+    int   atmoCloudL0;           // 0/1 small cumulus
+    float atmoCloudL0Cov;        // 0.0..2.0
+    float atmoCloudL0Height;     // 80..500
+    float atmoCloudL0Tall;       // 10..200
+    float atmoCloudL0Scale;      // 0.2..3.0
+    int   atmoCloudL1;           // 0/1 large cumulus
+    float atmoCloudL1Cov;        // 0.0..2.0
+    float atmoCloudL1Height;     // 120..800
+    float atmoCloudL1Tall;       // 20..300
+    int   atmoCloudL2;           // 0/1 altostratus
+    float atmoCloudL2Cov;        // 0.0..2.0
+    float atmoCloudL2Height;     // 200..1200
+    int   atmoCloudL3;           // 0/1 cirrus
+    float atmoCloudL3Cov;        // 0.0..1.0
+    float atmoCloudL3Height;     // 300..2000
+    int   atmoCumulonimbus;      // 0 Off / 1 Weather / 2 Always
+    int   atmoLightning;         // 0/1 internal cloud lightning
+    float atmoLightningBright;   // 0.0..3.0
+    int   atmoVlFog;             // 0/1 volumetric fog & light shafts
+    float atmoHaze;              // 0.0..5.0 atmospheric haze
+    int   atmoTodFog;            // 0/1 time-of-day fog
+    float atmoTodFogMult;        // 0.0..5.0
+    float atmoFogHeight;         // -64..200
+    float atmoFogMorning;        // 0.0..1.0
+    float atmoFogNoon;           // 0.0..1.0
+    float atmoFogEvening;        // 0.0..1.0
+    float atmoFogNight;          // 0.0..1.0
+    float atmoFogRain;           // 0.0..1.0
+    float atmoFogMieR;           // 0.0..12.0
+    float atmoFogMieG;           // 0.0..12.0
+    float atmoFogMieB;           // 0.0..12.0
+    int   atmoRainbowMode;       // 0 Off / 1 After Rain / 2 Always
+    float atmoRainbowBright;     // 0.0..3.0
+    float atmoRainbowDist;       // 50..1000
     // ---- Infra (hardware / multi-GPU strategy)
     int   gpuMode;          // 0 = single GPU0, 1 = single GPU1, 2 = dual split
     float gpuSplit;         // dual: fraction of frame rows rendered by GPU0
@@ -173,6 +245,7 @@ extern Config g_cfg;
 
 void config_load();    // load config.cfg (defaults when missing)
 void config_save();    // rewrite config.cfg with current values
+void config_set_path(const char* path); // tests: use an alternate file
 const char* actionName(int a);
 
 // apply a preset's values to the render options (also sets renderPreset)
@@ -181,3 +254,11 @@ const char* renderPresetName(int p);
 const char* renderTemporalName(int t);
 const char* cloudQualityName(int q);
 const char* tonemapCurveName(int t);
+void atmoResetDefaults();
+const char* atmoModelName(int m);
+const char* starModeName(int m);
+const char* auroraModeName(int m);
+const char* cloudPhaseName(int m);
+const char* cumulonimbusModeName(int m);
+const char* rainbowModeName(int m);
+

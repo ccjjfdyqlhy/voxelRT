@@ -51,7 +51,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <system_error>
 
+#include "platform.h"     // platLocalTime, platMkdir (Windows port groundwork)
 #include "renderer.h"
 #include "materials.h"
 #include "water.h"
@@ -59,6 +62,7 @@
 #include "rt3/rt3_backend.h"
 #include "world.h"
 #include "physics.h"
+#include "physics/physics_world.h"
 #include "ui.h"
 #include "ui_engine.h"      // g_gameUiHidden (F1 hides the game hotbar)
 #include "tools.h"
@@ -67,11 +71,14 @@
 #include "title_intro.h"   // startup title sequence clock
 #include "splash.h"         // studio card while the device initialises
 #include "config.h"
+#include "adaptive.h"
+#include "app_state.h"
 #include "savegame.h"
 #include "particles.h"
 #include "fluid.h"
 #include "textures.h"
 #include "console.h"        // in-game command console (T or /)
+#include "slideshow.h"      // main-menu slideshow background
 #include "mapui.h"          // minimap + fullscreen map (Enter)
 
 namespace {
@@ -92,8 +99,6 @@ bool       g_fullscreen = false;     // F11: EWMH fullscreen is currently on
 bool       g_windowResized = false;  // ConfigureNotify: retarget the tracer
 std::array<bool, 65536> g_keys{};
 
-enum AppState { APP_MENU = 0, APP_GAME };
-AppState g_app = APP_MENU;
 
 World  g_world;
 World  g_menuWorld;      // static demo background behind the main menu
@@ -104,11 +109,16 @@ int    g_appliedBackend = 0;   // renderer backend actually in use
 int    g_appliedVsync = -1;    // swap interval we last pushed to GLX
 float  g_appliedGpuSplit = 0.5f;
 double g_menuDayTime = 210.0;
+double g_animTime = 210.0;   // continuous animation clock; not reset at midnight
+double g_windTime = 210.0;   // cloud drift clock: the INTEGRAL of the wind speed
 unsigned g_menuAccum = 1;
 Player g_player;
 ParticleSystem g_particles;
 // The water the player places flows: see fluid.h.
 FluidSim g_fluid;
+// One fixed-step clock and one contact solver for the player, the rigid
+// bodies, the debris and the fluid (src/physics/physics_world.h).
+phys::PhysicsWorld g_physics;
 
 unsigned g_accumFrame = 1;
 unsigned g_accumSamples = 0; // effective path samples since last camera reset
@@ -119,12 +129,6 @@ bool     g_forceRender = false; // the buffers were just re-allocated (a
                                 // (black) buffer would never be filled
 bool     g_needReset  = true;
 float    g_appliedScale = -1.f;
-float    g_adaptiveScale = 1.f; // extra multiplier from adaptive resolution
-// adaptive controller state (see stepAdaptiveResolution())
-int   g_adaptiveParked = 1;     // idle: the target is re-measured when a new
-                                // view starts converging, not every frame
-int   g_adaptiveRendered = 1;   // render() was actually called last frame
-                                // (a frozen frame must not budget anything)
 float g_frameWorkMs = 0.f;   // the last frame's work time (excludes the cap)
 float    g_appliedTrace = -1.f;
 // cap for the RNG frame sequence. It must stay independent of max_accum_frames:
@@ -135,7 +139,9 @@ constexpr unsigned FRAME_CAP = 1u << 22;
 float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
 float    g_zoomLevel = 0.22f; // zoom depth, wheel-adjustable while zooming
 float    g_prevEffFov = -1.f;
-double   g_dayTime = 210.0;   // world clock (s); 600 s per full day at 1X
+double   g_dayTime = 210.0;   // solar clock (s); 600 s per full day at 1X
+                              // kept continuous so the 8-day moon cycle and
+                              // the diurnal animations never jump at midnight
 double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
 int      g_blockSize = BSIZE_LARGE; // block placement size (Shift+wheel)
@@ -147,7 +153,7 @@ int      g_prevSpp = -1, g_prevDenoise = -1, g_prevTemporal = -1;
 int      g_prevBurst = -1, g_prevFreeze = -1;
 int      g_prevBounces = -1, g_prevShadows = -1, g_prevGi = -1, g_prevAo = -1;
 int      g_prevCloudQ = -1, g_prevTonemap = -1, g_prevDenoiseR = -1;
-float    g_prevCloudDensity = -1.f, g_prevWind = -1.f, g_prevDenoiseS = -1.f;
+float    g_prevCloudDensity = -1.f, g_prevDenoiseS = -1.f;
 float    g_prevMaxAccum = -1.f;
 bool     g_showHud = false;    // F3 toggles the info overlay
 // Shift+F3: every debug overlay at once (the F3 HUD + the frame, world and
@@ -172,7 +178,111 @@ double   g_lastSpaceTap = -1.0; // double-tap jump -> toggle fly
 
 // ---- tools (tools.h declares the state)
 WeatherSystem g_weather;       // biome-driven weather state machine
+
+// The wind speed multiplier the sky is drifting at right now: the WIND SPEED
+// option times the weather's gale factor. The menu background is not driven
+// by the weather state machine (and the loading pre-render is, like the game).
+static float currentWindSpeed() {
+    const bool weather = g_app == APP_GAME || g_loading;
+    return g_cfg.windSpeed * (weather ? g_weather.windMul : 1.f);
+}
 int      g_weatherBiome = -1;  // biome id sampled every 0.5 s
+float    g_rainbowAmount = 0.f;
+float    g_prevRain = 0.f;
+
+static AtmoParams buildAtmoFromConfig(bool withWeather) {
+    AtmoParams a{};
+    a.model = g_cfg.atmoModel;
+    a.skyBrightness = g_cfg.atmoSkyBrightness;
+    a.rayleighR = g_cfg.atmoRayleighR;
+    a.rayleighG = g_cfg.atmoRayleighG;
+    a.rayleighB = g_cfg.atmoRayleighB;
+    a.mieR = g_cfg.atmoMieR;
+    a.mieG = g_cfg.atmoMieG;
+    a.mieB = g_cfg.atmoMieB;
+    a.mieAnisotropy = g_cfg.atmoMieGPhase;
+    a.skyGround = g_cfg.atmoSkyGround;
+    a.skySteps = g_cfg.atmoSkySteps;
+
+    a.sunTemp = g_cfg.atmoSunTemp;
+    a.sunSize = g_cfg.atmoSunSize;
+    a.moonTemp = g_cfg.atmoMoonTemp;
+    a.moonSize = g_cfg.atmoMoonSize;
+    a.customMoon = g_cfg.atmoCustomMoon;
+    a.moonTilt = g_cfg.atmoMoonTilt;
+    a.moonLatitude = g_cfg.atmoMoonLat;
+    a.moonOffset = g_cfg.atmoMoonOffset;
+    a.realMoon = g_cfg.atmoRealMoon;
+
+    a.starMode = g_cfg.atmoStarMode;
+    a.starsAmount = g_cfg.atmoStarsAmount;
+    a.starsBrightness = g_cfg.atmoStarsBrightness;
+
+    a.auroraMode = g_cfg.atmoAuroraMode;
+    a.auroraBrightness = g_cfg.atmoAuroraBrightness;
+    a.auroraR = g_cfg.atmoAuroraR;
+    a.auroraG = g_cfg.atmoAuroraG;
+    a.auroraB = g_cfg.atmoAuroraB;
+    a.auroraMoonFade = g_cfg.atmoAuroraMoonFade;
+    a.auroraSamples = g_cfg.atmoAuroraSamples;
+
+    a.cloudPhase = g_cfg.atmoCloudPhase;
+    a.cloudShadowAmount = g_cfg.atmoCloudShadows;
+    a.cloudL0Enabled = g_cfg.atmoCloudL0;
+    a.cloudL0Coverage = g_cfg.atmoCloudL0Cov;
+    a.cloudL0Height = g_cfg.atmoCloudL0Height;
+    a.cloudL0Tallness = g_cfg.atmoCloudL0Tall;
+    a.cloudL0Scale = g_cfg.atmoCloudL0Scale;
+    a.cloudL1Enabled = g_cfg.atmoCloudL1;
+    a.cloudL1Coverage = g_cfg.atmoCloudL1Cov;
+    a.cloudL1Height = g_cfg.atmoCloudL1Height;
+    a.cloudL1Tallness = g_cfg.atmoCloudL1Tall;
+    a.cloudL2Enabled = g_cfg.atmoCloudL2;
+    a.cloudL2Coverage = g_cfg.atmoCloudL2Cov;
+    a.cloudL2Height = g_cfg.atmoCloudL2Height;
+    a.cloudL3Enabled = g_cfg.atmoCloudL3;
+    a.cloudL3Coverage = g_cfg.atmoCloudL3Cov;
+    a.cloudL3Height = g_cfg.atmoCloudL3Height;
+    a.cumulonimbusMode = g_cfg.atmoCumulonimbus;
+    a.lightningEnabled = g_cfg.atmoLightning;
+    a.lightningBrightness = g_cfg.atmoLightningBright;
+
+    a.vlFogEnabled = g_cfg.atmoVlFog;
+    a.hazeAmount = g_cfg.atmoHaze;
+    a.todFogEnabled = g_cfg.atmoTodFog;
+    a.todFogMult = g_cfg.atmoTodFogMult;
+    a.fogStartHeight = g_cfg.atmoFogHeight;
+    a.fogMorning = g_cfg.atmoFogMorning;
+    a.fogNoon = g_cfg.atmoFogNoon;
+    a.fogEvening = g_cfg.atmoFogEvening;
+    a.fogNight = g_cfg.atmoFogNight;
+    a.fogRainAmount = g_cfg.atmoFogRain;
+    a.fogMieR = g_cfg.atmoFogMieR;
+    a.fogMieG = g_cfg.atmoFogMieG;
+    a.fogMieB = g_cfg.atmoFogMieB;
+
+    a.rainbowMode = g_cfg.atmoRainbowMode;
+    a.rainbowBrightness = g_cfg.atmoRainbowBright;
+    a.rainbowDistance = g_cfg.atmoRainbowDist;
+
+    if (withWeather) {
+        a.rainStrength = (g_weather.precip == 1)
+            ? clampf(g_weather.precipRate / 200.f, 0.f, 1.f) : 0.f;
+        a.thunderStrength = g_weather.cloudTowers;
+        a.sandStorm = (g_weatherBiome == BIOME_DESERT &&
+                       (g_weather.cur == W_STORM || g_weather.cur == W_FOG))
+            ? clampf(g_weather.overcast, 0.f, 1.f) : 0.f;
+        a.snowStorm = (g_weather.precip == 2)
+            ? clampf(g_weather.precipRate / 80.f, 0.f, 1.f) : 0.f;
+        a.biomeAurora = (g_weatherBiome == BIOME_ICE_SHEET ||
+                         g_weatherBiome == BIOME_TUNDRA ||
+                         g_weatherBiome == BIOME_TAIGA ||
+                         g_weatherBiome == BIOME_PEAK) ? 1.0f
+                      : (g_weatherBiome == BIOME_MOUNTAIN ? 0.5f : 0.0f);
+        a.rainbowAmount = g_rainbowAmount;
+    }
+    return a;
+}
 double   g_weatherBiomeAt = 0.0;
 int      g_paintHeld = 0;      // 0 none, 1 painting (LMB), 2 erasing (RMB)
 char     g_selChord = 0;       // pending R/M transform chord
@@ -224,6 +334,11 @@ WorldState collectState() {
 void applyState(const WorldState& ws) {
     g_playSeconds = ws.playSeconds;
     g_dayTime = ws.dayTime;
+    // Resume the continuous animation clock for wave, wind and cloud motion.
+    // Play time is the closest thing the old save format stores; dayTime
+    // alone would rewind waves to morning every load.
+    g_animTime = ws.playSeconds > 0.0 ? ws.playSeconds : ws.dayTime;
+    g_windTime = g_animTime; // the cloud field resumes where it was saved
     g_world.winCX = ws.winCX; g_world.winCY = ws.winCY; g_world.winCZ = ws.winCZ;
     g_player.pos = f3(ws.px, ws.py, ws.pz);
     g_player.vel = f3(ws.vx, ws.vy, ws.vz);
@@ -279,7 +394,6 @@ void ensureMenuWorld() {
 // bar can be shown while the journal replays and the window is uploaded:
 //   0 init world + start journal   1 incremental journal replay
 //   2 demo build (fresh) + GPU sync 3 hold bar (min display time) + finish
-bool   g_loading = false;
 int    g_loadStage = 0;
 //   0 init + journal start   1 journal replay   2 demo build (fresh)
 //   3 CPU window prepare     4 GPU upload      5 far-LOD build (+ first
@@ -331,8 +445,12 @@ bool stepLoading() {
         case 0: { // init the world + decide demo vs journal replay
             save_set_scene(g_loadScene);
             save_set_last_scene(g_loadScene);
+            g_fluid = FluidSim{};      // drop the old scene's particles/cells
+            entitiesClear();           // drop the old scene's rigid bodies
             g_world.init();
             g_particles.clear();
+            g_physics.clear();
+            g_grabBody = -1;
             g_worldReady = true;
             g_world.setWindowChunks((int)g_cfg.renderDistChunks);
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
@@ -499,6 +617,7 @@ static void renderLoadingGameFrame() {
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
     cam.dayTime = (float)g_dayTime;
+    cam.animTime = (float)g_animTime;
     cam.blend = 0.12f; // EMA: converges towards the clean frame
     cam.originX = (float)g_world.originX();
     cam.originY = (float)g_world.originY();
@@ -512,10 +631,11 @@ static void renderLoadingGameFrame() {
     cam.ao = g_cfg.aoEnabled;
     cam.cloudQuality = g_cfg.cloudQuality;
     cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
-    cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+    cam.windTime = (float)g_windTime;
     cam.cloudTowers = g_weather.cloudTowers;
     cam.overcast = g_weather.overcast;
     cam.fogDensity = g_weather.fog;
+    cam.atmo = buildAtmoFromConfig(true);
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
@@ -523,7 +643,7 @@ static void renderLoadingGameFrame() {
     cam.cloudCache = g_cfg.cloudCache;
     static int frame = 0;
     cam.frame = ++frame;
-    setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
+    setWaterParams(cam, g_animTime, g_world.originX(), g_world.originZ());
     rt_render(cam);
     ++g_loadLightFrames;
 }
@@ -1121,6 +1241,14 @@ void maybeRecenter(bool syncGPU) {
     g_prevEye.y -= sy;
     g_prevEye.z -= sz; // no accumulation reset: the scene is identical
     g_particles.translate(-sx, -sy, -sz); // debris stays in world space
+    // The define-tool selection is window-local like everything else in
+    // the edit layer. Without this shift it stayed at the old screen spot
+    // and pointed at a different part of the world after a slide.
+    if (g_sel.active) {
+        g_sel.x0 -= (int)sx; g_sel.x1 -= (int)sx; g_sel.ax -= (int)sx;
+        g_sel.y0 -= (int)sy; g_sel.y1 -= (int)sy; g_sel.ay -= (int)sy;
+        g_sel.z0 -= (int)sz; g_sel.z1 -= (int)sz; g_sel.az -= (int)sz;
+    }
     g_world.winCX = ncx;
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
@@ -1235,366 +1363,13 @@ void drawHud(int fps) {
 
 // bottom-right overlay: the held item plus the current placement size (blocks)
 // or radius (spheres) — the size is what Shift+wheel adjusts
-// ------------------------------------------------- adaptive resolution
-// The frame budget of the adaptive resolution, in ms. There is one clock:
-// the frame cap in force (MAX FPS), or - when it is UNLIMITED - the display
-// refresh rate, falling back to 60 Hz. Keeping ~10% of headroom means a
-// converged frame has to land strictly inside the budget.
-float adaptiveBudgetMs() {
-    float hz = 60.f;
-    const int cap = g_cfg.maxFps;
-    if (cap > 0) {
-        if (cap <= 24) hz = 24.f;
-        else if (cap <= 30) hz = 30.f;
-        else if (cap <= 60) hz = 60.f;
-        else if (cap <= 72) hz = 72.f;
-        else if (cap <= 90) hz = 90.f;
-        else if (cap <= 120) hz = 120.f;
-        else               hz = 144.f;
-#if defined(VOXELRT_HAVE_XRANDR)
-    } else if (g_dpy) {
-        // probed on its own connection and cached; the X server owns it
-        static int    refresh = -1;
-        static double probedAt = -1.0;
-        if (refresh < 0 || nowSeconds() - probedAt > 5.0) {
-            probedAt = nowSeconds();
-            refresh = 0;
-            if (Display* d = XOpenDisplay(nullptr)) {
-                XRRScreenConfiguration* info = XRRGetScreenInfo(d, DefaultRootWindow(d));
-                if (info) { refresh = XRRConfigCurrentRate(info); XRRFreeScreenConfigInfo(info); }
-                XCloseDisplay(d);
-            }
-        }
-        hz = (refresh > 20 && refresh <= 480) ? (float)refresh : 60.f;
-    }
-#endif
-    return 1000.f / hz * 0.90f;
-}
-
-// ---------------------------------------------------------------------------
-// Adaptive resolution controller.
-//
-// Two properties of this renderer drive the whole design, and ignoring both
-// is what made the old controller end up freezing the WORST frame:
-//
-// 1. A frozen frame renders nothing. Judging "is the frame too slow?" from
-//    the wall clock therefore reads an idle frame as free, so the scale was
-//    walked back up to 100% right after a frame had frozen (a resize also
-//    unfreezes for one frame, and the climb re-converged the image and froze
-//    a worst-case frame again). Only a frame that really called the renderer
-//    is a cost sample, and a frozen frame never triggers a rescale.
-//
-// 2. The cost of a RENDERING frame depends on how far the accumulation has
-//    progressed: a burst at the configured spp is far more expensive than a
-//    settled frame at the same size. The scale is therefore decided only
-//    once the view has CONVERGED, never while it is still accumulating - the
-//    settled cost is the cost the frozen frame is worth.
-//
-// The decision itself is in adaptiveStep() below: a converged measurement
-// either fits the budget (hold), misses it (step down proportionally, but by
-// at least one visible step) or is comfortably inside it (step up by one
-// visible step and measure again). The hysteresis band between those two is
-// what stops the up/down oscillation around the budget.
-//
-// The freeze cap: when the accumulation reaches max_accum_samples the frame
-// is about to freeze and that picture is what the player keeps looking at.
-// If the settled frame is still over budget the controller keeps walking the
-// scale down until it fits, so the freeze happens at the best scale that
-// actually holds the frame rate - not at the first one that converged.
-//
-// States:
-//   RESUME   waiting for a static view
-//   SETTLE   static but still accumulating (cheap early samples): no
-//            decisions, keep the current scale
-//   MEASURE  converged: compare the settled cost with the budget, decide
-//   LOCKED   the settled cost fits: hold the scale (see the hysteresis band)
-//   PARKED   nothing left to do until a new view converges
-enum { ARS_RESUME = 0, ARS_SETTLE, ARS_MEASURE, ARS_LOCKED, ARS_PARKED };
-
-// One resolution step, as a fraction of the current scale, quantized to the
-// 5% grid the RENDER SCALE slider uses. A step below RES_STEP_MIN would be
-// invisible on screen and would only add another resize (plus a re-converge)
-// for nothing, so a proportional correction is raised to that minimum.
-constexpr float RES_STEP_MIN = 0.075f;   // 7.5% of the current scale
-constexpr float RES_STEP_MAX = 0.15f;    // 15%
-static float adaptiveStepScale(float scale, float ratio) {
-    float step = fabsf(ratio - 1.f);
-    if (step < RES_STEP_MIN) step = RES_STEP_MIN;
-    if (step > RES_STEP_MAX) step = RES_STEP_MAX;
-    float next = ratio < 1.f ? scale * (1.f - step) : scale * (1.f + step);
-    next = roundf(next * 20.f) / 20.f;
-    return next;
-}
-
-// ---------------------------------------------------------------------------
-// Frame cost model.
-//
-// The wall clock of a rendered frame is the GPU work PLUS the host side of
-// the frame (UI, world streaming, the present/readback). Only the GPU part
-// follows the render resolution, and on a fast GPU the host part can be the
-// larger one - when it is, NO render scale can reach the budget and walking
-// the resolution down only costs the player sharpness. The controller
-// therefore estimates
-//   cost(scale^2) = a + b * scale^2
-// from two settled measurements at two different sizes (each recorded just
-// before the corresponding scale change) and only keeps scaling while the
-// scale-independent part a leaves the budget reachable. The two-sample fit is
-// clamped (a >= 0, 0 <= b <= 1500 ms) so a noisy pair can never produce a
-// fantasy model that disables the controller for good.
-struct FrameCostModel {
-    float a = -1.f;  // scale-independent part (ms); < 0 = not learned yet
-    float b = -1.f;  // part proportional to the pixel count (ms)
-    float at(float s) const { return a < 0.f ? -1.f : a + b * s * s; }
-    // true when even the smallest supported scale cannot reach the budget,
-    // i.e. the remaining excess is not something the resolution owns
-    bool unreachable(float budget, float lo) const {
-        return a >= 0.f && at(lo) > budget * 1.05f;
-    }
-};
-static FrameCostModel g_costModel;
-// The measurement window that belongs to one scale: the next settled cost is
-// an average of the newest samples (this rejects the odd OS hiccup).
-struct CostProbe {
-    float scale = -1.f;      // effective scale the window belongs to
-    float sum = 0.f;
-    int   n = 0;
-    float add(float ms) { sum += ms; ++n; return sum / (float)n; }
-    void reset(float s) { scale = s; sum = 0.f; n = 0; }
-};
-static CostProbe g_costProbe;
-static float g_costPrevScale = -1.f; // previous size's settled measurements
-static float g_costPrevCost = -1.f;  // ... their mean (ms)
-// Host-side floor of a settled frame: the smallest settled work time seen
-// during this view. That much of the frame does not belong to the render
-// resolution, so it has to be taken out before asking whether the resolution
-// can still reach the budget.
-static float g_costFloor = -1.f;
-
-// mean of the settled samples collected at the current scale
-static float windowed(CostProbe& p) { return p.n ? p.sum / (float)p.n : 0.f; }
-
-// Fold one settled measurement into the model. The probe collects the
-// measurements of ONE scale; when settled frames at another scale follow,
-// the pair of means is the line through both points. Every frame without a
-// resize repeats the same (identity) pair, so the model is re-derived from
-// the newest data at every settled step instead of being frozen with the
-// first noisy pair.
-static void costModelSample(float scale, float ms, float budget) {
-    if (ms <= 0.f) return;
-    // The host floor: no render scale gets a settled frame below it. It is the
-    // smallest settled work time this view has shown (with a little timer
-    // slack); it does not change when the view only walks the resolution.
-    const float floorSample = fmaxf(0.f, ms * 0.95f);
-    if (g_costFloor < 0.f || floorSample < g_costFloor) g_costFloor = floorSample;
-
-    if (g_costProbe.scale < 0.f || fabsf(scale - g_costProbe.scale) > 1e-4f) {
-        // a new size: the mean of the previous size becomes the first point
-        if (g_costProbe.n > 0) {
-            g_costPrevScale = g_costProbe.scale;
-            g_costPrevCost = windowed(g_costProbe);
-        }
-        g_costProbe.reset(scale);
-    }
-    g_costProbe.add(ms);
-    if (g_costPrevScale < 0.f || g_costPrevCost <= 0.f) return;
-    const float d = scale * scale - g_costPrevScale * g_costPrevScale;
-    if (fabsf(d) < 0.02f) return; // the two sizes are too close for a slope
-    // The GPU part is what the size changes: the pair's cost difference over
-    // the pixel difference is the slope, and subtracting the floor leaves the
-    // fixed overhead of the settled frame.
-    float b = (windowed(g_costProbe) - g_costPrevCost) / d;
-    if (b < 0.f) b = 0.f;        // lowering the resolution cannot cost more
-    if (b > 1500.f) b = 1500.f;
-    // cost(s) = overhead + b*s^2, with the host floor as the overhead estimate
-    const float floorMs = fminf(g_costFloor, budget);
-    float a = (g_costPrevCost - floorMs) - b * g_costPrevScale * g_costPrevScale;
-    if (a < 0.f) a = 0.f;
-    g_costModel.a = a + floorMs;
-    g_costModel.b = b;
-}
-
-// Pure decision for one converged measurement.
-//   est       settled frame cost (ms)
-//   budget    frame budget (ms)
-//   scale     current effective scale
-//   lo, t     clamp range of the effective scale
-// returns -1 = hold (inside the band, or nothing left to give), +1 = step up,
-//          0 = step down
-static int adaptiveStep(float est, float budget, float scale, float lo, float t,
-                        float& next) {
-    next = scale;
-    if (est > budget * 1.05f && scale > lo + 1e-4f) {
-        next = adaptiveStepScale(scale, budget / est);
-        if (next < lo) next = lo;
-        if (next >= scale - 1e-4f) next = scale * (1.f - RES_STEP_MIN);
-        return 0;
-    }
-    if (est < budget * 0.75f && scale < t - 1e-4f) {
-        next = adaptiveStepScale(scale, 2.f);
-        if (next > t) next = t;
-        return 1;
-    }
-    return -1;
-}
-
-// One controller step.
-//   rendering   the frame really called the renderer (a frozen one did not)
-//   converged   the view's accumulation is capped: this frame is settled
-//   viewMoving  the camera / scene changed and this frame restarted things
-//   frameMs     work time of THIS frame (0 when it was not rendered)
-//
-// A frozen frame never renders again, so a freeze that needs a different
-// resolution has to happen BEFORE the freeze: the controller coalesces the
-// frames of one kind (rendered or not), measures the settled cost right as
-// the accumulation caps, decides there, and resizes before the next render.
-void stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
-                            float frameMs) {
-    static int   state = ARS_RESUME;
-    static float fast = 0.f;        // fast estimate (drops quickly)
-    static float ema = 0.f;         // slow estimate (rises slowly)
-    static float belowBudget = 0.f; // seconds the locked scale stayed cheap
-
-    g_adaptiveRendered = rendering ? 1 : 0;
-    // disabled (or outside gameplay): the manual RESOLUTION MULT is the only
-    // control of the internal resolution
-    if (!g_cfg.adaptiveRes || g_app != APP_GAME || g_loading) {
-        g_adaptiveScale = 1.f;
-        g_adaptiveParked = 0;
-        state = ARS_RESUME; fast = ema = 0.f; belowBudget = 0.f;
-        g_costModel = FrameCostModel{};
-        g_costProbe = CostProbe{};
-        g_costPrevScale = g_costPrevCost = g_costFloor = -1.f;
-        return;
-    }
-
-    const float t = fminf(fmaxf(g_cfg.renderScale, 0.35f), 1.5f); // ceiling
-    const float lo = fmaxf(0.35f, t * 0.25f);                     // floor
-    const float budget = adaptiveBudgetMs();
-
-    if (rendering) {
-        // A heavy view renders at several times the settled cost, so the cap
-        // has to leave room for it: a hitch, a window slide or a scene edit
-        // must not drag the estimate (and the resolution) down.
-        const float s = fminf(frameMs, fmaxf(120.f, budget * 4.f));
-        if (fast <= 0.f) fast = ema = s;
-        fast += (s - fast) * (s > fast ? 0.30f : 0.06f); // drops fast, rises slowly
-        ema  += (s - ema)  * (s > ema  ? 0.15f : 0.04f);
-    }
-    const float est = fmaxf(fast, ema);
-    float scale = g_adaptiveScale * t; // effective scale, window-relative
-    bool changed = false;
-
-    switch (state) {
-        case ARS_PARKED:
-            // Only a new view (a scene edit included) brings the controller
-            // back. The running clock must not wake it: a settled scene would
-            // otherwise drift into a rescale loop while nothing moves.
-            if (viewMoving) { state = ARS_RESUME; fast = ema = 0.f; }
-            break;
-        case ARS_RESUME:
-            if (viewMoving) break;
-            if (!rendering) break;
-            state = converged ? ARS_MEASURE : ARS_SETTLE;
-            break;
-        case ARS_SETTLE:
-            if (viewMoving) { state = ARS_RESUME; break; }
-            if (!rendering) break;
-            if (converged) state = ARS_MEASURE;
-            break;
-        case ARS_MEASURE: {
-            // The settled cost of a scale is the only figure that may decide;
-            // every step is followed by a re-measure at the new size. This
-            // frame RENDERED and is settled, so the freeze that follows (if
-            // any is armed) is still ahead of us: a scale change here is safe.
-            if (viewMoving) { state = ARS_RESUME; break; }
-            if (!rendering) break;
-            if (!converged) break;
-            costModelSample(scale, est, budget);
-            // The scale-independent overhead alone exceeds the budget: no step
-            // can reach it, so stop instead of paying for resizes (and a
-            // re-converge) that cannot help.
-            if (g_costModel.unreachable(budget, lo)) {
-                belowBudget = 0.f;
-                state = ARS_LOCKED;
-                break;
-            }
-            float next = scale;
-            const int dir = adaptiveStep(est, budget, scale, lo, t, next);
-            if (dir != -1) {
-                scale = next;
-                changed = true;
-                // after a step, wait for the settled frames at the new size
-                state = ARS_MEASURE;
-                break;
-            }
-            // fits (or nothing left to give): this is the freeze scale
-            belowBudget = 0.f;
-            state = ARS_LOCKED;
-            break;
-        }
-        case ARS_LOCKED:
-            if (viewMoving) { state = ARS_RESUME; break; }
-            if (!converged) { state = ARS_RESUME; break; }
-            if (!rendering) break;
-            if (est > budget * 1.10f) {
-                // Still over budget (the scene or the preset changed): correct
-                // the scale, then settle on the new one.
-                belowBudget = 0.f;
-                float next = adaptiveStepScale(scale, budget / est);
-                if (next < lo) next = lo;
-                if (next < scale - 1e-4f) { scale = next; changed = true; state = ARS_MEASURE; }
-                break;
-            }
-            if (est < budget * 0.75f && scale < t - 1e-4f &&
-                !g_costModel.unreachable(budget, lo)) {
-                // clear headroom: one step up after it has persisted a second
-                belowBudget += 1.f / 60.f;
-                if (belowBudget >= 1.f) {
-                    belowBudget = 0.f;
-                    float next = adaptiveStepScale(scale, 2.f);
-                    if (next > t) next = t;
-                    if (next > scale + 1e-4f) { scale = next; changed = true; state = ARS_MEASURE; }
-                }
-            } else {
-                belowBudget = 0.f;
-                // settled, inside the band and no step pending: park
-                state = ARS_PARKED;
-            }
-            break;
-    }
-
-    if (changed) g_adaptiveScale = (scale >= t - 1e-4f) ? 1.f : scale / t;
-    g_adaptiveParked = (state == ARS_PARKED) ? 1 : 0;
-
-}
-
-// Test hook: replay a scripted timeline through the controller state machine.
-// Each entry is one frame: {rendered, converged, moving, frameMs}. Returns the
-// adaptive scale after the last frame, or -1 when it ever went out of the
-// clamp range (a walk outside [0.35, 1] is always a bug). Lives in the same
-// translation unit because the controller's state is file-local.
-float adaptiveSimulate(const int* rendered, const int* converged,
-                       const int* moving, const float* frameMs, int frames) {
-    const int savedDisabled = g_cfg.adaptiveRes;
-    const int savedApp = g_app;
-    // reset the file-local controller state through the public interface
-    g_cfg.adaptiveRes = 0; g_app = APP_MENU; stepAdaptiveResolution(true, false, false, 0.f);
-    g_cfg.adaptiveRes = 1; g_app = APP_GAME;
-    float out = 1.f;
-    for (int i = 0; i < frames; ++i) {
-        stepAdaptiveResolution(rendered[i] != 0, converged[i] != 0, moving[i] != 0,
-                               frameMs[i]);
-        out = g_adaptiveScale;
-        if (out < 0.3499f || out > 1.0001f) { out = -1.f; break; }
-    }
-    g_cfg.adaptiveRes = savedDisabled ? 1 : 0;
-    g_app = (AppState)savedApp;
-    return out;
-}
-
 // ------------------------------------------------------------------ editing
-void worldEdited() {
-    g_world.syncGPU();
+void worldEdited(bool sync = true) {
+    // Fluid voxels change almost every physics tick. Uploading them with the
+    // full non-streaming budget inside the tick stalled the frame and also
+    // defeated the sliding-window streaming budget. The per-frame
+    // syncGPU(true) below takes care of the queued edits.
+    if (sync) g_world.syncGPU();
     g_needReset = true;
 }
 
@@ -1832,7 +1607,8 @@ void doBreak() {
             save_journal_large(ax, ay, az, MAT_EMPTY);
             // breaking a source removes it; the water that flowed out of it
             // is not a source and dries up over the following ticks
-            if (m == MAT_WATER && g_world.isWaterSource(ax, ay, az)) {
+            if ((m == MAT_WATER || m == MAT_SAND) &&
+                g_world.isWaterSource(ax, ay, az)) {
                 g_world.removeWaterSourceAbs(ax, ay, az);
                 save_journal_water_source(ax, ay, az, false);
                 g_fluid.invalidateSources();
@@ -1878,7 +1654,9 @@ void doPlace() {
                     save_journal_large(ax, ay, az, item->mat);
                     // water the player places is a source for the fluid
                     // simulation: it flows and it never runs dry
-                    if (item->mat == MAT_WATER) {
+                    // Water and sand large blocks are poured: the fluid
+                    // simulation converts them into 8^3 small particles.
+                    if (item->mat == MAT_WATER || item->mat == MAT_SAND) {
                         g_world.addWaterSourceAbs(ax, ay, az);
                         save_journal_water_source(ax, ay, az, true);
                         g_fluid.invalidateSources();
@@ -1918,8 +1696,8 @@ void brushTick() {
     Pick pk;
     if (!worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST + 3.f, pk))
         return;
-    uint8_t mat = g_paintHeld == 2 ? MAT_EMPTY
-                : (item && item->shape != SHAPE_SPHERE ? item->mat : MAT_EMPTY);
+    uint8_t mat = g_paintHeld == 2 ? (uint8_t)MAT_EMPTY
+                : (item && item->shape != SHAPE_SPHERE ? item->mat : (uint8_t)MAT_EMPTY);
     if (mat == MAT_EMPTY && g_paintHeld == 1) return; // no block item held
     if (brushDab(g_world, pk, mat)) worldEdited();
 }
@@ -1985,11 +1763,17 @@ void handGrabPress() {
     g_handHitY = g_world.originY() + (double)pk.py;
     g_handHitZ = g_world.originZ() + (double)pk.pz;
     g_handShove = fwd;
-    // the body under the crosshair: grab it
+    // the body under the crosshair: grab it. Move the probe just inside the
+    // hit block (the pick point lies on the outer face) and use floorf, not
+    // a truncating cast, so negative local coordinates do not land outside.
+    const float probe = 0.02f;
     int idx = entityAtCell(
-        g_world.originBlockX() * SUB_SCALE + (int)(pk.px * SUB_SCALE),
-        g_world.originBlockY() * SUB_SCALE + (int)(pk.py * SUB_SCALE),
-        g_world.originBlockZ() * SUB_SCALE + (int)(pk.pz * SUB_SCALE));
+        g_world.originBlockX() * SUB_SCALE +
+            (int)floorf((pk.px - pk.nx * probe) * SUB_SCALE),
+        g_world.originBlockY() * SUB_SCALE +
+            (int)floorf((pk.py - pk.ny * probe) * SUB_SCALE),
+        g_world.originBlockZ() * SUB_SCALE +
+            (int)floorf((pk.pz - pk.nz * probe) * SUB_SCALE));
     if (idx >= 0) {
         g_grabBody = idx;
         entitySetGrab(idx, true);
@@ -2018,11 +1802,12 @@ void handGrabRelease() {
 // RMB: physicalize the current selection into a rigid body.
 void handPhysicalize() {
     if (!g_sel.active) return;                      // nothing to lift
-    int idx = entityPhysicalize(g_world, g_sel);
-    if (idx >= 0) {
+    if (g_grabBody >= 0) {                          // release the old grab first
+        entitySetGrab(g_grabBody, false);
         g_grabBody = -1;
-        g_sel.active = false;
     }
+    int idx = entityPhysicalize(g_world, g_sel);
+    if (idx >= 0) g_sel.active = false;
 }
 
 // ---- precipitation: rain / snow spawned around the player through the
@@ -2043,12 +1828,24 @@ void weatherPrecip(float dt) {
         float y = pc.y + 8.f + (float)(rand() & 63) * 0.08f;
         int sx = (int)floorf(x * SUB_SCALE), sy = (int)floorf(y * SUB_SCALE),
             sz = (int)floorf(z * SUB_SCALE);
-        if (g_world.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) continue; // indoors
+        if (g_world.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) continue;
+        // A single point at the spawn height was not enough: drops spawned
+        // above a roof and fell straight through it. Check the column from
+        // the player's head to the spawn point instead.
+        bool indoors = false;
+        const int headY = (int)floorf((pc.y + 1.6f) * SUB_SCALE);
+        for (int yy = headY; yy <= sy; ++yy)
+            if (g_world.voxelAtSmall(sx, yy, sz) != MAT_EMPTY) {
+                indoors = true;
+                break;
+            }
+        if (indoors) continue;
         if (snow)
             g_particles.spawn(f3(x, y, z),
                               f3(windX * 0.4f + ((rand() & 7) - 3) * 0.12f,
                                  -1.6f, windZ * 0.4f + ((rand() & 7) - 3) * 0.12f),
-                              f3(0.92f, 0.94f, 0.98f), 0.09f, 7.f, false);
+                              f3(0.92f, 0.94f, 0.98f), 0.09f, 7.f, false,
+                              false, true);
         else
             g_particles.spawn(f3(x, y, z),
                               f3(windX, -17.f, windZ),
@@ -2079,10 +1876,13 @@ void takeScreenshot() {
     std::vector<unsigned char> pixels((size_t)g_winW * g_winH * 3);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(0, 0, g_winW, g_winH, GL_RGB, GL_UNSIGNED_BYTE, pixels.data());
-    if (system("mkdir -p screenshots") != 0) {}
+    {
+        std::error_code ec;
+        std::filesystem::create_directories("screenshots", ec);
+    }
     time_t now = time(nullptr);
     struct tm tmNow{};
-    localtime_r(&now, &tmNow);
+    platLocalTime(now, tmNow);
     char path[128];
     snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
              tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
@@ -2462,6 +2262,18 @@ void refreshInterop(bool allocate=false) {
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
     bool enabled=rt_gl_register_buffers(g_pixelBuffers[0],g_pixelBuffers[1]);
     fprintf(stderr,"display: CUDA/GL interop %s\n",enabled?"enabled":"unavailable, using host readback");
+    // A dual-GPU frame split needs both devices to be usable for presentation.
+    // Without GL interop a stale/dual config can otherwise launch a kernel on
+    // an invalid device ordinal and abort right after the splash. Fall back to
+    // the safe single-GPU path instead.
+    if (!enabled && g_cfg.gpuMode == 2) {
+        g_cfg.gpuMode = 0;
+        g_cfg.gpuSplit = 0.5f;
+        rt_apply_gpu_config(0, g_cfg.gpuSplit);
+        g_appliedGpuMode = 0;
+        g_appliedGpuSplit = g_cfg.gpuSplit;
+        fprintf(stderr, "display: dual GPU needs GL interop; using single GPU0\n");
+    }
     g_uploadedSerial=g_depthUploadSerial=~uint64_t(0);
 }
 int    g_texW = 0, g_texH = 0;
@@ -2483,8 +2295,8 @@ void initGL(int rw, int rh) {
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glGenTextures(1, &g_tex);
     glBindTexture(GL_TEXTURE_2D, g_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     ensureTexture(rw, rh);
 }
 
@@ -2532,6 +2344,9 @@ void blitFrame(const unsigned char* pixels) {
 // depth buffer since, the attachment is already correct and only the depth
 // range (which no overlay changes) is restored.
 static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
+    // The depth attachment is cleared unconditionally and re-rasterised
+    // below. Clearing it and then skipping the blit is what let overlay
+    // geometry punch through walls on a frozen frame.
     glClearDepth(1.0);
     glClear(GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
@@ -2546,18 +2361,17 @@ static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
     glPixelZoom((float)g_winW / rt_width(), (float)g_winH / rt_height());
     glRasterPos2i(0, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,g_pixelBuffers[1]);
-    // A frame that rendered nothing (a frozen one) leaves the scene depth
-    // exactly as it was. Re-uploading and re-rasterising it costs ~2.5 ms of
-    // every idle frame for a picture pixel-for-pixel identical to the one
-    // already in the depth attachment, so it is skipped when nothing changed.
-    if (depthSerial != g_depthBlitSerial) {
-        if (depth && !rt_gl_active() && g_depthUploadSerial != depthSerial) {
+    // The depth attachment is not guaranteed to survive glXSwapBuffers, and
+    // this function clears it above. Always rasterise the frame's depth (also
+    // on a frozen frame) or the overlays lose all scene occlusion.
+    if (depth || rt_gl_active()) {
+        if (!rt_gl_active() && g_depthUploadSerial != depthSerial) {
             glBufferSubData(GL_PIXEL_UNPACK_BUFFER,0,(size_t)rt_width()*rt_height()*sizeof(float),depth);
             g_depthUploadSerial=depthSerial;
         }
         glDrawPixels(rt_width(),rt_height(),GL_DEPTH_COMPONENT,GL_FLOAT,nullptr);
-        g_depthBlitSerial = depthSerial;
     }
+    g_depthBlitSerial = depthSerial;
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
     glPixelZoom(1.f, 1.f);
     glPopAttrib(); // restores depth-test/color-mask state
@@ -2651,8 +2465,8 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
         if (xp || zp) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz); }
         if (xm || ym) { glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz); }
         if (xm || yp) { glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz); }
-        if (xp || ym) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,miny,maxz); }
-        if (xp || yp) { glVertex3f(maxx,maxy,maxz); glVertex3f(maxx,maxy,maxz); }
+        if (xp || ym) { glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz); }
+        if (xp || yp) { glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz); }
         glEnd();
     }
     glLineWidth(1.f);
@@ -2866,11 +2680,15 @@ static void drawParticles(const CamParams& cam) {
     for (int k = 0; k < cnt; ++k) {
         const Particle& pt = p[idx[k]];
         if (pt.emissive || pt.rainStreak) continue;
+        // The CPU raycast used to run for every debris cube every frame and
+        // could generate high-altitude chunks just to find out nobody was
+        // there. A shadow ray that long is only worth tracing for blocks
+        // close to the eye; everything else gets the cheap analytic term.
         float shadow = 1.f;
-        if (L.sunI > 0.02f) {
+        if (L.sunI > 0.02f && len3(pt.pos - cam.pos) < 24.f) {
             Pick pk;
             float3 o = pt.pos + L.sunDir * 0.1f + f3(0, 0.05f, 0);
-            if (worldRaycast(g_world, o, L.sunDir, 64.f, pk)) shadow = 0.f;
+            if (worldRaycast(g_world, o, L.sunDir, 12.f, pk)) shadow = 0.f;
         }
         drawParticleCube(pt, pt.color, L, shadow, true);
     }
@@ -3162,6 +2980,7 @@ void renderMenuFrame() {
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
     cam.dayTime = (float)g_menuDayTime;
+    cam.animTime = (float)g_animTime;
     cam.blend = g_menuAccum==1?1.f:0.12f; // EMA: tracks the moving sun
     cam.originX = (float)g_menuWorld.originX();
     cam.originY = (float)g_menuWorld.originY();
@@ -3175,7 +2994,8 @@ void renderMenuFrame() {
     cam.ao = g_cfg.aoEnabled;
     cam.cloudQuality = g_cfg.cloudQuality;
     cam.cloudDensity = g_cfg.cloudDensity;
-    cam.windSpeed = g_cfg.windSpeed;
+    cam.windTime = (float)g_windTime;
+    cam.atmo = buildAtmoFromConfig(false);
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
@@ -3217,7 +3037,7 @@ static void debugPanel(const char* title, const char* const* lines, int n,
 }
 
 void drawDebugPanels() {
-    static char fr[8][160], wd[9][160], sm[9][160];
+    static char fr[9][160], wd[9][160], sm[9][160];
     static int tick = 0;
     if ((tick++ & 15) == 0) {   // refresh the text ~4x/s, draw every frame
         snprintf(fr[0], 160, "fps %d   frame %.1f ms (work %.1f)",
@@ -3236,8 +3056,7 @@ void drawDebugPanels() {
                  g_cfg.shadowsEnabled, g_cfg.giEnabled, g_cfg.aoEnabled,
                  g_cfg.renderDenoise, cloudQualityName(g_cfg.cloudQuality));
         snprintf(fr[5], 160, "backend %s  gpu mode %d  split %.2f",
-                 rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
-                 rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                 rt_backend_name(rt_backend()),
                  rt_gpu_mode(), g_cfg.gpuSplit);
         snprintf(fr[6], 160, "budget %.1f ms  host floor %.1f  cap %d vsync %d",
                  (double)adaptiveBudgetMs(), (double)g_costFloor, g_cfg.maxFps,
@@ -3249,6 +3068,16 @@ void drawDebugPanels() {
                      g_adaptiveParked ? "PARKED" : "measuring");
         else
             snprintf(fr[7], 160, "cost model: needs two settled sizes");
+        if (rt_pass_timing_enabled()) {
+            RtPassTimes t = rt_pass_times();
+            if (t.frames > 0)
+                snprintf(fr[8], 160,
+                         "gpu trace %.1f  hist %.1f  dn %.1f  present %.1f  cpu %.1f ms",
+                         (double)t.trace, (double)t.history, (double)t.denoise,
+                         (double)t.present, (double)t.cpu);
+            else
+                snprintf(fr[8], 160, "gpu pass timing: collecting...");
+        }
 
         snprintf(wd[0], 160, "origin ch %lld %lld %lld  window %d^3 chunks",
                  (long long)g_world.winCX, (long long)g_world.winCY,
@@ -3311,8 +3140,9 @@ void drawDebugPanels() {
     // left column: HUD (5 lines) -> FRAME panel below it
     float yLeft = (float)g_winH - 6.f;
     if (g_showHud) yLeft -= (float)(5 * lineH + 16);
-    const char* frLines[8] = { fr[0], fr[1], fr[2], fr[3], fr[4], fr[5], fr[6], fr[7] };
-    debugPanel("FRAME", frLines, 8, false, yLeft);
+    const char* frLines[9] = { fr[0], fr[1], fr[2], fr[3], fr[4], fr[5],
+                               fr[6], fr[7], fr[8] };
+    debugPanel("FRAME", frLines, rt_pass_timing_enabled() ? 9 : 8, false, yLeft);
     // right column: below the corner minimap (176 px + padding)
     float yRight = (float)g_winH - (26.f + 176.f + 22.f);
     if (g_dbgWorld) {
@@ -3415,13 +3245,6 @@ int completeSize(const char* word, const char** out, int maxOut) {
 }
 int completeBrush(const char* word, const char** out, int maxOut) {
     const char* opts[] = { "free", "shape" };
-    int k = 0;
-    for (const char* o : opts)
-        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
-    return k;
-}
-int completeAxis(const char* word, const char** out, int maxOut) {
-    const char* opts[] = { "x", "y", "z" };
     int k = 0;
     for (const char* o : opts)
         if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
@@ -3848,14 +3671,41 @@ void cmdWater(int argc, char** argv) {
         consoleLog("water: bad coordinate", 1);
         return;
     }
-    if (!g_world.addWaterSourceAbs(x, y, z)) {
+    if (!g_world.setLargeAbs(x, y, z, MAT_WATER)) {
         consoleLog("water: refused (cell not free?)", 1);
         return;
     }
+    save_journal_large(x, y, z, MAT_WATER);
+    g_world.addWaterSourceAbs(x, y, z);
     save_journal_water_source(x, y, z, true);
+    g_fluid.invalidateSources();
     worldEdited();
-    consoleLogf(3, "water source at %lld %lld %lld", (long long)x, (long long)y,
-                (long long)z);
+    consoleLogf(3, "water block + source at %lld %lld %lld", (long long)x,
+                (long long)y, (long long)z);
+}
+
+void cmdSand(int argc, char** argv) {
+    if (argc != 4) { consoleLog("usage: sand <x> <y> <z>   (adds a sand source)", 1); return; }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("sand: bad coordinate", 1);
+        return;
+    }
+    if (!g_world.setLargeAbs(x, y, z, MAT_SAND)) {
+        consoleLog("sand: refused (cell not free?)", 1);
+        return;
+    }
+    save_journal_large(x, y, z, MAT_SAND);
+    g_world.addWaterSourceAbs(x, y, z);
+    save_journal_water_source(x, y, z, true);
+    g_fluid.invalidateSources();
+    worldEdited();
+    consoleLogf(3, "sand block + source at %lld %lld %lld", (long long)x,
+                (long long)y, (long long)z);
 }
 
 void cmdDewater(int argc, char** argv) {
@@ -3984,7 +3834,11 @@ void cmdTime(int argc, char** argv) {
             if (end && !*end && v >= 0.f && v < 600.f) t = v;
         }
         if (t < 0) { consoleLog("time set: expected 0..600, hh:mm or day/noon/night", 1); return; }
-        g_dayTime = t;
+        // Keep the absolute day count: the lunar cycle and star rotation are
+        // functions of the continuous clock, only the time-of-day phase is
+        // set. Resetting the clock to 0..600 made the moon jump every command.
+        const double day = floor(g_dayTime / 600.0);
+        g_dayTime = day * 600.0 + t;
         consoleLogf(3, "time set to %02d:%02d",
                     ((int)dayClockMinutes(g_dayTime) / 60) % 24,
                     (int)dayClockMinutes(g_dayTime) % 60);
@@ -4188,8 +4042,7 @@ void cmdBackend(int argc, char** argv) {
         return;
     }
     consoleLogf(0, "backend %s",
-                g_cfg.renderBackend == RT_BACKEND_OPTIX ? "OptiX" :
-                g_cfg.renderBackend == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA");
+                rt_backend_name(g_cfg.renderBackend));
 }
 
 void cmdGpu(int argc, char** argv) {
@@ -4340,9 +4193,36 @@ void cmdProbes(int argc, char** argv) {
 void cmdBodies(int argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "clear")) {
         size_t n = entityCount();
-        entitiesClear();
+        entitiesClearInWorld(g_world);
+        g_grabBody = -1;
         worldEdited();
         consoleLogf(3, "cleared %d rigid bodies", (int)n);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "spawn")) {
+        float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+        float3 fwd = playerForward(g_player);
+        Pick pk;
+        int lx, ly, lz;
+        if (worldRaycast(g_world, eye, fwd, PICK_DIST, pk)) {
+            lx = pk.cx + (int)pk.nx;
+            ly = pk.cy + (int)pk.ny + 1;
+            lz = pk.cz + (int)pk.nz;
+        } else {
+            lx = (int)floorf(g_player.pos.x + fwd.x * 3.f);
+            ly = (int)floorf(g_player.pos.y + 1.f);
+            lz = (int)floorf(g_player.pos.z + fwd.z * 3.f);
+        }
+        BoxSel sel;
+        sel.set(lx, ly, lz, lx + 1, ly + 1, lz + 1);
+        for (int z = lz; z <= lz + 1; ++z)
+            for (int x = lx; x <= lx + 1; ++x)
+                for (int y = ly; y <= ly + 1; ++y)
+                    g_world.setLargeLocal(x, y, z, MAT_GOLD);
+        int idx = entityPhysicalize(g_world, sel);
+        if (idx < 0) { consoleLog("bodies spawn: could not physicalize", 1); return; }
+        worldEdited();
+        consoleLogf(3, "spawned 2x2x2 gold body #%d at %d %d %d", idx, lx, ly, lz);
         return;
     }
     consoleLogf(0, "%d rigid bodies", (int)entityCount());
@@ -4355,10 +4235,17 @@ void cmdBodies(int argc, char** argv) {
     }
 }
 
-void cmdFluid(int, char**) {
-    consoleLogf(0, "fluid: %d cells, %d sources, %d ticks%s",
-                (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
-                (int)g_fluid.ticksDone(), g_fluid.active() ? "" : "  (idle)");
+void cmdFluid(int argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "clear")) {
+        g_fluid.clear(g_world);
+        worldEdited();
+        consoleLog("fluid: particles and written small cells cleared", 3);
+        return;
+    }
+    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s",
+                (int)g_fluid.cellCount(), (int)g_fluid.particleCount(),
+                (int)g_fluid.sourceCount(), (int)g_fluid.ticksDone(),
+                g_fluid.active() ? "" : "  (idle)");
 }
 
 void cmdStats(int, char**) {
@@ -4388,6 +4275,18 @@ void cmdStats(int, char**) {
                 mins % 60, ph, pm, g_weather.name());
 }
 
+void cmdClean(int argc, char** argv) {
+    if (argc >= 2)
+        g_cfg.cleanMode = !strcmp(argv[1], "on") || !strcmp(argv[1], "1");
+    else
+        g_cfg.cleanMode = !g_cfg.cleanMode;
+    rt_set_trace_dist(g_cfg.cleanMode ? fminf(g_cfg.traceDist, 160.f)
+                                      : g_cfg.traceDist);
+    config_save();
+    consoleLogf(0, "clean mode %s (deterministic 1-spp frames)",
+                g_cfg.cleanMode ? "on" : "off");
+}
+
 void cmdPerf(int, char**) {
     consoleLogf(0, "frame %.1f ms (work %.1f)  res %dx%d  scale %.2f (adaptive %.2f%s)",
                 g_frameMs, g_frameWorkMs, rt_width(), rt_height(),
@@ -4403,9 +4302,19 @@ void cmdPerf(int, char**) {
     else
         consoleLogf(0, "cost model: not learned yet (needs two settled sizes)");
     consoleLogf(0, "backend %s  gpu mode %d  vsync %d  cap %d",
-                rt_backend() == RT_BACKEND_OPTIX ? "OptiX" :
-                rt_backend() == RT_BACKEND_RT3 ? "RT3" : "CUDA DDA",
+                rt_backend_name(rt_backend()),
                 rt_gpu_mode(), g_cfg.vsync, g_cfg.maxFps);
+    if (rt_pass_timing_enabled()) {
+        RtPassTimes t = rt_pass_times();
+        if (t.frames > 0)
+            consoleLogf(0, "gpu trace %.1f  history %.1f  denoise %.1f  present %.1f  cpu %.1f ms (n=%d)",
+                        (double)t.trace, (double)t.history, (double)t.denoise,
+                        (double)t.present, (double)t.cpu, t.frames);
+        else
+            consoleLogf(0, "gpu pass timing: no frames collected yet");
+    } else {
+        consoleLogf(0, "gpu pass timing off (run with VOXELRT_PASS_TIMING=1)");
+    }
 }
 
 // ---- registration -----------------------------------------------------------
@@ -4436,7 +4345,8 @@ void registerConsoleCommands() {
     reg("sphere", nullptr, "<x> <y> <z> <r> [material]", "place a decorative sphere", cmdSpherePlace, completeMat);
     reg("spheres", nullptr, "[limit]", "list spheres, nearest first", cmdSpheres);
     reg("delsphere", nullptr, "<index>", "remove a sphere", cmdDelSphere);
-    reg("water", nullptr, "<x> <y> <z>", "add a fluid source", cmdWater);
+    reg("water", nullptr, "<x> <y> <z>", "pour a water block (source)", cmdWater);
+    reg("sand", nullptr, "<x> <y> <z>", "pour a sand block (source)", cmdSand);
     reg("dewater", nullptr, "<x> <y> <z>", "remove a fluid source", cmdDewater);
     // selection
     reg("sel", nullptr, "info|translate|rotate|mirror|scale|stamp|fill|clear", "selection transforms", cmdSel, completeSelSub);
@@ -4462,10 +4372,11 @@ void registerConsoleCommands() {
     reg("screenshot", nullptr, "", "save the frame (like F2)", cmdScreenshot);
     reg("stats", nullptr, "", "world / window / sim summary", cmdStats);
     reg("perf", nullptr, "", "frame timing + cost model + adaptive state", cmdPerf);
+    reg("clean", nullptr, "[on|off]", "deterministic 1-spp clean frames (Plan B)", cmdClean);
     reg("reset", nullptr, "", "restart the path-trace accumulation", cmdReset);
     reg("probes", nullptr, "[reset|info]", "irradiance probe cache (+ live readback)", cmdProbes);
-    reg("bodies", nullptr, "[clear]", "rigid bodies (hand tool)", cmdBodies);
-    reg("fluid", nullptr, "", "fluid simulation status", cmdFluid);
+    reg("bodies", nullptr, "[clear|spawn]", "rigid bodies (hand tool)", cmdBodies);
+    reg("fluid", nullptr, "[clear]", "fluid status / clear particles", cmdFluid);
     reg("quit", "exit", "", "save and close the game", cmdQuit);
 }
 
@@ -4518,44 +4429,14 @@ bool gameTeleportAbs(int64_t bx, int64_t by, int64_t bz,
     return true;
 }
 
-// Test hook: replay a scripted timeline through the controller state machine.
-// Each entry is one frame: {rendered, converged, moving, frameMs}. Returns the
-// adaptive scale after the last frame, or -1 when it ever went out of the
-// clamp range (a walk outside [0.35, 1] is always a bug). Lives in the same
-// translation unit because the controller's state is file-local.
-float adaptiveSimulate(const int* rendered, const int* converged,
-                       const int* moving, const float* frameMs, int frames) {
-    const int savedDisabled = g_cfg.adaptiveRes;
-    const int savedApp = g_app;
-    // reset the file-local controller state through the public interface
-    g_cfg.adaptiveRes = 0; g_app = APP_MENU; stepAdaptiveResolution(true, false, false, 0.f);
-    g_cfg.adaptiveRes = 1; g_app = APP_GAME;
-    float out = 1.f;
-    for (int i = 0; i < frames; ++i) {
-        stepAdaptiveResolution(rendered[i] != 0, converged[i] != 0, moving[i] != 0,
-                               frameMs[i]);
-        out = g_adaptiveScale;
-        if (out < 0.3499f || out > 1.0001f) { out = -1.f; break; }
-    }
-    g_cfg.adaptiveRes = savedDisabled ? 1 : 0;
-    g_app = (AppState)savedApp;
-    return out;
-}
-
-
 // ------------------------------------------------------------------ main
-// VOXELRT_TEST_MAIN lets a unit test link this file for the adaptive
-// controller and supply its own entry point (see src/test_adaptive.cpp).
-#if defined(VOXELRT_TEST_MAIN)
-#define VOXELRT_MAIN voxelrt_main_unused
-#else
-#define VOXELRT_MAIN main
-#endif
-int VOXELRT_MAIN() {
+int main() {
     mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
     rt_set_pool_slots((int)g_cfg.subdivPoolSlots); // sub-grid pool capacity
     rt_enable_light_cache(g_cfg.lightCache != 0);  // stable-light cache toggle
+    // per-pass GPU timings in the FRAME panel and `perf`; off unless asked
+    if (getenv("VOXELRT_PASS_TIMING")) rt_set_pass_timing(true);
     // renderer backend: software DDA by default; VOXELRT_BACKEND=optix (or 1)
     // switches to the per-chunk hardware ray tracing path, VOXELRT_BACKEND=rt3
     // (or 2) to the VoxelRT3 cell/cluster topology
@@ -4630,9 +4511,10 @@ int VOXELRT_MAIN() {
     const double splashT0 = nowSeconds();
     if (!rt_init(rw, rh)) { fprintf(stderr, "rt_init failed\n"); return 1; }
     fprintf(stderr,"renderer: backend %s, %d GPU(s)\n",
-            rt_backend()==RT_BACKEND_OPTIX?"OptiX":(rt_backend()==RT_BACKEND_RT3?"RT3":"CUDA DDA"),
+            rt_backend_name(rt_backend()),
             rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
+    slideshowInit(); // scan config/slideshow once; images decode lazily
     // keep the card on screen through the slow CPU work, with its sweep
     // running: a frozen splash reads as a hang
     auto splashPump = [&](float close) {
@@ -4694,20 +4576,21 @@ int VOXELRT_MAIN() {
     // hand the display back to the configured pacing
     g_appliedVsync = g_cfg.vsync;
     glxSwapInterval(g_cfg.vsync ? 1 : 0);
-    // VOXELRT_SMOKE_UI=options|graphics|renderer|... opens that screen right
+    // VOXELRT_SMOKE_UI=render|interface|hardware|controls|legal|... opens that screen right
     // after start, so smoke runs can capture the UI without input.
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
-        if (!strcmp(sui, "options") || !strcmp(sui, "graphics") ||
-            !strcmp(sui, "renderer") || !strcmp(sui, "overlay") ||
-            !strcmp(sui, "infra") || !strcmp(sui, "keybind") ||
-            !strcmp(sui, "legal")) {
+        if (!strcmp(sui, "options") || !strcmp(sui, "render") ||
+            !strcmp(sui, "graphics") || !strcmp(sui, "renderer") ||
+            !strcmp(sui, "atmosphere") || !strcmp(sui, "interface") ||
+            !strcmp(sui, "overlay") || !strcmp(sui, "hardware") ||
+            !strcmp(sui, "infra") || !strcmp(sui, "controls") ||
+            !strcmp(sui, "keybind") || !strcmp(sui, "legal")) {
             uiShowOptions();
-            // tab order: 0 Graphics, 1 Overlay, 2 Renderer, 3 Infra, 4 Keybind
-            if (!strcmp(sui, "overlay"))  uiOptionsTab(1);
-            if (!strcmp(sui, "renderer")) uiOptionsTab(2);
-            if (!strcmp(sui, "infra"))    uiOptionsTab(3);
-            if (!strcmp(sui, "keybind"))  uiOptionsTab(4);
-            if (!strcmp(sui, "legal"))    uiOptionsTab(5);
+            // tab order: 0 Render, 1 Interface, 2 Hardware, 3 Controls, 4 Legal
+            if (!strcmp(sui, "interface") || !strcmp(sui, "overlay")) uiOptionsTab(1);
+            if (!strcmp(sui, "hardware") || !strcmp(sui, "infra"))    uiOptionsTab(2);
+            if (!strcmp(sui, "controls") || !strcmp(sui, "keybind"))  uiOptionsTab(3);
+            if (!strcmp(sui, "legal"))                                uiOptionsTab(4);
         }
         // scroll the options content by N wheel notches (for smoke checks)
         if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))
@@ -4788,7 +4671,11 @@ int VOXELRT_MAIN() {
         // CPU on an empty frame. The UI is paced to 60 Hz instead: smooth
         // enough for a menu, and quiet on the machine.
         const bool uiBlocking = uiPauseOpen() || uiOptionsOpen();
-        paceFrame(prevFrameStart, uiBlocking ? 60 : g_cfg.maxFps);
+        {
+            int cap = uiBlocking ? 60 : g_cfg.maxFps;
+            if (g_app == APP_MENU && g_cfg.menuMode == 1 && cap == 0) cap = 60;
+            paceFrame(prevFrameStart, cap);
+        }
         const auto frameStart = std::chrono::steady_clock::now();
         auto tNow = frameStart;
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
@@ -4833,21 +4720,64 @@ int VOXELRT_MAIN() {
                     st.meshMs, st.gasMs, st.iasMs, st.tlasMs, st.totalMs);
         }
 
+        g_animTime += dt; // wind, waves and cloud animation keep moving when time is paused
+        // The cloud drift is the INTEGRAL of the wind speed, never
+        // animTime * speed. The weather blend and the WIND SPEED option change
+        // the speed at run time while animTime is thousands of seconds old, so
+        // animTime * speed jumped by (delta speed * animTime): the clouds
+        // raced for the whole ~10 s blend and then looked normal again.
+        g_windTime += (double)dt * currentWindSpeed();
         if (g_app == APP_GAME) {
-            // advance the day/night clock + total open time
+            // advance the solar clock + total open time. Do not wrap at one
+            // day: the lunar month and star rotation need the running count.
             g_dayTime += dt * g_cfg.timeSpeed;
-            if (g_dayTime >= 600.0) g_dayTime -= 600.0;
             g_playSeconds += dt;
             probeDaylightTick(g_world, g_dayTime);   // stable-light invalidation
 
             // incremental autosave every 3 s
             saveAccum += dt;
-            if (saveAccum >= 3.0) { saveAccum = 0; save_flush(g_world, collectState()); }
+            if (saveAccum >= 3.0) {
+                saveAccum = 0;
+                // Dynamic geometry is derived state: the set snapshot must
+                // not freeze a water surface or the air a body happens to
+                // occupy into permanent terrain. Lift those cells out for
+                // the duration of the flush, then put them back exactly.
+                struct SavedCell { int sx, sy, sz; uint8_t m; };
+                std::vector<SavedCell> dynamic;
+                const int64_t oxs = g_world.originBlockX() * SUB_SCALE;
+                const int64_t oys = g_world.originBlockY() * SUB_SCALE;
+                const int64_t ozs = g_world.originBlockZ() * SUB_SCALE;
+                auto addCell = [&](int64_t ax, int64_t ay, int64_t az) {
+                    const int sx = (int)(ax - oxs), sy = (int)(ay - oys),
+                              sz = (int)(az - ozs);
+                    const uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
+                    if (m != MAT_EMPTY) dynamic.push_back({sx, sy, sz, m});
+                };
+                for (const I64Key& k : g_fluid.ownedCells()) addCell(k.x, k.y, k.z);
+                for (size_t bi = 0; bi < entityCount(); ++bi) {
+                    const VoxelBody* b = entityGet((size_t)bi);
+                    if (!b) continue;
+                    for (int64_t k : b->stamped) {
+                        int64_t x = (k >> 42) & 0x1FFFFF, y = (k >> 21) & 0x1FFFFF,
+                                z = k & 0x1FFFFF;
+                        if (x & 0x100000) x |= ~0x1FFFFFLL;
+                        if (y & 0x100000) y |= ~0x1FFFFFLL;
+                        if (z & 0x100000) z |= ~0x1FFFFFLL;
+                        addCell(x, y, z);
+                    }
+                }
+                g_world.setTransientWrites(true);
+                for (const SavedCell& c : dynamic)
+                    g_world.setSmallLocal(c.sx, c.sy, c.sz, MAT_EMPTY);
+                save_flush(g_world, collectState());
+                for (const SavedCell& c : dynamic)
+                    g_world.setSmallLocal(c.sx, c.sy, c.sz, c.m);
+                g_world.setTransientWrites(false);
+            }
         } else {
             // menu background clock (always alive, at least 4X)
             g_menuDayTime += dt * (g_cfg.timeSpeed > 0.01f ? g_cfg.timeSpeed : 4.0f);
             probeDaylightTick(g_menuWorld, (float)g_menuDayTime);
-            if (g_menuDayTime >= 600.0) g_menuDayTime -= 600.0;
         }
 
         processEvents();
@@ -4957,8 +4887,12 @@ int VOXELRT_MAIN() {
                 stepLoading();
                 drawLoadingScreen();
             } else {
-                renderMenuFrame();
-                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                if (g_cfg.menuMode == 1) {
+                    slideshowDraw(g_winW, g_winH, dt);
+                } else {
+                    renderMenuFrame();
+                    blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                }
                 stepLoading();
                 drawLoadingScreen();
             }
@@ -4971,8 +4905,14 @@ int VOXELRT_MAIN() {
         // ============================== main menu frame
         if (g_app == APP_MENU) {
             titleIntroUpdate(dt);
-            renderMenuFrame();
-            blitFrame(rt_gl_active()?nullptr:rt_pixels());
+            if (g_cfg.menuMode == 1) {
+                // slideshow background: the image is drawn instead of the
+                // ray-traced demo world, the menu UI stays on top
+                slideshowDraw(g_winW, g_winH, dt);
+            } else {
+                renderMenuFrame();
+                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+            }
             uiDraw();
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
             glXSwapBuffers(g_dpy,g_win);
@@ -5107,14 +5047,9 @@ int VOXELRT_MAIN() {
                     keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN]))
                     g_player.waterInput = -1.f;
             }
-            playerStep(g_player, g_world, dt);
-            g_particles.update(g_world, dt);
-            splashOnWaterCrossing(g_player);
-            // the fluid simulation: a bounded tick, so a big spill cannot
-            // stall the frame
-            if (g_fluid.tick(g_world, dt, g_player.pos) > 0) worldEdited();
             // the tool layer: continuous brush strokes, define-tool box
-            // selection, and the rigid bodies
+            // selection, and the rigid bodies. It runs before the fixed-step
+            // physics so a grab/physicalize is seen by the same substep.
             toolTick(dt);
             if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
                 g_selDragging) {
@@ -5123,9 +5058,16 @@ int VOXELRT_MAIN() {
                 // point of the drag never wanders
                 if (defineCell(cx, cy, cz)) g_sel.dragTo(cx, cy, cz);
             }
-            entitiesTick(g_world, g_player, dt,
-                         g_player.pos + f3(0, Player::EYE, 0),
-                         playerForward(g_player));
+            // Clear weather drives evaporation; the fluid only ages water
+            // particles while the sky is clear.
+            g_fluid.setClearWeather(g_weather.cur == W_CLEAR);
+            // One unified fixed-step world: player, debris, fluid and rigid
+            // bodies share the clock and the impulse solver.
+            if (g_physics.step(g_world, g_player, g_particles, g_fluid, dt,
+                               g_player.pos + f3(0, Player::EYE, 0),
+                               playerForward(g_player)))
+                worldEdited(false);
+            splashOnWaterCrossing(g_player);
             // ---- weather: re-sample the biome twice a second, tick the
             // state machine every frame, rain/snow through the particles
             double wnow = nowSeconds();
@@ -5139,6 +5081,16 @@ int VOXELRT_MAIN() {
             }
             g_weather.update(g_weatherBiome, dt);
             weatherPrecip(dt);
+            float curRain = (g_weather.precip == 1)
+                ? clampf(g_weather.precipRate / 200.f, 0.f, 1.f) : 0.f;
+            if (curRain > 0.1f) {
+                g_prevRain = fmaxf(g_prevRain, curRain);
+            } else if (g_prevRain > 0.1f) {
+                g_rainbowAmount = fminf(1.f, g_rainbowAmount + dt * 0.6f);
+                if (g_rainbowAmount >= 0.99f) g_prevRain = 0.f;
+            } else if (g_rainbowAmount > 0.f) {
+                g_rainbowAmount = fmaxf(0.f, g_rainbowAmount - dt / 45.f);
+            }
         }
 
         // smoke runs can walk the player, to measure the moving-view cost
@@ -5210,6 +5162,13 @@ int VOXELRT_MAIN() {
         bool timeFlowing = g_cfg.timeSpeed > 0.01f;
         static int previousCloudCache=g_cfg.cloudCache;
         if(previousCloudCache!=g_cfg.cloudCache){previousCloudCache=g_cfg.cloudCache;g_needReset=true;g_frozen=false;}
+        static AtmoParams prevAtmoCfg = buildAtmoFromConfig(false);
+        static bool prevAtmoInit = false;
+        AtmoParams curAtmoCfg = buildAtmoFromConfig(false);
+        if (prevAtmoInit && memcmp(&curAtmoCfg, &prevAtmoCfg, sizeof(AtmoParams)) != 0) {
+            g_accumSamples = 0; g_frozen = false; g_needReset = true;
+        }
+        prevAtmoCfg = curAtmoCfg; prevAtmoInit = true;
         bool postChanged=g_prevExposure>=0 &&
             (fabsf(exposure-g_prevExposure)>1e-4f || fabsf(g_cfg.contrast-g_prevContrast)>1e-4f ||
              g_cfg.renderDenoise!=g_prevDenoise || g_cfg.tonemapCurve!=g_prevTonemap ||
@@ -5219,7 +5178,7 @@ int VOXELRT_MAIN() {
              g_cfg.renderBurst!=g_prevBurst || g_cfg.renderFreeze!=g_prevFreeze || g_cfg.renderBounces!=g_prevBounces ||
              g_cfg.shadowsEnabled!=g_prevShadows || g_cfg.giEnabled!=g_prevGi || g_cfg.aoEnabled!=g_prevAo ||
              g_cfg.cloudQuality!=g_prevCloudQ || fabsf(g_cfg.cloudDensity-g_prevCloudDensity)>1e-4f ||
-             fabsf(g_cfg.windSpeed-g_prevWind)>1e-4f || fabsf(g_cfg.maxAccumFrames-g_prevMaxAccum)>1e-4f)) {
+             fabsf(g_cfg.maxAccumFrames-g_prevMaxAccum)>1e-4f)) {
             g_accumSamples=0;g_frozen=false;g_needReset=true;
         }
         g_prevExposure = exposure;
@@ -5236,7 +5195,6 @@ int VOXELRT_MAIN() {
         g_prevAo = g_cfg.aoEnabled;
         g_prevCloudQ = g_cfg.cloudQuality;
         g_prevCloudDensity = g_cfg.cloudDensity;
-        g_prevWind = g_cfg.windSpeed;
         g_prevTonemap = g_cfg.tonemapCurve;
         g_prevDenoiseS = g_cfg.denoiseStrength;
         g_prevDenoiseR = g_cfg.denoiseRadius;
@@ -5261,7 +5219,6 @@ int VOXELRT_MAIN() {
         // This frame's accumulation is capped: its picture is settled, either
         // frozen (time paused) or a small EMA around a converged image (time
         // flowing). The adaptive resolution decides only on such frames.
-        bool convergedNow = false;
 
         if (moved) {
             g_accumFrame = 1;
@@ -5285,10 +5242,8 @@ int VOXELRT_MAIN() {
                 // Time flows, but once the accumulation is capped the picture
                 // is settled (a small EMA tracks the sun): that is the frame
                 // whose cost describes the view, so report it as converged.
-                if (g_accumSamples >= maxAccum) convergedNow = true;
             } else {
                 blend = (float)spp / (float)g_accumSamples;
-                if (g_accumSamples >= maxAccum) convergedNow = true;
                 // The freeze is ONE-WAY per view: g_frozen is only cleared by a
                 // new view or a scene edit (the moved branch and the
                 // invalidations above), never by a slow frame - so the converged
@@ -5309,6 +5264,7 @@ int VOXELRT_MAIN() {
         cam.exposure = exposure;
         cam.contrast = g_cfg.contrast;
         cam.dayTime = (float)g_dayTime;
+        cam.animTime = (float)g_animTime;
         cam.blend = blend;
         cam.originX = (float)g_world.originX();
         cam.originY = (float)g_world.originY();
@@ -5319,7 +5275,7 @@ int VOXELRT_MAIN() {
         // Water is built from the DOUBLE window origin: the wave phase is
         // reduced host-side so it stays exact where the float origin would not
         // (see water.h).
-        setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
+        setWaterParams(cam, g_animTime, g_world.originX(), g_world.originZ());
         cam.width = rt_width(); cam.height = rt_height();
         cam.spp = spp;
         cam.denoise = g_cfg.renderDenoise;
@@ -5329,16 +5285,33 @@ int VOXELRT_MAIN() {
         cam.ao = g_cfg.aoEnabled;
         cam.cloudQuality = g_cfg.cloudQuality;
         cam.cloudDensity = g_cfg.cloudDensity * g_weather.cloudMul;
-        cam.windSpeed = g_cfg.windSpeed * g_weather.windMul;
+        cam.windTime = (float)g_windTime;
         cam.cloudTowers = g_weather.cloudTowers;
         cam.overcast = g_weather.overcast;
         cam.fogDensity = g_weather.fog;
+        cam.atmo = buildAtmoFromConfig(true);
         cam.tonemapCurve = g_cfg.tonemapCurve;
         cam.denoiseStrength = g_cfg.denoiseStrength;
         cam.denoiseRadius = g_cfg.denoiseRadius;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
+        if (g_cfg.cleanMode) {
+            // Plan B: one deterministic sample, no history. Probes are read
+            // authoritatively (the loading screen warms them), refraction and
+            // clouds are deterministic, so this frame is complete as drawn.
+            cam.deterministic = 1;
+            cam.spp = 1;
+            cam.blend = 1.f;
+            cam.reproject = 0;
+            cam.resetHistory = 1;
+            cam.frame = 1;
+            cam.cloudCache = 1;
+            if (cam.denoiseRadius > 2) cam.denoiseRadius = 2;
+            // The far LOD covers beyond this, so the shorter fine budget does
+            // not show as a cutoff; it keeps the frame inside 70 fps.
+            rt_set_trace_dist(fminf(g_cfg.traceDist, 160.f));
+        }
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;
         if(rendering && !mapFullscreenOpen()){rt_render(cam);g_forceRender=false;}
@@ -5353,8 +5326,17 @@ int VOXELRT_MAIN() {
             const bool viewMovingNow = resetHistory ||
                 len3(eye - prevEyeBefore) > 1e-5f ||
                 len3(cfwd - prevFwdBefore) > 1e-5f;
-            stepAdaptiveResolution(rendering, g_frozen, viewMovingNow,
-                                   rendering ? g_frameWorkMs : 0.f);
+            // clean frames are settled by construction: let the controller
+            // measure every one of them, and don't treat camera motion as a
+            // cheap sample (the cost does not depend on it any more)
+            const float measuredWorkMs = rendering
+                ? std::chrono::duration<float>(
+                      std::chrono::steady_clock::now() - frameStart).count() * 1000.f
+                : 0.f;
+            stepAdaptiveResolution(rendering,
+                                   g_cfg.cleanMode ? true : g_frozen,
+                                   g_cfg.cleanMode ? false : viewMovingNow,
+                                   measuredWorkMs, frameDt);
         }
 
         // display: frame + scene depth + break-debris + voxel outline +
@@ -5366,7 +5348,10 @@ int VOXELRT_MAIN() {
         // skip is what keeps a frozen frame at ~0.05 ms instead of ~4 ms).
         const uint64_t displayedSerial = rt_frame_serial();
         const unsigned char* scenePixels = rt_gl_active()?nullptr:rt_pixels();
-        const float* sceneDepth = (!rt_gl_active() && rendering) ? rt_depth() : nullptr;
+        // On the GL-interop path the depth lives in g_pixelBuffers[1] and
+        // blitSceneDepth() rasterises it from that PBO. The host path can
+        // reuse the last readback even on a frozen frame.
+        const float* sceneDepth = rt_gl_active() ? nullptr : rt_depth();
         blitFrame(scenePixels);
         blitSceneDepth(sceneDepth, displayedSerial);
         drawParticles(cam);

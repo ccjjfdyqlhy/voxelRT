@@ -1,5 +1,6 @@
 #include "textures.h"
 #include "renderer.h"
+#include "platform.h"   // platCaseInsensitiveEqual
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -95,7 +96,7 @@ void tex_load_all() {
         size_t len = strlen(n);
         if (len < 5) continue;
         const char* ext = n + len - 4;
-        if (strcasecmp(ext, ".ppm") != 0) continue;
+        if (!platCaseInsensitiveEqual(ext, ".ppm")) continue;
         names.emplace_back(n);
     }
     closedir(d);

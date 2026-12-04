@@ -23,6 +23,7 @@
 #include "../world.h"
 #include "../mesh.h"
 #include "../water.h"
+#include "../platform.h"   // platExecutableDir: the PTX sits next to the exe
 
 #include <optix.h>
 #include <optix_stubs.h>
@@ -37,9 +38,6 @@
 #include <map>
 #include <string>
 #include <vector>
-
-#include <limits.h>
-#include <unistd.h>
 
 #define CUDA_CHECK(x)                                                        \
     do {                                                                     \
@@ -133,6 +131,7 @@ struct Plan {
     // exactly the cells it has not applied yet.
     std::vector<std::pair<uint64_t, uint64_t>> dirtyQueue;   // (version, cell)
     bool fullRebuild = true;
+    bool sceneChanged = false;
     uint64_t version = 0;                // bumped for every new plan
 };
 
@@ -213,16 +212,10 @@ using VoxelSbtRecord = SbtRecord<VoxelRecord>;
 
 std::string findPtx() {
     std::vector<std::string> dirs;
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        std::string p = exe;
-        size_t s = p.rfind('/');
-        if (s != std::string::npos) {
-            dirs.push_back(p.substr(0, s));
-            dirs.push_back(p.substr(0, s) + "/..");
-        }
+    const std::string exeDir = platExecutableDir();
+    if (!exeDir.empty() && exeDir != ".") {
+        dirs.push_back(exeDir);
+        dirs.push_back(exeDir + "/..");
     }
     dirs.push_back(".");
     for (const auto& d : dirs) {
@@ -430,7 +423,8 @@ bool initRuntime() {
     pc.numPayloadValues = 4;
     pc.numAttributeValues = 2;
     pc.pipelineLaunchParamsVariableName = "launchParams";
-    pc.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    pc.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE |
+                               OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
 
     OptixModuleCompileOptions mc = {};
     mc.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
@@ -477,7 +471,7 @@ bool initRuntime() {
     lp.maxTraceDepth = 1;
     OptixProgramGroup programs[] = { g.raygen, g.miss, g.hit, g.hitSphere };
     logSize = sizeof(log);
-    OPTIX_CHECK(optixPipelineCreate(g.ctx, &pc, &lp, programs, 3, log, &logSize, &g.pipeline));
+    OPTIX_CHECK(optixPipelineCreate(g.ctx, &pc, &lp, programs, 4, log, &logSize, &g.pipeline));
 
     OptixStackSizes stack{};
     for (auto grp : programs) OPTIX_CHECK(optixUtilAccumulateStackSizes(grp, &stack, g.pipeline));
@@ -578,6 +572,8 @@ bool buildSphereGas(Device& dev, const WorldGPU& gpu, double offsetX, double off
 
 // ---------------------------------------------------------------------- API
 bool rt3_sync_world(World& w) {
+    const bool sceneChanged = g_planWorld && g_planWorld != &w;
+    if (sceneChanged) g_plan = Plan{}; // never reuse another scene's geometry
     g_planWorld = &w;
     Plan p;
     p.cX = w.winChunksX; p.cY = w.winChunksY; p.cZ = w.winChunksZ;
@@ -599,7 +595,8 @@ bool rt3_sync_world(World& w) {
 
     // the cells whose content changed
     const bool sizeChanged = (p.cX != g_plan.cX || p.cY != g_plan.cY || p.cZ != g_plan.cZ);
-    p.fullRebuild = !g_plan.valid || sizeChanged;
+    p.fullRebuild = !g_plan.valid || sizeChanged || sceneChanged;
+    p.sceneChanged = sceneChanged;
     for (int slot : w.pendingMeshChunks()) {
         int wx, wy, wz;
         w.windowChunkCoords(slot, wx, wy, wz);
@@ -662,6 +659,25 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     CUDA_CHECK(cudaGetDevice(&device));
     if ((int)g_devices.size() <= device) g_devices.resize(device + 1);
     Device& dev = g_devices[device];
+    if (p.sceneChanged) {
+        for (auto& c : dev.cells) {
+            rt3_mesh_release(c.mesh);
+            if (c.storage) cudaFree((void*)c.storage);
+        }
+        dev.cells.clear();
+        dev.cellIndex.clear();
+        for (auto& cl : dev.clusters) if (cl.storage) cudaFree((void*)cl.storage);
+        dev.clusters.clear();
+        dev.clusterIndex.clear();
+        if (dev.tlasInstances) cudaFree((void*)dev.tlasInstances);
+        dev.tlasInstances = 0;
+        dev.tlas = {};
+        dev.hitRecords.clear();
+        dev.appliedVersion = 0;
+        dev.pendingDirty.clear();
+        dev.pendingFull = true;
+        dev.structuresDirty = true;
+    }
 
     // ---- the floating origin: the structures and the camera live in world
     // coordinates, relative to a rebase point that follows the camera. The
@@ -724,19 +740,30 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     bool cellsChanged = false;
     std::vector<uint64_t> wanted = p.keys;
     std::sort(wanted.begin(), wanted.end());
-    // drop the cells that left the window
-    for (size_t i = dev.cells.size(); i-- > 0;) {
-        Cell& c = dev.cells[i];
-        if (!std::binary_search(wanted.begin(), wanted.end(), cellKey(c.cx, c.cy, c.cz))) {
-            rt3_mesh_release(c.mesh);
-            if (c.storage) cudaFree((void*)c.storage);
-            dev.cellIndex.erase(cellKey(c.cx, c.cy, c.cz));
-            dev.cells[i] = Cell{};
-            dev.cells.erase(dev.cells.begin() + i);
-            dev.structuresDirty = true;
-            cellsChanged = true;
-        }
+    // drop the cells that left the window. Erasing from the middle shifts
+    // every later element, so rebuild cellIndex from scratch afterwards; the
+    // old code kept the pre-erase indices and then wrote through an
+    // out-of-range one during mesh/readiness updates.
+    std::vector<size_t> leaving;
+    for (size_t i = 0; i < dev.cells.size(); ++i) {
+        const Cell& c = dev.cells[i];
+        const uint64_t key = cellKey(c.cx, c.cy, c.cz);
+        if (!std::binary_search(wanted.begin(), wanted.end(), key))
+            leaving.push_back(i);
     }
+    for (size_t k = leaving.size(); k-- > 0;) {
+        const size_t i = leaving[k];
+        Cell& c = dev.cells[i];
+        rt3_mesh_release(c.mesh);
+        if (c.storage) cudaFree((void*)c.storage);
+        dev.cells[i] = Cell{};
+        dev.cells.erase(dev.cells.begin() + (ptrdiff_t)i);
+        dev.structuresDirty = true;
+        cellsChanged = true;
+    }
+    dev.cellIndex.clear();
+    for (size_t i = 0; i < dev.cells.size(); ++i)
+        dev.cellIndex[cellKey(dev.cells[i].cx, dev.cells[i].cy, dev.cells[i].cz)] = (int)i;
     // add the cells that entered the window
     for (uint64_t key : p.keys) {
         if (dev.cellIndex.count(key)) continue;
@@ -1011,7 +1038,7 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
     stats.tlasMs = msSince(t2);
 
     // ---- the shader binding table
-    if (cellsChanged) {
+    if (cellsChanged || p.fullRebuild) {
         dev.hitRecords.assign(hitCount * sizeof(VoxelSbtRecord), 0);
         VoxelSbtRecord* records = (VoxelSbtRecord*)dev.hitRecords.data();
         for (size_t i = 0; i < dev.cells.size(); ++i) {
@@ -1092,7 +1119,9 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     CUDA_CHECK(cudaGetDevice(&device));
     if ((int)g_devices.size() <= device) return false;
     Device& dev = g_devices[device];
-    if (!dev.tlas) return false;
+    // An all-air scene has no TLAS. The raygen still has to run so the sky
+    // and far-LOD terrain are drawn; traceScene skips optixTrace when the
+    // handle is zero.
 
     // the camera moves from window local to world coordinates, and from
     // there relative to the floating origin

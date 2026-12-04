@@ -35,8 +35,7 @@
 #include <string>
 #include <vector>
 
-#include <limits.h>
-#include <unistd.h>
+#include "platform.h"   // platExecutableDir: the PTX sits next to the exe
 
 #define CUDA_CHECK(x)                                                        \
     do {                                                                     \
@@ -172,16 +171,10 @@ std::vector<CUdeviceptr> g_retired;
 
 std::string findPtx() {
     std::vector<std::string> dirs;
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        std::string p = exe;
-        size_t s = p.rfind('/');
-        if (s != std::string::npos) {
-            dirs.push_back(p.substr(0, s));
-            dirs.push_back(p.substr(0, s) + "/..");
-        }
+    const std::string exeDir = platExecutableDir();
+    if (!exeDir.empty() && exeDir != ".") {
+        dirs.push_back(exeDir);
+        dirs.push_back(exeDir + "/..");
     }
     dirs.push_back(".");
     for (const auto& d : dirs) {
@@ -855,7 +848,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- LOD swap: coarse per-cell GAS swapped into the cluster IAS
-        double lodIasMs = -1, lodTlasMs = -1;
+        double lodIasMs = -1;
         if (cfg.doLod) {
             auto lt = Clock::now();
             for (size_t ci = 0; ci < scene.cells.size(); ++ci) {
@@ -998,10 +991,11 @@ int main(int argc, char** argv) {
         }
 
         if (csv) {
-            fprintf(csv, "%llu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.2f,%.3f,%u,%u,%.3f\n",
+            fprintf(csv, "%llu,%d,%d,%d,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.4f,%.2f,%.3f,%llu,%llu,%.3f\n",
                     scene.triCount, cfg.bounces, gx * gz, scene.clusterX * scene.clusterZ,
                     gasMs, iasMs, tlasMs, flatGasMs, multi.medianMs, directMs, flatMs,
-                    multi.mrayPerS, multi.nsPerRay, multi.hits, multi.checksum, lodIasMs);
+                    multi.mrayPerS, multi.nsPerRay, (unsigned long long)multi.hits,
+                    (unsigned long long)multi.checksum, lodIasMs);
         }
 
         freeScene(scene);
