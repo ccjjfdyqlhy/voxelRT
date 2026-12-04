@@ -226,7 +226,7 @@ static int adaptiveStep(float est, float budget, float scale, float lo, float t,
 // frames of one kind (rendered or not), measures the settled cost right as
 // the accumulation caps, decides there, and resizes before the next render.
 void stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
-                            float frameMs) {
+                            float frameMs, float frameDt) {
     static int   state = ARS_RESUME;
     static float fast = 0.f;        // fast estimate (drops quickly)
     static float ema = 0.f;         // slow estimate (rises slowly)
@@ -326,7 +326,7 @@ void stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
             if (est < budget * 0.75f && scale < t - 1e-4f &&
                 !g_costModel.unreachable(budget, lo)) {
                 // clear headroom: one step up after it has persisted a second
-                belowBudget += 1.f / 60.f;
+                belowBudget += fmaxf(1e-4f, frameDt);
                 if (belowBudget >= 1.f) {
                     belowBudget = 0.f;
                     float next = adaptiveStepScale(scale, 2.f);
@@ -341,7 +341,14 @@ void stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
             break;
     }
 
-    if (changed) g_adaptiveScale = (scale >= t - 1e-4f) ? 1.f : scale / t;
+    if (changed) {
+        g_adaptiveScale = (scale >= t - 1e-4f) ? 1.f : scale / t;
+        // The next measurement belongs to the new pixel count. Keeping the
+        // old scale's fast/EMA estimates made clean mode chain several
+        // downward steps before the first new-size sample arrived.
+        fast = ema = 0.f;
+        belowBudget = 0.f;
+    }
     g_adaptiveParked = (state == ARS_PARKED) ? 1 : 0;
 
 }

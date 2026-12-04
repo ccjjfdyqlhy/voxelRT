@@ -12,7 +12,8 @@ struct CamParams {
     float3 pos, fwd, right, up;   // window-local camera frame
     float  tanHalfFov, aspect;
     float  exposure;  // tonemap exposure (brightness)
-    float  dayTime;   // seconds; drives sun position, sky, clouds
+    float  dayTime;   // seconds; drives the sun/moon and daylight
+    float  animTime = 0.f; // continuous animation clock (waves, clouds, weather)
     float  blend;     // temporal blend factor (1 = replace, 1/N = accumulate,
                       // small const = EMA for smoothly changing scenes)
     float  originX, originY, originZ; // absolute block coords of the window

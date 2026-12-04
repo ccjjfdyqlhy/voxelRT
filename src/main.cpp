@@ -62,6 +62,7 @@
 #include "rt3/rt3_backend.h"
 #include "world.h"
 #include "physics.h"
+#include "physics/physics_world.h"
 #include "ui.h"
 #include "ui_engine.h"      // g_gameUiHidden (F1 hides the game hotbar)
 #include "tools.h"
@@ -107,11 +108,15 @@ int    g_appliedBackend = 0;   // renderer backend actually in use
 int    g_appliedVsync = -1;    // swap interval we last pushed to GLX
 float  g_appliedGpuSplit = 0.5f;
 double g_menuDayTime = 210.0;
+double g_animTime = 210.0;   // continuous animation clock; not reset at midnight
 unsigned g_menuAccum = 1;
 Player g_player;
 ParticleSystem g_particles;
 // The water the player places flows: see fluid.h.
 FluidSim g_fluid;
+// One fixed-step clock and one contact solver for the player, the rigid
+// bodies, the debris and the fluid (src/physics/physics_world.h).
+phys::PhysicsWorld g_physics;
 
 unsigned g_accumFrame = 1;
 unsigned g_accumSamples = 0; // effective path samples since last camera reset
@@ -132,7 +137,9 @@ constexpr unsigned FRAME_CAP = 1u << 22;
 float    g_zoom = 1.f;        // smoothed zoom factor (1 = normal view)
 float    g_zoomLevel = 0.22f; // zoom depth, wheel-adjustable while zooming
 float    g_prevEffFov = -1.f;
-double   g_dayTime = 210.0;   // world clock (s); 600 s per full day at 1X
+double   g_dayTime = 210.0;   // solar clock (s); 600 s per full day at 1X
+                              // kept continuous so the 8-day moon cycle and
+                              // the diurnal animations never jump at midnight
 double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
 int      g_blockSize = BSIZE_LARGE; // block placement size (Shift+wheel)
@@ -317,6 +324,10 @@ WorldState collectState() {
 void applyState(const WorldState& ws) {
     g_playSeconds = ws.playSeconds;
     g_dayTime = ws.dayTime;
+    // Resume the continuous animation clock for wave, wind and cloud motion.
+    // Play time is the closest thing the old save format stores; dayTime
+    // alone would rewind waves to morning every load.
+    g_animTime = ws.playSeconds > 0.0 ? ws.playSeconds : ws.dayTime;
     g_world.winCX = ws.winCX; g_world.winCY = ws.winCY; g_world.winCZ = ws.winCZ;
     g_player.pos = f3(ws.px, ws.py, ws.pz);
     g_player.vel = f3(ws.vx, ws.vy, ws.vz);
@@ -423,8 +434,12 @@ bool stepLoading() {
         case 0: { // init the world + decide demo vs journal replay
             save_set_scene(g_loadScene);
             save_set_last_scene(g_loadScene);
+            g_fluid = FluidSim{};      // drop the old scene's particles/cells
+            entitiesClear();           // drop the old scene's rigid bodies
             g_world.init();
             g_particles.clear();
+            g_physics.clear();
+            g_grabBody = -1;
             g_worldReady = true;
             g_world.setWindowChunks((int)g_cfg.renderDistChunks);
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
@@ -591,6 +606,7 @@ static void renderLoadingGameFrame() {
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
     cam.dayTime = (float)g_dayTime;
+    cam.animTime = (float)g_animTime;
     cam.blend = 0.12f; // EMA: converges towards the clean frame
     cam.originX = (float)g_world.originX();
     cam.originY = (float)g_world.originY();
@@ -616,7 +632,7 @@ static void renderLoadingGameFrame() {
     cam.cloudCache = g_cfg.cloudCache;
     static int frame = 0;
     cam.frame = ++frame;
-    setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
+    setWaterParams(cam, g_animTime, g_world.originX(), g_world.originZ());
     rt_render(cam);
     ++g_loadLightFrames;
 }
@@ -1214,6 +1230,14 @@ void maybeRecenter(bool syncGPU) {
     g_prevEye.y -= sy;
     g_prevEye.z -= sz; // no accumulation reset: the scene is identical
     g_particles.translate(-sx, -sy, -sz); // debris stays in world space
+    // The define-tool selection is window-local like everything else in
+    // the edit layer. Without this shift it stayed at the old screen spot
+    // and pointed at a different part of the world after a slide.
+    if (g_sel.active) {
+        g_sel.x0 -= (int)sx; g_sel.x1 -= (int)sx; g_sel.ax -= (int)sx;
+        g_sel.y0 -= (int)sy; g_sel.y1 -= (int)sy; g_sel.ay -= (int)sy;
+        g_sel.z0 -= (int)sz; g_sel.z1 -= (int)sz; g_sel.az -= (int)sz;
+    }
     g_world.winCX = ncx;
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
@@ -1329,8 +1353,12 @@ void drawHud(int fps) {
 // bottom-right overlay: the held item plus the current placement size (blocks)
 // or radius (spheres) — the size is what Shift+wheel adjusts
 // ------------------------------------------------------------------ editing
-void worldEdited() {
-    g_world.syncGPU();
+void worldEdited(bool sync = true) {
+    // Fluid voxels change almost every physics tick. Uploading them with the
+    // full non-streaming budget inside the tick stalled the frame and also
+    // defeated the sliding-window streaming budget. The per-frame
+    // syncGPU(true) below takes care of the queued edits.
+    if (sync) g_world.syncGPU();
     g_needReset = true;
 }
 
@@ -1568,7 +1596,8 @@ void doBreak() {
             save_journal_large(ax, ay, az, MAT_EMPTY);
             // breaking a source removes it; the water that flowed out of it
             // is not a source and dries up over the following ticks
-            if (m == MAT_WATER && g_world.isWaterSource(ax, ay, az)) {
+            if ((m == MAT_WATER || m == MAT_SAND) &&
+                g_world.isWaterSource(ax, ay, az)) {
                 g_world.removeWaterSourceAbs(ax, ay, az);
                 save_journal_water_source(ax, ay, az, false);
                 g_fluid.invalidateSources();
@@ -1614,7 +1643,9 @@ void doPlace() {
                     save_journal_large(ax, ay, az, item->mat);
                     // water the player places is a source for the fluid
                     // simulation: it flows and it never runs dry
-                    if (item->mat == MAT_WATER) {
+                    // Water and sand large blocks are poured: the fluid
+                    // simulation converts them into 8^3 small particles.
+                    if (item->mat == MAT_WATER || item->mat == MAT_SAND) {
                         g_world.addWaterSourceAbs(ax, ay, az);
                         save_journal_water_source(ax, ay, az, true);
                         g_fluid.invalidateSources();
@@ -1721,11 +1752,17 @@ void handGrabPress() {
     g_handHitY = g_world.originY() + (double)pk.py;
     g_handHitZ = g_world.originZ() + (double)pk.pz;
     g_handShove = fwd;
-    // the body under the crosshair: grab it
+    // the body under the crosshair: grab it. Move the probe just inside the
+    // hit block (the pick point lies on the outer face) and use floorf, not
+    // a truncating cast, so negative local coordinates do not land outside.
+    const float probe = 0.02f;
     int idx = entityAtCell(
-        g_world.originBlockX() * SUB_SCALE + (int)(pk.px * SUB_SCALE),
-        g_world.originBlockY() * SUB_SCALE + (int)(pk.py * SUB_SCALE),
-        g_world.originBlockZ() * SUB_SCALE + (int)(pk.pz * SUB_SCALE));
+        g_world.originBlockX() * SUB_SCALE +
+            (int)floorf((pk.px - pk.nx * probe) * SUB_SCALE),
+        g_world.originBlockY() * SUB_SCALE +
+            (int)floorf((pk.py - pk.ny * probe) * SUB_SCALE),
+        g_world.originBlockZ() * SUB_SCALE +
+            (int)floorf((pk.pz - pk.nz * probe) * SUB_SCALE));
     if (idx >= 0) {
         g_grabBody = idx;
         entitySetGrab(idx, true);
@@ -1754,11 +1791,12 @@ void handGrabRelease() {
 // RMB: physicalize the current selection into a rigid body.
 void handPhysicalize() {
     if (!g_sel.active) return;                      // nothing to lift
-    int idx = entityPhysicalize(g_world, g_sel);
-    if (idx >= 0) {
+    if (g_grabBody >= 0) {                          // release the old grab first
+        entitySetGrab(g_grabBody, false);
         g_grabBody = -1;
-        g_sel.active = false;
     }
+    int idx = entityPhysicalize(g_world, g_sel);
+    if (idx >= 0) g_sel.active = false;
 }
 
 // ---- precipitation: rain / snow spawned around the player through the
@@ -1779,12 +1817,24 @@ void weatherPrecip(float dt) {
         float y = pc.y + 8.f + (float)(rand() & 63) * 0.08f;
         int sx = (int)floorf(x * SUB_SCALE), sy = (int)floorf(y * SUB_SCALE),
             sz = (int)floorf(z * SUB_SCALE);
-        if (g_world.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) continue; // indoors
+        if (g_world.voxelAtSmall(sx, sy, sz) != MAT_EMPTY) continue;
+        // A single point at the spawn height was not enough: drops spawned
+        // above a roof and fell straight through it. Check the column from
+        // the player's head to the spawn point instead.
+        bool indoors = false;
+        const int headY = (int)floorf((pc.y + 1.6f) * SUB_SCALE);
+        for (int yy = headY; yy <= sy; ++yy)
+            if (g_world.voxelAtSmall(sx, yy, sz) != MAT_EMPTY) {
+                indoors = true;
+                break;
+            }
+        if (indoors) continue;
         if (snow)
             g_particles.spawn(f3(x, y, z),
                               f3(windX * 0.4f + ((rand() & 7) - 3) * 0.12f,
                                  -1.6f, windZ * 0.4f + ((rand() & 7) - 3) * 0.12f),
-                              f3(0.92f, 0.94f, 0.98f), 0.09f, 7.f, false);
+                              f3(0.92f, 0.94f, 0.98f), 0.09f, 7.f, false,
+                              false, true);
         else
             g_particles.spawn(f3(x, y, z),
                               f3(windX, -17.f, windZ),
@@ -2201,6 +2251,18 @@ void refreshInterop(bool allocate=false) {
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
     bool enabled=rt_gl_register_buffers(g_pixelBuffers[0],g_pixelBuffers[1]);
     fprintf(stderr,"display: CUDA/GL interop %s\n",enabled?"enabled":"unavailable, using host readback");
+    // A dual-GPU frame split needs both devices to be usable for presentation.
+    // Without GL interop a stale/dual config can otherwise launch a kernel on
+    // an invalid device ordinal and abort right after the splash. Fall back to
+    // the safe single-GPU path instead.
+    if (!enabled && g_cfg.gpuMode == 2) {
+        g_cfg.gpuMode = 0;
+        g_cfg.gpuSplit = 0.5f;
+        rt_apply_gpu_config(0, g_cfg.gpuSplit);
+        g_appliedGpuMode = 0;
+        g_appliedGpuSplit = g_cfg.gpuSplit;
+        fprintf(stderr, "display: dual GPU needs GL interop; using single GPU0\n");
+    }
     g_uploadedSerial=g_depthUploadSerial=~uint64_t(0);
 }
 int    g_texW = 0, g_texH = 0;
@@ -2271,6 +2333,9 @@ void blitFrame(const unsigned char* pixels) {
 // depth buffer since, the attachment is already correct and only the depth
 // range (which no overlay changes) is restored.
 static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
+    // The depth attachment is cleared unconditionally and re-rasterised
+    // below. Clearing it and then skipping the blit is what let overlay
+    // geometry punch through walls on a frozen frame.
     glClearDepth(1.0);
     glClear(GL_DEPTH_BUFFER_BIT);
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
@@ -2285,18 +2350,17 @@ static void blitSceneDepth(const float* depth, uint64_t depthSerial) {
     glPixelZoom((float)g_winW / rt_width(), (float)g_winH / rt_height());
     glRasterPos2i(0, 0);
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,g_pixelBuffers[1]);
-    // A frame that rendered nothing (a frozen one) leaves the scene depth
-    // exactly as it was. Re-uploading and re-rasterising it costs ~2.5 ms of
-    // every idle frame for a picture pixel-for-pixel identical to the one
-    // already in the depth attachment, so it is skipped when nothing changed.
-    if (depthSerial != g_depthBlitSerial) {
-        if (depth && !rt_gl_active() && g_depthUploadSerial != depthSerial) {
+    // The depth attachment is not guaranteed to survive glXSwapBuffers, and
+    // this function clears it above. Always rasterise the frame's depth (also
+    // on a frozen frame) or the overlays lose all scene occlusion.
+    if (depth || rt_gl_active()) {
+        if (!rt_gl_active() && g_depthUploadSerial != depthSerial) {
             glBufferSubData(GL_PIXEL_UNPACK_BUFFER,0,(size_t)rt_width()*rt_height()*sizeof(float),depth);
             g_depthUploadSerial=depthSerial;
         }
         glDrawPixels(rt_width(),rt_height(),GL_DEPTH_COMPONENT,GL_FLOAT,nullptr);
-        g_depthBlitSerial = depthSerial;
     }
+    g_depthBlitSerial = depthSerial;
     glBindBuffer(GL_PIXEL_UNPACK_BUFFER,0);
     glPixelZoom(1.f, 1.f);
     glPopAttrib(); // restores depth-test/color-mask state
@@ -2390,8 +2454,8 @@ void drawVoxelOutline(const CamParams& cam, const Pick& pk) {
         if (xp || zp) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,maxy,maxz); }
         if (xm || ym) { glVertex3f(minx,miny,minz); glVertex3f(minx,miny,maxz); }
         if (xm || yp) { glVertex3f(minx,maxy,minz); glVertex3f(minx,maxy,maxz); }
-        if (xp || ym) { glVertex3f(maxx,miny,maxz); glVertex3f(maxx,miny,maxz); }
-        if (xp || yp) { glVertex3f(maxx,maxy,maxz); glVertex3f(maxx,maxy,maxz); }
+        if (xp || ym) { glVertex3f(maxx,miny,minz); glVertex3f(maxx,miny,maxz); }
+        if (xp || yp) { glVertex3f(maxx,maxy,minz); glVertex3f(maxx,maxy,maxz); }
         glEnd();
     }
     glLineWidth(1.f);
@@ -2605,11 +2669,15 @@ static void drawParticles(const CamParams& cam) {
     for (int k = 0; k < cnt; ++k) {
         const Particle& pt = p[idx[k]];
         if (pt.emissive || pt.rainStreak) continue;
+        // The CPU raycast used to run for every debris cube every frame and
+        // could generate high-altitude chunks just to find out nobody was
+        // there. A shadow ray that long is only worth tracing for blocks
+        // close to the eye; everything else gets the cheap analytic term.
         float shadow = 1.f;
-        if (L.sunI > 0.02f) {
+        if (L.sunI > 0.02f && len3(pt.pos - cam.pos) < 24.f) {
             Pick pk;
             float3 o = pt.pos + L.sunDir * 0.1f + f3(0, 0.05f, 0);
-            if (worldRaycast(g_world, o, L.sunDir, 64.f, pk)) shadow = 0.f;
+            if (worldRaycast(g_world, o, L.sunDir, 12.f, pk)) shadow = 0.f;
         }
         drawParticleCube(pt, pt.color, L, shadow, true);
     }
@@ -2901,6 +2969,7 @@ void renderMenuFrame() {
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
     cam.dayTime = (float)g_menuDayTime;
+    cam.animTime = (float)g_animTime;
     cam.blend = g_menuAccum==1?1.f:0.12f; // EMA: tracks the moving sun
     cam.originX = (float)g_menuWorld.originX();
     cam.originY = (float)g_menuWorld.originY();
@@ -3591,14 +3660,41 @@ void cmdWater(int argc, char** argv) {
         consoleLog("water: bad coordinate", 1);
         return;
     }
-    if (!g_world.addWaterSourceAbs(x, y, z)) {
+    if (!g_world.setLargeAbs(x, y, z, MAT_WATER)) {
         consoleLog("water: refused (cell not free?)", 1);
         return;
     }
+    save_journal_large(x, y, z, MAT_WATER);
+    g_world.addWaterSourceAbs(x, y, z);
     save_journal_water_source(x, y, z, true);
+    g_fluid.invalidateSources();
     worldEdited();
-    consoleLogf(3, "water source at %lld %lld %lld", (long long)x, (long long)y,
-                (long long)z);
+    consoleLogf(3, "water block + source at %lld %lld %lld", (long long)x,
+                (long long)y, (long long)z);
+}
+
+void cmdSand(int argc, char** argv) {
+    if (argc != 4) { consoleLog("usage: sand <x> <y> <z>   (adds a sand source)", 1); return; }
+    int64_t cbx, cby, cbz, x, y, z;
+    double fx, fy, fz;
+    gameAbsBlock(cbx, cby, cbz);
+    if (!consoleParseCoord(argv[1], cbx, x, fx) ||
+        !consoleParseCoord(argv[2], cby, y, fy) ||
+        !consoleParseCoord(argv[3], cbz, z, fz)) {
+        consoleLog("sand: bad coordinate", 1);
+        return;
+    }
+    if (!g_world.setLargeAbs(x, y, z, MAT_SAND)) {
+        consoleLog("sand: refused (cell not free?)", 1);
+        return;
+    }
+    save_journal_large(x, y, z, MAT_SAND);
+    g_world.addWaterSourceAbs(x, y, z);
+    save_journal_water_source(x, y, z, true);
+    g_fluid.invalidateSources();
+    worldEdited();
+    consoleLogf(3, "sand block + source at %lld %lld %lld", (long long)x,
+                (long long)y, (long long)z);
 }
 
 void cmdDewater(int argc, char** argv) {
@@ -3727,7 +3823,11 @@ void cmdTime(int argc, char** argv) {
             if (end && !*end && v >= 0.f && v < 600.f) t = v;
         }
         if (t < 0) { consoleLog("time set: expected 0..600, hh:mm or day/noon/night", 1); return; }
-        g_dayTime = t;
+        // Keep the absolute day count: the lunar cycle and star rotation are
+        // functions of the continuous clock, only the time-of-day phase is
+        // set. Resetting the clock to 0..600 made the moon jump every command.
+        const double day = floor(g_dayTime / 600.0);
+        g_dayTime = day * 600.0 + t;
         consoleLogf(3, "time set to %02d:%02d",
                     ((int)dayClockMinutes(g_dayTime) / 60) % 24,
                     (int)dayClockMinutes(g_dayTime) % 60);
@@ -4082,9 +4182,36 @@ void cmdProbes(int argc, char** argv) {
 void cmdBodies(int argc, char** argv) {
     if (argc >= 2 && !strcmp(argv[1], "clear")) {
         size_t n = entityCount();
-        entitiesClear();
+        entitiesClearInWorld(g_world);
+        g_grabBody = -1;
         worldEdited();
         consoleLogf(3, "cleared %d rigid bodies", (int)n);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "spawn")) {
+        float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+        float3 fwd = playerForward(g_player);
+        Pick pk;
+        int lx, ly, lz;
+        if (worldRaycast(g_world, eye, fwd, PICK_DIST, pk)) {
+            lx = pk.cx + (int)pk.nx;
+            ly = pk.cy + (int)pk.ny + 1;
+            lz = pk.cz + (int)pk.nz;
+        } else {
+            lx = (int)floorf(g_player.pos.x + fwd.x * 3.f);
+            ly = (int)floorf(g_player.pos.y + 1.f);
+            lz = (int)floorf(g_player.pos.z + fwd.z * 3.f);
+        }
+        BoxSel sel;
+        sel.set(lx, ly, lz, lx + 1, ly + 1, lz + 1);
+        for (int z = lz; z <= lz + 1; ++z)
+            for (int x = lx; x <= lx + 1; ++x)
+                for (int y = ly; y <= ly + 1; ++y)
+                    g_world.setLargeLocal(x, y, z, MAT_GOLD);
+        int idx = entityPhysicalize(g_world, sel);
+        if (idx < 0) { consoleLog("bodies spawn: could not physicalize", 1); return; }
+        worldEdited();
+        consoleLogf(3, "spawned 2x2x2 gold body #%d at %d %d %d", idx, lx, ly, lz);
         return;
     }
     consoleLogf(0, "%d rigid bodies", (int)entityCount());
@@ -4097,10 +4224,17 @@ void cmdBodies(int argc, char** argv) {
     }
 }
 
-void cmdFluid(int, char**) {
-    consoleLogf(0, "fluid: %d cells, %d sources, %d ticks%s",
-                (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
-                (int)g_fluid.ticksDone(), g_fluid.active() ? "" : "  (idle)");
+void cmdFluid(int argc, char** argv) {
+    if (argc >= 2 && !strcmp(argv[1], "clear")) {
+        g_fluid.clear(g_world);
+        worldEdited();
+        consoleLog("fluid: particles and written small cells cleared", 3);
+        return;
+    }
+    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s",
+                (int)g_fluid.cellCount(), (int)g_fluid.particleCount(),
+                (int)g_fluid.sourceCount(), (int)g_fluid.ticksDone(),
+                g_fluid.active() ? "" : "  (idle)");
 }
 
 void cmdStats(int, char**) {
@@ -4200,7 +4334,8 @@ void registerConsoleCommands() {
     reg("sphere", nullptr, "<x> <y> <z> <r> [material]", "place a decorative sphere", cmdSpherePlace, completeMat);
     reg("spheres", nullptr, "[limit]", "list spheres, nearest first", cmdSpheres);
     reg("delsphere", nullptr, "<index>", "remove a sphere", cmdDelSphere);
-    reg("water", nullptr, "<x> <y> <z>", "add a fluid source", cmdWater);
+    reg("water", nullptr, "<x> <y> <z>", "pour a water block (source)", cmdWater);
+    reg("sand", nullptr, "<x> <y> <z>", "pour a sand block (source)", cmdSand);
     reg("dewater", nullptr, "<x> <y> <z>", "remove a fluid source", cmdDewater);
     // selection
     reg("sel", nullptr, "info|translate|rotate|mirror|scale|stamp|fill|clear", "selection transforms", cmdSel, completeSelSub);
@@ -4229,8 +4364,8 @@ void registerConsoleCommands() {
     reg("clean", nullptr, "[on|off]", "deterministic 1-spp clean frames (Plan B)", cmdClean);
     reg("reset", nullptr, "", "restart the path-trace accumulation", cmdReset);
     reg("probes", nullptr, "[reset|info]", "irradiance probe cache (+ live readback)", cmdProbes);
-    reg("bodies", nullptr, "[clear]", "rigid bodies (hand tool)", cmdBodies);
-    reg("fluid", nullptr, "", "fluid simulation status", cmdFluid);
+    reg("bodies", nullptr, "[clear|spawn]", "rigid bodies (hand tool)", cmdBodies);
+    reg("fluid", nullptr, "[clear]", "fluid status / clear particles", cmdFluid);
     reg("quit", "exit", "", "save and close the game", cmdQuit);
 }
 
@@ -4569,21 +4704,58 @@ int main() {
                     st.meshMs, st.gasMs, st.iasMs, st.tlasMs, st.totalMs);
         }
 
+        g_animTime += dt; // wind, waves and cloud animation keep moving when time is paused
         if (g_app == APP_GAME) {
-            // advance the day/night clock + total open time
+            // advance the solar clock + total open time. Do not wrap at one
+            // day: the lunar month and star rotation need the running count.
             g_dayTime += dt * g_cfg.timeSpeed;
-            if (g_dayTime >= 600.0) g_dayTime -= 600.0;
             g_playSeconds += dt;
             probeDaylightTick(g_world, g_dayTime);   // stable-light invalidation
 
             // incremental autosave every 3 s
             saveAccum += dt;
-            if (saveAccum >= 3.0) { saveAccum = 0; save_flush(g_world, collectState()); }
+            if (saveAccum >= 3.0) {
+                saveAccum = 0;
+                // Dynamic geometry is derived state: the set snapshot must
+                // not freeze a water surface or the air a body happens to
+                // occupy into permanent terrain. Lift those cells out for
+                // the duration of the flush, then put them back exactly.
+                struct SavedCell { int sx, sy, sz; uint8_t m; };
+                std::vector<SavedCell> dynamic;
+                const int64_t oxs = g_world.originBlockX() * SUB_SCALE;
+                const int64_t oys = g_world.originBlockY() * SUB_SCALE;
+                const int64_t ozs = g_world.originBlockZ() * SUB_SCALE;
+                auto addCell = [&](int64_t ax, int64_t ay, int64_t az) {
+                    const int sx = (int)(ax - oxs), sy = (int)(ay - oys),
+                              sz = (int)(az - ozs);
+                    const uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
+                    if (m != MAT_EMPTY) dynamic.push_back({sx, sy, sz, m});
+                };
+                for (const I64Key& k : g_fluid.ownedCells()) addCell(k.x, k.y, k.z);
+                for (size_t bi = 0; bi < entityCount(); ++bi) {
+                    const VoxelBody* b = entityGet((size_t)bi);
+                    if (!b) continue;
+                    for (int64_t k : b->stamped) {
+                        int64_t x = (k >> 42) & 0x1FFFFF, y = (k >> 21) & 0x1FFFFF,
+                                z = k & 0x1FFFFF;
+                        if (x & 0x100000) x |= ~0x1FFFFFLL;
+                        if (y & 0x100000) y |= ~0x1FFFFFLL;
+                        if (z & 0x100000) z |= ~0x1FFFFFLL;
+                        addCell(x, y, z);
+                    }
+                }
+                g_world.setTransientWrites(true);
+                for (const SavedCell& c : dynamic)
+                    g_world.setSmallLocal(c.sx, c.sy, c.sz, MAT_EMPTY);
+                save_flush(g_world, collectState());
+                for (const SavedCell& c : dynamic)
+                    g_world.setSmallLocal(c.sx, c.sy, c.sz, c.m);
+                g_world.setTransientWrites(false);
+            }
         } else {
             // menu background clock (always alive, at least 4X)
             g_menuDayTime += dt * (g_cfg.timeSpeed > 0.01f ? g_cfg.timeSpeed : 4.0f);
             probeDaylightTick(g_menuWorld, (float)g_menuDayTime);
-            if (g_menuDayTime >= 600.0) g_menuDayTime -= 600.0;
         }
 
         processEvents();
@@ -4843,14 +5015,9 @@ int main() {
                     keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN]))
                     g_player.waterInput = -1.f;
             }
-            playerStep(g_player, g_world, dt);
-            g_particles.update(g_world, dt);
-            splashOnWaterCrossing(g_player);
-            // the fluid simulation: a bounded tick, so a big spill cannot
-            // stall the frame
-            if (g_fluid.tick(g_world, dt, g_player.pos) > 0) worldEdited();
             // the tool layer: continuous brush strokes, define-tool box
-            // selection, and the rigid bodies
+            // selection, and the rigid bodies. It runs before the fixed-step
+            // physics so a grab/physicalize is seen by the same substep.
             toolTick(dt);
             if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR &&
                 g_selDragging) {
@@ -4859,9 +5026,16 @@ int main() {
                 // point of the drag never wanders
                 if (defineCell(cx, cy, cz)) g_sel.dragTo(cx, cy, cz);
             }
-            entitiesTick(g_world, g_player, dt,
-                         g_player.pos + f3(0, Player::EYE, 0),
-                         playerForward(g_player));
+            // Clear weather drives evaporation; the fluid only ages water
+            // particles while the sky is clear.
+            g_fluid.setClearWeather(g_weather.cur == W_CLEAR);
+            // One unified fixed-step world: player, debris, fluid and rigid
+            // bodies share the clock and the impulse solver.
+            if (g_physics.step(g_world, g_player, g_particles, g_fluid, dt,
+                               g_player.pos + f3(0, Player::EYE, 0),
+                               playerForward(g_player)))
+                worldEdited(false);
+            splashOnWaterCrossing(g_player);
             // ---- weather: re-sample the biome twice a second, tick the
             // state machine every frame, rain/snow through the particles
             double wnow = nowSeconds();
@@ -5059,6 +5233,7 @@ int main() {
         cam.exposure = exposure;
         cam.contrast = g_cfg.contrast;
         cam.dayTime = (float)g_dayTime;
+        cam.animTime = (float)g_animTime;
         cam.blend = blend;
         cam.originX = (float)g_world.originX();
         cam.originY = (float)g_world.originY();
@@ -5069,7 +5244,7 @@ int main() {
         // Water is built from the DOUBLE window origin: the wave phase is
         // reduced host-side so it stays exact where the float origin would not
         // (see water.h).
-        setWaterParams(cam, (double)g_dayTime, g_world.originX(), g_world.originZ());
+        setWaterParams(cam, g_animTime, g_world.originX(), g_world.originZ());
         cam.width = rt_width(); cam.height = rt_height();
         cam.spp = spp;
         cam.denoise = g_cfg.renderDenoise;
@@ -5123,10 +5298,14 @@ int main() {
             // clean frames are settled by construction: let the controller
             // measure every one of them, and don't treat camera motion as a
             // cheap sample (the cost does not depend on it any more)
+            const float measuredWorkMs = rendering
+                ? std::chrono::duration<float>(
+                      std::chrono::steady_clock::now() - frameStart).count() * 1000.f
+                : 0.f;
             stepAdaptiveResolution(rendering,
                                    g_cfg.cleanMode ? true : g_frozen,
                                    g_cfg.cleanMode ? false : viewMovingNow,
-                                   rendering ? g_frameWorkMs : 0.f);
+                                   measuredWorkMs, frameDt);
         }
 
         // display: frame + scene depth + break-debris + voxel outline +
@@ -5138,7 +5317,10 @@ int main() {
         // skip is what keeps a frozen frame at ~0.05 ms instead of ~4 ms).
         const uint64_t displayedSerial = rt_frame_serial();
         const unsigned char* scenePixels = rt_gl_active()?nullptr:rt_pixels();
-        const float* sceneDepth = (!rt_gl_active() && rendering) ? rt_depth() : nullptr;
+        // On the GL-interop path the depth lives in g_pixelBuffers[1] and
+        // blitSceneDepth() rasterises it from that PBO. The host path can
+        // reuse the last readback even on a frozen frame.
+        const float* sceneDepth = rt_gl_active() ? nullptr : rt_depth();
         blitFrame(scenePixels);
         blitSceneDepth(sceneDepth, displayedSerial);
         drawParticles(cam);
