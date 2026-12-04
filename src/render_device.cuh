@@ -2274,6 +2274,10 @@ __device__ inline void probeAdd(float4* pr, float3 radiance) {
 }
 
 // ------------------------------------------------------------- path trace
+// Low-spec route: how much of the sky ambient a downward-facing surface gets
+// back from the ground. Roughly a typical outdoor ground albedo.
+constexpr float kLowSpecGround = 0.30f;
+
 struct RenderOpts {
     int   bounces;      // max path depth (>= 1)
     int   shadows;      // 0/1 sun shadow rays
@@ -2285,6 +2289,7 @@ struct RenderOpts {
     float fogDensity;   // aerial fog extinction (weather)
     int   underwater;   // 1 = the eye is below the water surface
     int   deterministic; // 1 = no stochastic shading (clean per-frame mode)
+    int   lowSpec;      // 1 = low-spec route: no traced bounce, hemisphere ambient
     // the camera and the size of one pixel at unit distance: the wave field
     // fades out the waves that are too short to be resolved
     float3 camPos;
@@ -2830,7 +2835,11 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 int    sMedium = medium;       // medium the sun ray is in
                 Ray sr{ hit.pos + nl * 1e-4f, sky.sunDir };
                 Hit sh;
-                for (int k = 0; k < 8; ++k) { // cost cap: 8 crossings = 4 panes
+                // Low-spec: one crossing. A pane or a water body still lets
+                // the sun through once (so glass and shallow water keep their
+                // light), but a stack of panes no longer costs eight traces.
+                const int sunCap = opts.lowSpec ? 1 : 8;
+                for (int k = 0; k < sunCap; ++k) { // cost cap: 8 crossings = 4 panes
                     if (!traceScene(w,sr,sh,pathLimit,sMedium)) {
                         float3 sun = ts;
                         if (tw > 0.f) {
@@ -2891,7 +2900,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                     int sMedium = medium;
                     Ray sr{hit.pos + nl * 1e-4f, sky.moonDir};
                     Hit msh;
-                    for (int k = 0; k < 8; ++k) {
+                    const int moonCap = opts.lowSpec ? 1 : 8;
+                    for (int k = 0; k < moonCap; ++k) {
                         if (!traceScene(w, sr, msh, pathLimit, sMedium)) {
                             if (tw > 0.f) {
                                 float3 Tr = waterTransmittance(tw);
@@ -2926,8 +2936,25 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         float3 amb = (sky.atmo.model == ATMO_ECLIPSE)
             ? sky.ambientSky
             : lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f), sky.daylight);
-        if (!opts.gi) amb = amb * 0.15f; // no indirect light: faint floor
-        if (opts.ao) {
+        if (opts.lowSpec) {
+            // Low-spec ambient: a hemisphere term, the way a rasterizer lights
+            // a surface when nothing is traced for it. A face looking up sees
+            // the whole sky dome, a face looking down sees only what the
+            // ground reflects back, and a wall sits in between. This is what
+            // replaces the traced bounce, so it must NOT be scaled down the way
+            // the plain GI-off floor is (that floor exists only to keep a
+            // bounce-less frame from going black, and it leaves every shadow
+            // pitch black).
+            const float up = nl.y * 0.5f + 0.5f;        // 0 = down, 1 = up
+            const float3 ground = amb * kLowSpecGround;  // ground-reflected
+            amb = lerp3(ground, amb, up);
+        } else if (!opts.gi) {
+            amb = amb * 0.15f; // no indirect light: faint floor
+        }
+        // Low-spec always occludes: without a traced bounce the hemisphere
+        // ambient is the only depth cue a crease has, and an unoccluded
+        // ambient reads as a flat wash.
+        if (opts.ao || opts.lowSpec) {
             // cheap contact occlusion: 4 hemisphere rays, 1.5-unit radius.
             // The probe travels in the medium the shaded point sits in, and
             // the medium's own exit interface does not occlude (it IS the
@@ -2990,7 +3017,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // GI off means no indirect diffuse transport at all. The old code
         // skipped the probe cache but still continued the full multi-bounce
         // diffuse path, so turning GI off was slower than leaving it on.
-        if (!opts.gi) { flushProbe(); break; }
+        if (!opts.gi || opts.lowSpec) { flushProbe(); break; }
         T = T * albedo;
         pendingAlbedo = albedo;
         bouncedDiffuse=true;
@@ -3096,6 +3123,7 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.fogDensity   = cam.fogDensity;
     opts.underwater   = cam.underwater;
     opts.deterministic = cam.deterministic;
+    opts.lowSpec      = cam.lowSpec;
     opts.camPos       = cam.pos;
     opts.pixAngle     = 2.f * cam.tanHalfFov / (float)max(cam.height, 1);
 
