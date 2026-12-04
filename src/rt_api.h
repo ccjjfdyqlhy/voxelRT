@@ -35,6 +35,11 @@ struct CamParams {
     int    bounces = 6;      // max path bounce depth (>= 1)
     int    shadows = 1;      // 0/1 sun shadow rays
     int    gi = 1;           // 0/1 indirect ambient light
+    int    lowSpec = 0;      // 0/1 low-spec route: the path ends at the first
+                             // diffuse hit, ambient is a hemisphere term instead
+                             // of a traced bounce, and the frame gets the bloom
+                             // chain instead of the ATrous denoiser
+    float  bloom = 0.f;      // bloom strength (0 = off); the low-spec profile sets it
     int    ao = 0;           // 0/1 contact occlusion sampling
     int    cloudQuality = 2; // 0 off / 1 planar / 2 volumetric (CQ_*)
     float  cloudDensity = 1.f; // cloud density multiplier
@@ -152,6 +157,19 @@ const float4* probes = nullptr;
     // its end (mapped VRM garbage, or a fault when the layout leaves a hole)
     int probeCap = 0;
 };
+
+// The low-spec render route. Applied on top of a camera that was already
+// filled from the config: it leaves the user's settings alone in g_cfg and
+// only overrides what this frame does, so switching the mode off restores the
+// previous look exactly. What it changes:
+//   - one deterministic sample, no temporal history and no reprojection: the
+//     frame is complete as drawn, so nothing has to converge
+//   - no denoiser: a deterministic frame carries no noise to remove
+//   - no traced bounce (gi off, depth 1): the diffuse path ends at the first
+//     hit and the shader lights it with a hemisphere ambient + cheap AO
+//   - planar clouds instead of the volumetric slab
+//   - the bloom pyramid instead of the ATrous pass
+void               rt_apply_low_spec(CamParams& cam);
 
 bool               rt_init(int w, int h);
 struct TestRay { float3 origin, direction; };

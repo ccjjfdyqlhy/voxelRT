@@ -644,6 +644,7 @@ static void renderLoadingGameFrame() {
     static int frame = 0;
     cam.frame = ++frame;
     setWaterParams(cam, g_animTime, g_world.originX(), g_world.originZ());
+    if (g_cfg.lowSpec) rt_apply_low_spec(cam);
     rt_render(cam);
     ++g_loadLightFrames;
 }
@@ -3003,6 +3004,7 @@ void renderMenuFrame() {
     cam.cloudCache=g_cfg.cloudCache;
     cam.frame = g_menuAccum;
     if (g_menuAccum < FRAME_CAP) g_menuAccum++; // keep RNG patterns fresh
+    if (g_cfg.lowSpec) rt_apply_low_spec(cam);
     rt_render(cam);
 }
 
@@ -3898,6 +3900,7 @@ const CfgNum CFGS[] = {
     { "trace", "<blocks>", "GPU ray trace distance", 1, &g_cfg.traceDist, 16, 1024 },
     { "shadows", "[on|off]", "sun shadow rays", 2, &g_cfg.shadowsEnabled, 0, 1 },
     { "gi", "[on|off]", "indirect ambient light", 2, &g_cfg.giEnabled, 0, 1 },
+    { "lowspec", "[on|off]", "low-spec route: no traced GI, hemisphere ambient + AO, bloom", 2, &g_cfg.lowSpec, 0, 1 },
     { "ao", "[on|off]", "contact occlusion sampling", 2, &g_cfg.aoEnabled, 0, 1 },
     { "denoise", "[on|off]", "ATrous edge-aware denoiser", 2, &g_cfg.renderDenoise, 0, 1 },
     { "denoisestrength", "<0.4..2>", "denoiser edge sigma scale", 1, &g_cfg.denoiseStrength, 0.4f, 2.f },
@@ -5311,6 +5314,17 @@ int main() {
             // The far LOD covers beyond this, so the shorter fine budget does
             // not show as a cutoff; it keeps the frame inside 70 fps.
             rt_set_trace_dist(fminf(g_cfg.traceDist, 160.f));
+        }
+        if (g_cfg.lowSpec) {
+            // The low-spec route wins over every other quality setting: it is
+            // a whole pipeline, not one more knob. g_cfg keeps the user's
+            // values, so switching it off restores the previous look.
+            rt_apply_low_spec(cam);
+            rt_set_trace_dist(fminf(g_cfg.traceDist, 160.f));
+            { static int once=0; if(once++<2) fprintf(stderr,"GAMEDBG lowspec applied: gi=%d bounces=%d denoise=%d bloom=%f det=%d\n",(int)cam.gi,(int)cam.bounces,(int)cam.denoise,(double)cam.bloom,(int)cam.deterministic); }
+        } else if (!g_cfg.cleanMode) {
+            // neither mode shortens the budget: give the user's value back
+            rt_set_trace_dist(g_cfg.traceDist);
         }
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;

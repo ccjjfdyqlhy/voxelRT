@@ -21,10 +21,14 @@ static void ppm(const char* path,const unsigned char* p,int w,int h) {
     fclose(f);
 }
 int main(int argc,char** argv) {
-    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0,farRadius=96,clouds=2,shadows=1,ao=0,bounces=6,clean=0,window=48,skysteps=6,cloudq=2;
+    int gpu=0,width=640,height=360,frames=61,spp=2,gi=1,cache=0,history=0,lod=0,reference=0,optix=0,motion=0,golden=0,rt3=0,farRadius=96,clouds=2,shadows=1,ao=0,bounces=6,clean=0,lowspec=0,window=48,skysteps=6;
+    // its own declaration: one type-specifier applies to the whole list
+    // above, so a float here would be truncated to an int.
+    float bloom=-1.f; int cloudq=-1; // -1 = leave the cloud quality alone
+    float moveStep=.01f; // camera travel per frame while --motion is on
     const char* workload="demo";const char* image=nullptr;float dayTime=210.f,fog=0.f;
     for(int i=1;i<argc;++i) {
-        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --clean 0|1 --image FILE.ppm --fog DENSITY --far-radius CHUNKS");return 0;}
+        const char* key=argv[i];if(!strcmp(key,"--help")){puts("voxelbench --time SECONDS --gpu 0|1|2 --width N --height N --frames N --spp N --gi 0|1 --cloud-cache 0|1 --history 0|1 --lod 0|1 --reference 0|1 --optix 0|1 --rt3 0|1 --scene demo|sky|terrain|far|ocean|islands --motion 0|1 --golden 0|1 --clean 0|1 --lowspec 0|1 --bloom STRENGTH --image FILE.ppm --fog DENSITY --far-radius CHUNKS");return 0;}
         if(i+1==argc){fprintf(stderr,"missing value for %s\n",key);return 2;}
         const char* v=argv[++i];
         if(!strcmp(key,"--gpu"))gpu=atoi(v);else if(!strcmp(key,"--cloud"))clouds=atoi(v);else if(!strcmp(key,"--shadows"))shadows=atoi(v);else if(!strcmp(key,"--ao"))ao=atoi(v);else if(!strcmp(key,"--bounces"))bounces=atoi(v);else if(!strcmp(key,"--width"))width=atoi(v);
@@ -34,7 +38,7 @@ int main(int argc,char** argv) {
         else if(!strcmp(key,"--lod"))lod=atoi(v);else if(!strcmp(key,"--reference"))reference=atoi(v);
         else if(!strcmp(key,"--optix"))optix=atoi(v);else if(!strcmp(key,"--rt3"))rt3=atoi(v);else if(!strcmp(key,"--scene"))workload=v;
         else if(!strcmp(key,"--motion"))motion=atoi(v);else if(!strcmp(key,"--golden"))golden=atoi(v);
-        else if(!strcmp(key,"--clean"))clean=atoi(v);else if(!strcmp(key,"--window"))window=atoi(v);else if(!strcmp(key,"--skysteps"))skysteps=atoi(v);else if(!strcmp(key,"--cloudq"))cloudq=atoi(v);else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--far-radius"))farRadius=atoi(v);else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else if(!strcmp(key,"--fog"))fog=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
+        else if(!strcmp(key,"--clean"))clean=atoi(v);else if(!strcmp(key,"--lowspec"))lowspec=atoi(v);else if(!strcmp(key,"--bloom"))bloom=(float)atof(v);else if(!strcmp(key,"--window"))window=atoi(v);else if(!strcmp(key,"--skysteps"))skysteps=atoi(v);else if(!strcmp(key,"--cloudq"))cloudq=atoi(v);else if(!strcmp(key,"--movestep"))moveStep=(float)atof(v);else if(!strcmp(key,"--image"))image=v;else if(!strcmp(key,"--far-radius"))farRadius=atoi(v);else if(!strcmp(key,"--time"))dayTime=(float)atof(v);else if(!strcmp(key,"--fog"))fog=(float)atof(v);else {fprintf(stderr,"unknown option %s\n",key);return 2;}
     }
     if(width<16||height<16||width>4096||height>2160||frames<1||frames>10000||spp<1||spp>64)return 2;
     materials_load();   // keep the benchmark on the game's table
@@ -46,7 +50,8 @@ int main(int argc,char** argv) {
     c.width=width;c.height=height;c.aspect=float(width)/height;c.tanHalfFov=tanf(.61086524f);
     c.exposure=1.15f;c.contrast=1.2f;c.dayTime=dayTime;c.blend=1;c.frame=1;c.rngSeed=123;c.fogDensity=fog;
     c.spp=spp;c.bounces=bounces;c.gi=gi;c.shadows=shadows;c.ao=ao;c.cloudQuality=2;c.cloudCache=cache;c.reproject=history;c.reference=reference;
-    if(clean){c.deterministic=1;c.spp=1;c.blend=1;c.reproject=0;c.cloudCache=1;c.frame=1;if(c.denoiseRadius>1)c.denoiseRadius=1;c.atmo.skySteps=skysteps;c.cloudQuality=cloudq;rt_set_trace_dist(160);}
+    if(lowspec){rt_apply_low_spec(c);rt_set_trace_dist(160);if(bloom>=0.f)c.bloom=bloom;if(cloudq>=0)c.cloudQuality=cloudq;}
+    if(clean){c.deterministic=1;c.spp=1;c.blend=1;c.reproject=0;c.cloudCache=1;c.frame=1;if(c.denoiseRadius>1)c.denoiseRadius=1;c.atmo.skySteps=skysteps;c.cloudQuality=cloudq>=0?cloudq:2;rt_set_trace_dist(160);}
     if(!strcmp(workload,"demo")||!strcmp(workload,"sky")) {
         w.buildDemo();if(!strcmp(workload,"sky"))target=f3(64,70,87);
     } else if(!strcmp(workload,"ocean")) {
@@ -164,7 +169,7 @@ int main(int argc,char** argv) {
         size_t farBytes=0;for(int i=0;i<w.farLOD().bandCount;++i)farBytes+=w.farLOD().bands[i].cells.size();
         printf("far_build_wait_ms=%.3f grid=%d bands=%d memory_bytes=%zu\n",elapsed(t),w.farLOD().size,w.farLOD().bandCount,farBytes);}
     for(int i=0;i<50;++i){++c.frame;rt_render(c);}std::vector<double> times;
-    for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=.01f;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
+    for(int i=0;i<frames;++i){++c.frame;if(history||motion){c.pos.x+=moveStep;c.resetHistory=0;}t=Clock::now();rt_render(c);times.push_back(elapsed(t));}
     std::sort(times.begin(),times.end());double sum=0;for(auto ms:times)sum+=ms;
     printf("scene=%s backend=%s gpu=%d resolution=%dx%d spp=%d gi=%d shadows=%d ao=%d bounces=%d clouds=%d cache=%d history=%d lod=%d reference=%d fog=%.5f median_ms=%.4f mean_ms=%.4f p95_ms=%.4f\n",workload,rt_backend()==RT_BACKEND_OPTIX?"optix":(rt_backend()==RT_BACKEND_RT3?"rt3":"dda"),rt_gpu_mode(),width,height,spp,gi,shadows,ao,bounces,clouds,cache,history,lod,reference,fog,times[times.size()/2],sum/times.size(),times[(times.size()-1)*95/100]);
     if(rt_backend()==RT_BACKEND_RT3) {
