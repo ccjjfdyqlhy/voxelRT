@@ -108,10 +108,14 @@ procedurally generated world and arbitrary-precision coordinates.
   leaving the surface throws a splash of droplets, and the whole image is
   attenuated and tinted when the eye goes under.
 - **Flowing water**: water the player places is a *source* and feeds a
-  bounded cellular-automaton fluid simulation that runs at a fixed tick rate
-  with a per-tick budget, so a big spill settles over a few ticks instead of
-  stalling the frame. The sea and the lakes are scenery: they are not
-  sources and never drain. Sources are journalled with the save, the flow
+  bounded small-block particle fluid that runs at 120 Hz with a per-tick
+  particle budget, so a big spill settles instead of stalling the frame.
+  A placed water or sand block breaks into 8^3 small particles. The particles
+  are the authoritative state and are voxelized back for rendering and saving;
+  water spreads into a layer and evaporates in clear weather, sand keeps a
+  pile with an angle of repose. The sea and the lakes are scenery:
+  they are not sources and never drain. Sources are journalled with the save,
+  the flow
   they produce is derived (and carried by the chunk snapshots), so a reload
   brings the whole thing back.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
@@ -275,6 +279,13 @@ ordered from the largest change to the smallest:
 The other tabs are **INTERFACE** (crosshair, voxel outline, placement
 preview), **HARDWARE** (GPU strategy and the live hardware monitor),
 **CONTROLS** (key bindings) and **LEGAL**.
+
+**INTERFACE** also chooses the main-menu background: **HOME BACKGROUND** is
+the ray-traced sandbox or a slideshow. The slideshow scans
+`config/slideshow` next to the executable for PNG files, so you can drop your
+own images there and press **RESCAN** to pick them up. **SLIDE SECONDS** sets
+the dwell time, **SLIDE ORDER** chooses sequential or random playback, and
+every change is a 0.5 s fade through black.
 
 Click the left half of a cycling box to step down, the right half to step up.
 Every row is saved instantly.
@@ -477,20 +488,28 @@ src/                 game: main loop, world, physics, UI, renderer, config, save
   test_optimizations.cpp  GPU regression suite
   world.cpp          infinite chunked world + picking + savegame interface
   terrain.cpp        realistic terrain system (heightmap, biomes, caves, decor)
-  physics.cpp        AABB player physics (large + small blocks + spheres,
-                     plus momentum exchange with the rigid bodies)
-  particles.cpp      break-debris particles (voxel collision, GL overlay)
+  physics/           the unified particle physics: one fixed-step clock and one
+                     impulse solver for every dynamic entity
+  physics/player.cpp capsule player body (large + small blocks + spheres,
+                     momentum exchange with the rigid bodies and the fluid)
+  physics/debris.cpp break-debris particles (voxel collision, GL overlay)
+  physics/physics_world.cpp  fixed-step world, debris particle solver,
+                     fluid particle view and buoyancy/drag coupling
+  physics/solver.cpp shared equal/opposite impulse contact solver + ledger
+  physics/rigid.cpp  voxel rigid bodies: impulse dynamics at the contact
+                     point, sleep + bake back into the save
+  physics/fluid.cpp  the small-block particle fluid (water pressure, sand
+                     falling cells, evaporation, voxelization)
   water.h            the shared wave field + water optics constants
                      (one field for the renderer AND the physics)
-  fluid.cpp          the fluid simulation (sources, levels, bounded tick)
   test_water.cpp     headless water tests (waves, buoyancy, swimming, fluid)
   tools.cpp          the three edit tools: single, brush, define/hand
                      (the define transforms mirror the v2sl ops)
-  entities.cpp       voxel rigid bodies: impulse dynamics at the contact
-                     point, sleep + bake back into the save
   weather.cpp        biome-driven weather state machine (clouds, fog,
                      overcast, precipitation), eased over ~10 s
   test_entities.cpp  headless rigid-body tests (entitytest)
+  physics/test_particle_physics.cpp  headless solver/particle tests
+                     (particletest)
   ui_engine.h/.cpp   the shared UI engine: animation kernel, drawing
                      primitives, screen manager, input dispatch
   ui_game.cpp        hotbar, the Alt inventory column, the item catalog
@@ -575,5 +594,8 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
 Implementation notes and reproducible measurements: [`docs/render-optimization.md`](docs/render-optimization.md).
 The water model (optics, swimming, the fluid simulation) and its measurements:
 [`docs/water.md`](docs/water.md).
+The unified particle physics (water/sand small particles, rigid bodies, debris,
+120 Hz clock) and how to test it in game:
+[`docs/particle-physics.md`](docs/particle-physics.md).
 
 Next-stage engine plan (RT Core grid ray tracing, VoxelRT3): [`docs/rt-core-engine-plan.md`](docs/rt-core-engine-plan.md).
