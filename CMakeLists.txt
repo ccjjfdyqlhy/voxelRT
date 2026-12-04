@@ -172,7 +172,8 @@ add_library(voxel_core STATIC
     src/terrain.cpp
     src/savegame.cpp
     src/textures.cpp
-    src/mesh.cpp)
+    src/mesh.cpp
+    src/physics/solver.cpp)
 target_include_directories(voxel_core PUBLIC src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
 target_link_libraries(voxel_core PUBLIC CUDA::cudart)
 target_compile_options(voxel_core PRIVATE ${VOXELRT_CXX_O3})
@@ -183,9 +184,10 @@ add_executable(voxelrt
     src/app_state.cpp
     src/rt3/rt3_backend.cu
     src/rt3/rt3_mesh.cu
-    src/physics.cpp
+    src/physics/player.cpp
+    src/physics/physics_world.cpp
     src/tools.cpp
-    src/entities.cpp
+    src/physics/rigid.cpp
     src/weather.cpp
     src/ui_engine.cpp
     src/ui_game.cpp
@@ -198,8 +200,8 @@ add_executable(voxelrt
     src/title_intro.cpp
     src/splash.cpp
     src/config.cpp
-    src/particles.cpp
-    src/fluid.cpp
+    src/physics/debris.cpp
+    src/physics/fluid.cpp
     src/hwinfo.cpp
     src/rt_optix.cpp
     src/renderer.cu
@@ -306,9 +308,9 @@ enable_testing()
 add_test(NAME render_regression COMMAND voxelregress)
 
 # Water model and swimming physics (headless, CPU only).
-add_executable(voxelwatertest src/test_water.cpp src/physics.cpp src/tools.cpp src/entities.cpp
-    src/weather.cpp src/renderer.cu src/fluid.cpp
-    src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+add_executable(voxelwatertest src/test_water.cpp src/physics/player.cpp src/tools.cpp src/physics/rigid.cpp
+    src/weather.cpp src/renderer.cu src/physics/fluid.cpp src/physics/debris.cpp
+    src/physics/physics_world.cpp src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_link_libraries(voxelwatertest PRIVATE voxel_core)
 
 target_include_directories(voxelwatertest PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -321,9 +323,9 @@ add_test(NAME water_physics COMMAND voxelwatertest)
 set_tests_properties(water_physics PROPERTIES TIMEOUT 120)
 
 # Voxel rigid-body physics (entities): physicalize, fall, impulse, bake.
-add_executable(entitytest src/test_entities.cpp src/physics.cpp src/tools.cpp src/entities.cpp
-    src/weather.cpp src/renderer.cu src/fluid.cpp
-    src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+add_executable(entitytest src/test_entities.cpp src/physics/player.cpp src/tools.cpp src/physics/rigid.cpp
+    src/weather.cpp src/renderer.cu src/physics/fluid.cpp src/physics/debris.cpp
+    src/physics/physics_world.cpp src/rt_optix.cpp src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_link_libraries(entitytest PRIVATE voxel_core)
 
 target_include_directories(entitytest PRIVATE src ${OPTIX_INCLUDE_DIR})
@@ -334,6 +336,22 @@ target_compile_options(entitytest PRIVATE
     ${VOXELRT_CUDA_OPT})
 add_test(NAME entity_physics COMMAND entitytest)
 set_tests_properties(entity_physics PROPERTIES TIMEOUT 120)
+
+# Unified particle physics: shared impulse solver, debris voxel collision,
+# fixed-step world and the fluid particle view.
+add_executable(particletest src/physics/test_particle_physics.cpp
+    src/physics/player.cpp src/physics/rigid.cpp src/physics/debris.cpp
+    src/physics/fluid.cpp src/physics/physics_world.cpp src/tools.cpp
+    src/weather.cpp src/renderer.cu src/rt_optix.cpp
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_link_libraries(particletest PRIVATE voxel_core)
+target_include_directories(particletest PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(particletest PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(particletest voxelrt_optix_ptx)
+target_compile_options(particletest PRIVATE ${VOXELRT_CXX_O3} ${VOXELRT_CUDA_OPT})
+add_test(NAME particle_physics COMMAND particletest)
+set_tests_properties(particle_physics PROPERTIES TIMEOUT 120)
+
 # Config table round trip: every key written and read back (CPU only).
 add_executable(configtest src/test_config.cpp src/config.cpp)
 target_link_libraries(configtest PRIVATE voxel_core)

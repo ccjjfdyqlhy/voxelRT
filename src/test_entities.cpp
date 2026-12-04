@@ -18,6 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
+#include <cstdint>
 
 static int g_failed = 0;
 static void require(bool ok, const char* what) {
@@ -39,7 +41,7 @@ int main() {
 
     World w;
     w.init();
-    w.setWindowChunks(16);
+    w.setWindowChunks(32);
     // Find a column of guaranteed air: the terrain generator fills the
     // window, so a fixed altitude is NOT air - scan the column and place the
     // platform well above whatever the terrain reaches.
@@ -98,6 +100,35 @@ int main() {
             fabsf(b->comLocal.z - comExpect.z) < 1e-3f,
             "COM at the box centre");
 
+    // ---- 1b. the stamped body must keep its real size. comLocal and the
+    // cell indices are SMALL cells while b.p* is in BLOCKS; a missing
+    // small->block conversion used to stamp the body eight times too large,
+    // which is what made a physicalized build look enlarged and broken into
+    // separate, spaced-out blocks.
+    {
+        Player probe{};
+        probe.pos = f3(-50.f, 1.f, -50.f);
+        entitiesTick(w, probe, 1.f / 60.f, f3(0, -100.f, 0), f3(0, 1, 0));
+        int64_t mn[3] = { INT64_MAX, INT64_MAX, INT64_MAX };
+        int64_t mx[3] = { INT64_MIN, INT64_MIN, INT64_MIN };
+        for (int64_t key : b->stamped) {
+            int64_t c[3] = { (key >> 42) & 0x1FFFFF, (key >> 21) & 0x1FFFFF,
+                             key & 0x1FFFFF };
+            for (int a = 0; a < 3; ++a) {
+                if (c[a] & 0x100000) c[a] |= ~0x1FFFFFLL;
+                mn[a] = std::min(mn[a], c[a]);
+                mx[a] = std::max(mx[a], c[a]);
+            }
+        }
+        const double ex = (double)(mx[0] - mn[0]) / SUB_SCALE;
+        const double ey = (double)(mx[1] - mn[1]) / SUB_SCALE;
+        const double ez = (double)(mx[2] - mn[2]) / SUB_SCALE;
+        printf("  stamped extent: %.1f x %.1f x %.1f large blocks\n", ex, ey, ez);
+        require(ex > 3.5 && ex < 5.0 && ey > 1.5 && ey < 3.0 &&
+                ez > 3.5 && ez < 5.0,
+                "the stamped body keeps its real size (no 8x blow-up)");
+    }
+
     // ---- 2. gravity moves the body down with v = g*t
     double y0 = b->py;
     Player p{}; // dummy player far away
@@ -151,6 +182,37 @@ int main() {
         bool have = save_journal_begin(r);
         require(have, "the bake flush produced a journal file");
     }
+    // ---- 5. the player must be able to push a body by walking into it
+    {
+        printf("  player push:\n");
+        // a fresh 2x2x2 body on the platform, clear of the first test
+        BoxSel sel2;
+        sel2.set(68, top + 1, 56, 69, top + 2, 57);
+        for (int z = 56; z <= 57; ++z)
+            for (int x = 68; x <= 69; ++x)
+                for (int y = top + 1; y <= top + 2; ++y)
+                    w.setLargeLocal(x, y, z, MAT_GOLD);
+        int idx2 = entityPhysicalize(w, sel2);
+        require(idx2 >= 0, "push test body spawns");
+        if (idx2 < 0) { printf("no push body - aborting\n"); return 1; }
+        VoxelBody* pb = entityGet((size_t)idx2);
+        Player pp{};
+        pp.pos = f3(66.0f, (float)(top + 1), 56.5f);
+        pp.vel = f3(0, 0, 0);
+        pp.wishDir = f3(1, 0, 0);
+        pp.wishSpeed = 5.f;
+        const double x0 = pb->px;
+        for (int i = 0; i < 90; ++i) {
+            playerStep(pp, w, dt);
+            entitiesTick(w, pp, dt, f3(0, -100.f, 0), f3(0, 1, 0));
+            if (!entityGet((size_t)idx2)) break;
+        }
+        VoxelBody* pb2 = entityGet((size_t)idx2);
+        double moved = pb2 ? pb2->px - x0 : 0.0;
+        printf("    body moved %.3f blocks, player x=%.3f\n", moved, pp.pos.x);
+        require(moved > 0.05, "walking into a body pushes it");
+    }
+
     entitiesClear();
     printf(g_failed ? "ENTITIES TEST FAILED (%d)\n" : "ENTITIES TEST PASSED\n",
            g_failed);

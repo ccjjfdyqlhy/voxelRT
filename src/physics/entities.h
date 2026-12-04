@@ -55,6 +55,8 @@ struct VoxelBody {
 };
 
 void entitiesClear();
+// clear the bodies and remove the transient voxel stamps they left in `w`
+void entitiesClearInWorld(World& w);
 size_t entityCount();
 VoxelBody* entityGet(size_t i);
 

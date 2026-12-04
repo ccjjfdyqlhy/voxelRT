@@ -25,6 +25,7 @@ struct Particle {
     float  rest;    // resting timer before fade-out
     bool   emissive;
     bool   rainStreak; // translucent screen-facing overlay, not cube debris
+    bool   snow = false; // slow, high-drag precipitation, not break debris
     bool   active;
 };
 
@@ -34,7 +35,8 @@ public:
 
     // add a particle; silently dropped when the pool is saturated
     void spawn(float3 pos, float3 vel, float3 color, float size,
-               float life, bool emissive, bool rainStreak = false);
+               float life, bool emissive, bool rainStreak = false,
+               bool snow = false);
     // integrate physics against the voxel world (dynamic floor collision)
     void update(World& w, float dt);
     // shift everything by a window origin move (whole-chunk recenter)

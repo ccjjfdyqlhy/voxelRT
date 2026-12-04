@@ -159,8 +159,9 @@ void testSwimming() {
 }
 
 // ------------------------------------------------------------ 4. the fluid
-// A source placed on a floor must spread over it and stop; a source placed
-// in the air must fall down. Natural terrain water must NOT move.
+// A large placed water block is converted into small particles; the water
+// has to fall, spread into a layer and stop. Natural terrain water must NOT
+// move.
 void testFluid() {
     printf("fluid simulation\n");
     World w;
@@ -175,25 +176,33 @@ void testFluid() {
     w.windowDirty = true;
 
     FluidSim sim;
-    // a source in the air at (0,6,0): it has to fall to the floor
     w.setLargeAbs(0, 6, 0, MAT_WATER);
     w.addWaterSourceAbs(0, 6, 0);
     sim.invalidateSources();
     const float3 view = f3(0.f, 6.f, 0.f);
     for (int i = 0; i < 400; ++i) sim.tick(w, 1.f / 60.f, view);
-    printf("    source at y=6, water reached y=1: %d\n",
-           w.largeAtLocal(0, 1, 0) == MAT_WATER);
-    check(w.largeAtLocal(0, 1, 0) == MAT_WATER,
-          "the water falls to the floor");
-    check(w.largeAtLocal(0, 6, 0) == MAT_WATER,
-          "the source stays where it was put");
 
-    // the water has to spread over the floor
+    auto blockHasWater = [&](int bx, int by, int bz) {
+        for (int sy = 0; sy < SUB_SCALE; ++sy)
+            for (int sz = 0; sz < SUB_SCALE; ++sz)
+                for (int sx = 0; sx < SUB_SCALE; ++sx)
+                    if (w.voxelAtSmall(bx * SUB_SCALE + sx,
+                                       by * SUB_SCALE + sy,
+                                       bz * SUB_SCALE + sz) == MAT_WATER)
+                        return true;
+        return false;
+    };
     int spread = 0;
     for (int x = -4; x <= 4; ++x)
         for (int z = -4; z <= 4; ++z)
-            if (w.largeAtLocal(x, 1, z) == MAT_WATER) ++spread;
-    printf("    %d cells of water on the floor\n", spread);
+            if (blockHasWater(x, 1, z)) ++spread;
+    printf("    %zu small particles, %d floor blocks hold water\n",
+           sim.particleCount(), spread);
+    check(sim.particleCount() == FluidSim::PARTICLES_PER_BLOCK,
+          "the large source became 512 small particles");
+    check(w.largeAtLocal(0, 6, 0) == MAT_EMPTY,
+          "the large source block was replaced by particles");
+    check(spread > 0, "the water falls to the floor");
     check(spread >= 4, "the water spreads over the floor");
     check(spread < 80, "the water does not spread forever");
 
