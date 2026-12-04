@@ -178,7 +178,15 @@ bool dielectric(uint8_t m){return matIsDielectric(m);}
 bool visibleFace(uint8_t m,uint8_t neighbor) {
     if(!m||m==MAT_SUBDIV)return false;
     if(!neighbor)return true;
-    if(!dielectric(m)&&!dielectric(neighbor))return false;
+    const bool dm=dielectric(m), dn=dielectric(neighbor);
+    // Opaque voxels own their faces next to a medium. Culling the sand
+    // face under water (because MAT_WATER has the larger id) made the
+    // mesh tracer see through the seafloor.
+    if(!dm&&!dn)return false;
+    if(!dm)return true;
+    if(!dn)return false;
+    // Two different dielectrics share one interface; emit it once so the
+    // pair does not produce coincident double-sided triangles.
     return m!=neighbor&&m>neighbor;
 }
 void emitRectangle(ChunkMesh& out,int axis,int sign,float plane,float u,float v,float width,float height,uint8_t mat,float uvScale=1.f) {
