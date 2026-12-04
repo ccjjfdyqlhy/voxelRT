@@ -120,7 +120,11 @@ void World::init() {
     // is disabled wholesale (the GI then runs fully fresh, like the switch).
     {
         size_t chunkCount = cells / CHUNK_CELLS;
-        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)512 << 20; // 512 MB
+        // The mirror is one float4 per large block; the slide-persistence
+        // cache adds up to PROBE_CACHE_MAX more chunks, each with per-node
+        // heap overhead. Keep the mirror itself within 256 MB so the mirror
+        // plus its cache stay well inside the old 512 MB envelope.
+        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)256 << 20; // 256 MB
         m_probesEnabled = chunkCount * PROBES_PER_CHUNK * sizeof(float4)
                           <= PROBE_MIRROR_BUDGET;
         if (m_probesEnabled)
@@ -134,6 +138,12 @@ void World::init() {
                     (long long)chunkCount);
         }
     }
+    // A new scene must not inherit the previous world's stable-light cache,
+    // fluid sources, slide queue or pending probe writes.
+    probeCache.clear();
+    m_pendingProbeSlots.clear();
+    m_streamQueue.clear();
+    waterSources.clear();
     m_probesUploaded = false;
     m_poolSlots = rt_pool_slots();
     winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
@@ -169,7 +179,11 @@ void World::setWindowChunks(int c) {
     // is disabled wholesale (the GI then runs fully fresh, like the switch).
     {
         size_t chunkCount = cells / CHUNK_CELLS;
-        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)512 << 20; // 512 MB
+        // The mirror is one float4 per large block; the slide-persistence
+        // cache adds up to PROBE_CACHE_MAX more chunks, each with per-node
+        // heap overhead. Keep the mirror itself within 256 MB so the mirror
+        // plus its cache stay well inside the old 512 MB envelope.
+        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)256 << 20; // 256 MB
         m_probesEnabled = chunkCount * PROBES_PER_CHUNK * sizeof(float4)
                           <= PROBE_MIRROR_BUDGET;
         if (m_probesEnabled)
@@ -348,8 +362,9 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     if (m != old && (matIsEmissive(m) || matIsEmissive(old)))
         invalidateLightProbes(x, y, z);
     c->dirty = true;
-    touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
-                              floorDiv(cz, SET_CHUNKS)});
+    if (!m_transientWrites)
+        touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
+                                  floorDiv(cz, SET_CHUNKS)});
     // refresh the GPU window if this chunk is currently visible
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
@@ -389,8 +404,9 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
         invalidateLightProbes(floorDiv(sx, SUB_SCALE), floorDiv(sy, SUB_SCALE),
                               floorDiv(sz, SUB_SCALE));
     c->dirty = true;
-    touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
-                              floorDiv(cz, SET_CHUNKS)});
+    if (!m_transientWrites)
+        touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
+                                  floorDiv(cz, SET_CHUNKS)});
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)
@@ -523,6 +539,15 @@ void World::markDirty(int slot) {
             const int neighbor = windowChunkIndex(nx,ny,nz);
             m_pendingMesh.push_back(neighbor);
             m_forcedMesh.push_back(neighbor);
+            // An edit on a chunk border changes the light that reaches the
+            // neighbouring chunk. Its probes used to keep the stale value
+            // forever once they hit kProbeMaxWeight.
+            if ((size_t)(neighbor + 1) * PROBES_PER_CHUNK <= winProbes.size()) {
+                float4* p = &winProbes[(size_t)neighbor * PROBES_PER_CHUNK];
+                for (int i = 0; i < PROBES_PER_CHUNK; ++i)
+                    p[i] = float4{0.f, 0.f, 0.f, 0.f};
+                m_pendingProbeSlots.push_back(neighbor);
+            }
         }
     }
 }
@@ -690,6 +715,10 @@ void World::refreshLODPools() {
             m_streamQueue.push_back(slot);m_streamSorted=false;
         }
         else freeSlotPool(slot);          // meta proxies stay valid (cache)
+        // Upload the changed sub-division indices as well. Merely rebuilding
+        // the mesh left d_winSubdiv pointing at a pool slot that has already
+        // been recycled by another chunk.
+        m_pendingChunks.push_back(slot);
         m_pendingMesh.push_back(slot);
         m_forcedMesh.push_back(slot);
     }
@@ -719,12 +748,27 @@ void World::rebuildWindowChunk(int slot) {
         dstSub[i]=pool; m_pendingSlots.push_back(pool);
     }
     m_slotPool[slot]=wantPool?1:0;
-    buildMeta(slot,c); m_pendingChunks.push_back(slot);
+    buildMeta(slot,c);
+    m_pendingChunks.push_back(slot);
+    // A chunk rebuilt after the first slide frame still has to reach the
+    // mesh backends. The pending-mesh list is cleared at the end of every
+    // sync, so relying on the entry queued by rebuildWindow() made every
+    // chunk streamed in on frames 1..N stay an empty BLAS / stale RT3 cell.
+    m_pendingMesh.push_back(slot);
+    m_forcedMesh.push_back(slot);
     // stable light: the entering chunk loads its cached probes (a chunk
     // that left the window keeps its converged light in probeCache). The
     // cache is bounded by memory now that a chunk owns PROBES_PER_CHUNK
     // 16-byte probes.
-    if (probeCache.size() > 20000) probeCache.clear();
+    // Keep the LRU-ish cache bounded without the old all-at-once clear.
+    // A 32^3 window has 32768 chunks, so the suspiciously small 20000 cap
+    // used to wipe the complete readback a few milliseconds after it was
+    // gathered. Evict one entry at a time instead; chunks still in the
+    // window are re-seeded by the next rebuild/readback.
+    // 4096 chunks = 32 MB: enough for the leaving layer of a 64-chunk
+    // window, bounded well below the old 250 MB worst case.
+    constexpr size_t PROBE_CACHE_MAX = 4096;
+    while (probeCache.size() > PROBE_CACHE_MAX) probeCache.erase(probeCache.begin());
     if (m_probesEnabled) {
         int px, py, pz; windowChunkCoords(slot, px, py, pz);
         float4* dst = &winProbes[(size_t)slot * PROBES_PER_CHUNK];
@@ -759,11 +803,22 @@ void World::rebuildWindow() {
             int64_t ax=winCX+x,ay=winCY+y,az=winCZ+z;
             if (m_probesEnabled) {
                 int slot=windowChunkIndex(x,y,z);
-                I64Key oldKey{m_packedCX+mod(x+dx,winChunksX),
-                              m_packedCY+mod(y+dy,winChunksY),
-                              m_packedCZ+mod(z+dz,winChunksZ)};
-                std::array<float4,PROBES_PER_CHUNK>& c=probeCache[oldKey];
-                std::memcpy(c.data(),&winProbes[(size_t)slot*PROBES_PER_CHUNK],PROBES_PER_CHUNK*sizeof(float4));
+                const int64_t oldAX=m_packedCX+mod(x+dx,winChunksX);
+                const int64_t oldAY=m_packedCY+mod(y+dy,winChunksY);
+                const int64_t oldAZ=m_packedCZ+mod(z+dz,winChunksZ);
+                // Only chunks that actually leave the window need to enter
+                // the persistence map. The old loop inserted every live
+                // chunk (up to 32768 entries, each 8 KB) on every one-chunk
+                // slide, then the cache cap threw most of it away.
+                const bool leaving = oldAX<winCX || oldAX>=winCX+winChunksX ||
+                                     oldAY<winCY || oldAY>=winCY+winChunksY ||
+                                     oldAZ<winCZ || oldAZ>=winCZ+winChunksZ;
+                if (leaving) {
+                    std::array<float4,PROBES_PER_CHUNK>& c=
+                        probeCache[I64Key{oldAX,oldAY,oldAZ}];
+                    std::memcpy(c.data(),&winProbes[(size_t)slot*PROBES_PER_CHUNK],
+                                PROBES_PER_CHUNK*sizeof(float4));
+                }
             }
             if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
                 // entering chunk: clear the stale mirror NOW (the leaving
@@ -855,7 +910,10 @@ void World::updateCellReady(bool forceReplace) {
         if(m_cellReadyOn||forceReplace){rt_set_cell_ready(nullptr,0,0,0,0,nullptr);m_cellReadyOn=false;}
         return;
     }
-    constexpr int span=8; // kCellChunks: chunks per mask cell edge
+    // Fine streaming readiness is per chunk. Reusing RT3's 8-chunk cell
+    // span marked seven already-built neighbours as missing whenever one
+    // chunk streamed in, so the coarse proxy showed through fine buildings.
+    constexpr int span=1; // chunks per mask cell edge
     const int mod3[3]={(int)(((winCX%span)+span)%span),
                        (int)(((winCY%span)+span)%span),
                        (int)(((winCZ%span)+span)%span)};
@@ -1169,7 +1227,9 @@ void World::syncGPU(bool stream) {
     static World* active=nullptr;
     bool switched=active!=this;
     if(switched){m_fullUpload=true;m_spheresDirty=true;active=this;}
-    if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() || m_spheresDirty || m_fullUpload || switched || (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
+    if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() ||
+       !m_streamQueue.empty() || m_spheresDirty || m_fullUpload || switched ||
+       (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
     auto phaseStart=std::chrono::steady_clock::now();
     prepareWindow();
     if(reportSyncStats)prepareMs=markPhase(phaseStart);
@@ -1272,7 +1332,7 @@ inline float3 closestFaceCPU(float3 local, float size) {
 
 // sub-cell DDA within one large cell (CPU mirror of the device version)
 bool traceSubCPU(const uint8_t* sub, float3 o, float3 d, int px, int py, int pz,
-                 float tEnter, float tExit, Pick& out) {
+                 float tEnter, float tExit, Pick& out, bool ignoreWater) {
     const float S = SMALL_SIZE;
     float3 base = f3((float)px, (float)py, (float)pz);
     float3 p = o + d * (tEnter + 1e-4f);
@@ -1289,7 +1349,9 @@ bool traceSubCPU(const uint8_t* sub, float3 o, float3 d, int px, int py, int pz,
     int lastAxis = -1;
     for (int i = 0; i < 26; ++i) {
         uint8_t m = sub[(cz * SUB_SCALE + cy) * SUB_SCALE + cx];
-        if (m != MAT_EMPTY) {
+        if (m == MAT_WATER && ignoreWater) {
+            // The eye is inside this water body; keep looking through it.
+        } else if (m != MAT_EMPTY) {
             out.hit = true; out.isSmall = true;
             out.cx = px; out.cy = py; out.cz = pz;
             out.sx = cx; out.sy = cy; out.sz = cz;
@@ -1325,6 +1387,12 @@ bool worldRaycast(World& w, float3 o, float3 d, float maxDist, Pick& out) {
     // all three axes are unbounded; the walk is limited by maxDist only
     float t0 = 0.f, t1 = maxDist;
     bool voxelHit = false;
+    // When the eye is under water, the cell at the ray origin is MAT_WATER.
+    // Picking it at t=0 made the crosshair unable to reach the seafloor. Keep
+    // water pickable from the air, but ignore it along a submerged view.
+    const int osx=(int)floorf(o.x*SUB_SCALE), osy=(int)floorf(o.y*SUB_SCALE),
+              osz=(int)floorf(o.z*SUB_SCALE);
+    const bool eyeInWater = w.voxelAtSmall(osx,osy,osz)==MAT_WATER;
     if (t0 < t1) {
         float3 p = o + d * (t0 + 1e-5f);
         int cx = (int)floorf(p.x);
@@ -1349,11 +1417,14 @@ bool worldRaycast(World& w, float3 o, float3 d, float maxDist, Pick& out) {
                 const uint8_t* sub = w.subGridAtLocal(cx, cy, cz);
                 if (sub) {
                     float tExit = fminf(fminf(tmx, tmy), tmz);
-                    if (traceSubCPU(sub, o, d, cx, cy, cz, t, tExit, out)) {
+                    if (traceSubCPU(sub, o, d, cx, cy, cz, t, tExit, out,
+                                    eyeInWater)) {
                         voxelHit = true;
                         break;
                     }
                 }
+            } else if (m == MAT_WATER && eyeInWater) {
+                // submerged eye: water is the medium, not a target
             } else if (m != MAT_EMPTY) {
                 out.hit = true; out.isSmall = false;
                 out.cx = cx; out.cy = cy; out.cz = cz;
