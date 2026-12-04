@@ -20,7 +20,7 @@
 // Host side reads this table directly (ui/main/physics/terrain/mesh); the
 // GPU gets a packed copy (MaterialGPU in renderer.h) uploaded per device.
 
-#include "renderer.h"
+#include "core_types.h"
 
 struct MaterialDef {
     uint8_t id    = 0;

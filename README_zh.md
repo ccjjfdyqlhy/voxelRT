@@ -2,6 +2,24 @@
 
 基于 CUDA 路径追踪的体素沙盒引擎，拥有**无限**的程序化生成世界与任意精度坐标。
 
+<p align="center">
+  <img src="docs/images/hero.png" alt="石英拱桥从沙滩伸入路径追踪的湖面，四周是草地、沙滩与远山，天空湛蓝" width="900">
+</p>
+
+<p align="center">
+  <img src="docs/images/sunset.png" alt="黄昏贴水面机位：桥梁与灯柱在水面留下倒影，浅滩透过半透明水体发亮" width="230">
+  <img src="docs/images/causeway.png" alt="沿桥轴正视：拱桥与它在静水中的倒影" width="230">
+  <img src="docs/images/aerial.png" alt="高空俯视：桥横跨在草地岸边与沙洲之间，这一带地形全部是程序化生成的" width="230">
+  <img src="docs/images/optix.png" alt="与主图同一机位、改用 OptiX 硬件光线追踪后端渲染的结果" width="230">
+</p>
+
+<p align="center">
+  <sub>以上画面全部由引擎自身渲染 —— 每一帧都是无头渲染器
+  <code>voxelshot</code> 从存档文件生成的路径追踪图像。场景由
+  <code>tools/showcase_build.py</code> 重建，出图见
+  <a href="tools/shoot.sh">tools/shoot.sh</a>。</sub>
+</p>
+
 ## 特性
 
 - **GPU 路径追踪**（CUDA），配合时间累积实现渐进式无噪渲染，并内置边缘感知
@@ -64,10 +82,10 @@
 - **游泳**：浮力遵循阿基米德原理——浮力正比于 0.6 × 2.0 × 0.6 身体盒的浸没体积，
   所以人体以头肩出水的方式漂浮，想快速上浮必须游。水会拖慢移动，`Space` 上浮、`C` 下潜，
   出入水面会溅起水花，眼睛没入水下时整个画面都被水衰减和染色。
-- **流动的水**：玩家放置的水是**水源**，驱动一个有界的元胞自动机流体模拟（固定 tick 频率、
-  每 tick 有预算），所以大范围溢流只是多花几个 tick 落定，不会卡帧。地形生成的海与湖是
-  布景，不是水源，永不排干。水源随存档写进日志，流动水由它推导（随 chunk 快照保存），
-  重载后整套流动会复原。
+- **流动的水与沙**：玩家放置的大水块/沙块会立刻变成 8³=512 个**小方块粒子**，
+  以 120 Hz 更新。水摩擦小、摊成一层；沙走落沙规则，形成有临界坡度的堆。粒子是权威状态，
+  再体素化回世界用于渲染与存档。水在晴天累计 120 秒后蒸发；地形生成的海与湖是布景，
+  不是水源，永不排干。水源随存档写进日志，流动水随 chunk 快照保存，重载后整套流动会复原。
 - **昼夜循环**（速度可在选项调节）、程序化天空（太阳、月亮、夜间星空），
   以及随风飘动的云——平面卷云 + 体积云层，三种质量档位
   （关闭 / 平面 / 体积）。
@@ -92,7 +110,7 @@
   （Continue 继续上次）。存档随探索线性增长：按 set 分块的快照 + 增量编辑日志。
 - **左停靠菜单**与无边框半透明玻璃按钮（继续按钮为青绿色，其余无色透明，
   悬停时增亮），**可自定义按键**，游戏内选项分为
-  图形 / 渲染器 / 覆盖层 / Infra / 按键 五个页签。覆盖层页签可调节准星、
+  渲染 / 界面 / 硬件 / 控制 / 法律 五个页签。覆盖层页签可调节准星、
   体素轮廓线与放置预览框（开关、粗细、亮度、透明度）。
 - **带进度条的场景加载**：打开场景时在（动画中的菜单世界）背景上显示
   进度条 UI，同时增量回放编辑日志并在后台准备 CPU 渲染窗口；末尾的
@@ -145,26 +163,33 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 
 ## 帧率、分辨率与渲染引擎
 
-**GRAPHICS** 页按"先看画面、再调画质"的顺序排列：内部渲染分辨率 → 画面参数
-→ 世界范围 → 帧率与（需重启的）渲染引擎。所有改动即时保存。
+**RENDER** 页把所有会改变渲染管线的选项放在一起，按改动从大到小排列：
 
-| # | 选项 | 作用 |
-|---|------|------|
-| 0 | **RESOLUTION MULT** | 手动内部分辨率倍率（窗口的 50%–100%），仅在 **ADAPTIVE RES** 关闭时可调 |
-| 1 | **ADAPTIVE RES** | 开关：由自适应控制器掌管分辨率（默认开） |
-| 2 | **RENDER SCALE** | 自适应分辨率的上限（35%–150%）；ADAPTIVE RES 开启时显示 `AUTO` |
-| 3 | **FOV** | 视场角 |
-| 4 | **BRIGHTNESS** | 曝光 |
-| 5 | **CONTRAST** | 阴影强度 / 对比度 |
-| 6 | **RENDER DISTANCE** | 近场渲染窗口（chunk） |
-| 7 | **LOD START** | 全细节半径，超出后使用 2/4 格 LOD |
-| 8 | **FAR LOD RADIUS** | 远景粗代理半径，最大 1024 chunk（0 = 关闭） |
-| 9 | **TIME SPEED** | 昼夜速度（0 = 暂停时间，冻结帧功能才生效） |
-| 10 | **RENDER ENGINE** | `CUDA DDA`（默认）/ `OPTIX` / `RT3`，**下次启动生效** |
-| 11 | **MAX FPS** | `UNLIMITED`（默认）或 300 递减到 24 |
-| 12 | **VSYNC** | 跟随显示器刷新（默认关） |
+- **TRACE MODE** - `CLEAN`（每帧一个确定性样本，不依赖时间历史）或
+  `RANDOM`（路径追踪时间累积）。
+- **QUALITY PRESET** - 采样数 / 降噪 / 时间滤波方案。
+- **分辨率** - RENDER SCALE、ADAPTIVE RES、RESOLUTION MULT。
+- **射线预算** - TRACE DIST、SAMPLES、BOUNCES。
+- **光照** - SHADOWS、GI、AO、LIGHT CACHE。
+- **后期** - DENOISER、强度/半径、TEMPORAL、REPROJECT、BURST、FREEZE、
+  MAX ACCUM、RNG SEED。
+- **SKY & CLOUDS** - 大气模型与散射、云质量、云缓存和四层云。
+- **SUN, MOON, STARS** - 黑体温度、月球轨道、星空模式、极光。
+- **FOG & RAINBOW** - 体积雾、空气透视、时段雾、彩虹。
+- **WORLD & GEOMETRY** - RENDER DISTANCE、LOD、LOD START、FAR LOD RADIUS、
+  SUBDIV POOL。
+- **OUTPUT & PACING** - TONEMAP、FOV、BRIGHTNESS、CONTRAST、TIME SPEED、
+  MAX FPS、VSYNC、RENDER ENGINE。
 
-点击选项框左半边减小、右半边增大。
+其余页签是 **INTERFACE**（准星、方块轮廓、放置预览）、**HARDWARE**（GPU 策略
+与实时硬件监控）、**CONTROLS**（按键绑定）和 **LEGAL**。
+
+**INTERFACE** 还负责主页背景：**HOME BACKGROUND** 可选光线追踪沙盒或幻灯片。
+幻灯片会扫描可执行文件旁边的 `config/slideshow` 目录里的 PNG，把图片放进去后
+按 **RESCAN** 即可识别。**SLIDE SECONDS** 是每张停留的秒数，**SLIDE ORDER**
+可选顺序或随机，切换时用 0.5 秒的渐黑再渐亮。
+
+点击选项框左半边减小、右半边增大；所有改动即时保存。
 
 ### ADAPTIVE RES（自适应分辨率）
 
@@ -190,6 +215,19 @@ HUD（F3）显示帧耗时、FPS 与实际渲染分辨率；smoke 运行会把�
 关闭 ADAPTIVE RES 后，内部渲染分辨率严格等于 **RESOLUTION MULT**，因此来回
 切换模式总能恢复手动选择的数值，而不会继承控制器上一次选中的分辨率。
 
+### 干净帧
+
+`clean`（或 `config.cfg` 里的 `clean_mode 1`）切换到确定性渲染：每像素一个样本，
+不依赖时间历史，也没有随机着色。漫反射 GI 读辐照度探针，折射和霜面使用稳定选择，
+云采样缓存天空，最后一遍轻量 FXAA 柔化边缘。画面在画出的那一帧就完成，同一视角
+两次渲染逐字节一致。
+
+探针由加载画面预热；日光明显变化后会退回解析的太阳光加天空环境光，直到重新加载
+视角。晴空在太阳移动时按每帧八条带烘焙进 512x256 的方向 LUT。干净帧模式还把精细
+射线预算限制在 160 格（更远处由远景 LOD 覆盖）。
+
+`clean off` 回到原来的路径追踪 + 时间累积模式。
+
 **LEGAL** 页列出全部随包/链接的第三方许可证（GMP、LanaPixel、NVIDIA
 OptiX/CUDA），同样内容见 `THIRD_PARTY_NOTICES.md`。
 
@@ -207,7 +245,7 @@ OptiX/CUDA），同样内容见 `THIRD_PARTY_NOTICES.md`。
 | chunk 波段 | 8 格（每 chunk 一格） | 至 256 chunk |
 | 粗外壳 | 16 格，半径越大自动加倍 | 至 **FAR LOD RADIUS** |
 
-范围以 `OPTIONS → GRAPHICS` 的 **LOD START** 与 **FAR LOD RADIUS** 调整；
+范围以 `OPTIONS → RENDER` 的 **LOD START** 与 **FAR LOD RADIUS** 调整；
 远景半径最大可设 **1024 chunk**。每个波段只存真正有内容的那几行 Y（地形
 上方的空气完全不占内存），粗外壳每轴最多 512 格，因此即使最大半径也只
 需要几十 MB 而不是 GB 级。每个 chunk 一格的波段同时承载存档代理与实时
@@ -242,7 +280,7 @@ peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对�
 
 ## 操作
 
-默认按键，可在 `ESC → OPTIONS → KEYBIND` 中重绑定。
+默认按键，可在 `ESC → OPTIONS → CONTROLS` 中重绑定。
 
 | 按键 | 动作 |
 | --- | --- |
@@ -292,6 +330,26 @@ peer 访问）时会自动采用 CPU 回读；可用 `VOXELRT_NO_INTEROP=1` 对�
   详见 [tools/v2sl/README.md](tools/v2sl/README.md)。
 - `config.cfg` — 图形 / 渲染器 / Infra 选项与按键绑定，改动即保存。
 
+## 截图
+
+上面每一张图都由引擎自己渲染：场景用 `v2sl` 暴露给 Agent 的同一套存档工具
+搭建，再交给无头渲染器离线出图。
+
+```bash
+cmake --build build --target voxelshot -j$(nproc)
+
+# 1. 搭建场景：石英拱桥、沙洲与灯柱，直接以 journal 记录写进存档副本
+python3 tools/showcase_build.py --saves /path/to/saves --scene showcase
+
+# 2. 按机位表渲染
+bash tools/shoot.sh
+```
+
+`showcase_build.py` 走的是存档 journal —— 与游戏本身写入的格式一致 —— 因此
+这个场景也能直接在游戏里打开、走动。`shoot.sh` 里的机位表是纯文本：
+`name|pos x y z|target x y z|daytime|backend`，输出尺寸由
+`W`/`H`/`SPP`/`FRAMES` 控制。
+
 ## 项目结构
 
 ```
@@ -309,8 +367,11 @@ src/                 game: 主循环、世界、物理、UI、渲染器、配置
                      物理性质、内置默认与解析器
   terrain.cpp        TerraForged 风格地形生成（域扭曲、侵蚀/山脊、河流、
                      地层、生物群系、洞穴、地表装饰）
-  physics.cpp        AABB 玩家物理（大方块 + 小方块 + 球体）
-  particles.cpp      破坏碎屑粒子（体素碰撞、GL 叠加）
+  physics/           统一粒子物理：固定步长 + 全实体共用的冲量求解器
+  physics/player.cpp 玩家胶囊粒子体（大方块 + 小方块 + 球体，与刚体/流体交换动量）
+  physics/debris.cpp 破坏碎屑粒子（体素碰撞、GL 叠加）
+  physics/rigid.cpp  体素刚体：接触点冲量、休眠并烘回存档
+  physics/fluid.cpp  小方块粒子流体（水压力、沙落沙、蒸发、体素化）
   ui.cpp             快捷栏、物品目录、菜单/选项、Infra 监控、HUD
                      （传统 GL；左停靠玻璃按钮菜单）
   hwinfo.cpp         NVML（dlopen）+ /proc 硬件监控，供 Infra 页签使用
@@ -319,6 +380,8 @@ src/                 game: 主循环、世界、物理、UI、渲染器、配置
   test_render.cpp    离线渲染测试（PPM 输出，无需 X11）
 tools/build.sh        CUDA sm_75 默认构建与测试入口
 tools/v2sl/      Agent 访问存档：CLI + MCP 服务器，无需构建
+  showcase_build.py  把截图场景直接写进存档（journal）
+tools/shoot.sh   用无头渲染器按机位表批量出图
   v2sl.sh        命令行入口（JSON 输出；亦可作为 MCP 服务器）
   selftest.py         用 verify_format.cpp 交叉校验存档读取器
 src/voxelshot.cpp     存档场景离线渲染器（`v2sl render` 的后端）

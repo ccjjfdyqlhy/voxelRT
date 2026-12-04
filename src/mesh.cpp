@@ -99,7 +99,6 @@ void meshSmallGrid(const World&,ChunkMesh&,int,int,int,int,int,int,const uint8_t
 
 static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
     out.clear();
-    const int cX = w.winChunksX, cY = w.winChunksY, cZ = w.winChunksZ;
     int wx,wy,wz;w.windowChunkCoords(wci,wx,wy,wz);
     // chunk-local origin (blocks). Vertices are stored CHUNK-LOCAL so a mesh
     // stays valid when the render window slides: only the TLAS instance
@@ -125,7 +124,6 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
             const uint8_t* sub = &w.winPool[(size_t)slot * SUB_CELLS];
             meshSmallGrid(w,out,x,y,z,lx,ly,lz,sub);
         } else if (m != MAT_EMPTY) {
-            const float ox = (float)lx, oy = (float)ly, oz = (float)lz; // chunk-local
             for (int f = 0; f < 6; ++f) {
                 const int axis = f >> 1;
                 const int sign = (f & 1) ? 1 : -1;
@@ -180,7 +178,15 @@ bool dielectric(uint8_t m){return matIsDielectric(m);}
 bool visibleFace(uint8_t m,uint8_t neighbor) {
     if(!m||m==MAT_SUBDIV)return false;
     if(!neighbor)return true;
-    if(!dielectric(m)&&!dielectric(neighbor))return false;
+    const bool dm=dielectric(m), dn=dielectric(neighbor);
+    // Opaque voxels own their faces next to a medium. Culling the sand
+    // face under water (because MAT_WATER has the larger id) made the
+    // mesh tracer see through the seafloor.
+    if(!dm&&!dn)return false;
+    if(!dm)return true;
+    if(!dn)return false;
+    // Two different dielectrics share one interface; emit it once so the
+    // pair does not produce coincident double-sided triangles.
     return m!=neighbor&&m>neighbor;
 }
 void emitRectangle(ChunkMesh& out,int axis,int sign,float plane,float u,float v,float width,float height,uint8_t mat,float uvScale=1.f) {

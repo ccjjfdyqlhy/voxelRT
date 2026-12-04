@@ -49,7 +49,10 @@ __device__ __forceinline__ bool dielectric(const Rt3MeshWorld& w, uint8_t m) {
 __device__ __forceinline__ bool visibleFace(const Rt3MeshWorld& w, uint8_t m, uint8_t n) {
     if (!m || m == MAT_SUBDIV) return false;
     if (!n) return true;
-    if (!dielectric(w, m) && !dielectric(w, n)) return false;
+    const bool dm = dielectric(w, m), dn = dielectric(w, n);
+    if (!dm && !dn) return false;
+    if (!dm) return true;   // opaque face against water / glass
+    if (!dn) return false;  // the opaque side owns that interface
     return m != n && m > n;
 }
 

@@ -21,13 +21,13 @@
 #include <optix_function_table_definition.h>
 #include <cuda_runtime.h>
 
+#include "platform.h"   // platExecutableDir: the PTX sits next to the exe
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
-#include <unistd.h>
-#include <limits.h>
 #include <chrono>
 
 namespace {
@@ -54,8 +54,7 @@ OptixModule         g_module = nullptr;
 OptixPipeline       g_pipeline = nullptr;
 OptixPipelineCompileOptions g_pc{};
 OptixProgramGroup   g_raygen = nullptr, g_miss = nullptr;
-OptixProgramGroup   g_hitVoxel = nullptr, g_hitSphere = nullptr,
-                    g_intSphere = nullptr;
+OptixProgramGroup   g_hitVoxel = nullptr, g_hitSphere = nullptr;
 
 // frame buffers (full window, single device for now)
 int        g_w = 0, g_h = 0;
@@ -64,12 +63,6 @@ float*     d_depth = nullptr;
 uchar4*    g_hostfb = nullptr;   // pinned host copy (rt_optix_pixels)
 float*     g_hostDepth = nullptr; // pinned host copy (rt_optix_depth)
 CUdeviceptr d_params = 0;        // device buffer for optixLaunch pipelineParams
-
-// per-voxel texture table (concatenated RGBA8, see textures.cpp)
-uchar4*    d_texData = nullptr;
-int*       d_texOffset = nullptr;
-int*       d_texSize = nullptr;
-int        g_texCount = 0;
 
 // ------------------------------------------------------------------ world
 int  g_cX = 0, g_cY = 0, g_cZ = 0, g_nchunks = 0;
@@ -161,16 +154,10 @@ double elapsedMs(std::chrono::steady_clock::time_point start) {
 // ------------------------------------------------------------------ helpers
 std::string findPtx() {
     std::vector<std::string> dirs;
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) {
-        exe[n] = 0;
-        std::string p = exe;
-        size_t s = p.rfind('/');
-        if (s != std::string::npos) {
-            dirs.push_back(p.substr(0, s));          // build/ (next to exe)
-            dirs.push_back(p.substr(0, s) + "/..");  // project root
-        }
+    const std::string exeDir = platExecutableDir();
+    if (!exeDir.empty() && exeDir != ".") {
+        dirs.push_back(exeDir);          // build/ (next to exe)
+        dirs.push_back(exeDir + "/..");  // project root
     }
     dirs.push_back(".");
     for (const auto& d : dirs) {
@@ -453,29 +440,6 @@ bool uploadSbt(const std::vector<int>* changed=nullptr) {
     return true;
 }
 
-bool uploadTextures() {
-    std::vector<unsigned char> data;
-    std::vector<int> offset, size;
-    tex_build_gpu(data, offset, size);
-    g_texCount = tex_count();
-    if (d_texData) { cudaFree((void*)d_texData); d_texData = nullptr; }
-    if (d_texOffset) { cudaFree((void*)d_texOffset); d_texOffset = nullptr; }
-    if (d_texSize) { cudaFree((void*)d_texSize); d_texSize = nullptr; }
-    if (data.empty()) return true;
-    CUDA_CHECK(cudaMalloc((void**)&d_texData, data.size()));
-    CUDA_CHECK(cudaMemcpy((void*)d_texData, data.data(), data.size(),
-                          cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMalloc((void**)&d_texOffset, (size_t)(g_texCount + 1) * sizeof(int)));
-    CUDA_CHECK(cudaMalloc((void**)&d_texSize, (size_t)g_texCount * sizeof(int)));
-    CUDA_CHECK(cudaMemcpy((void*)d_texOffset, offset.data(),
-                          (size_t)(g_texCount + 1) * sizeof(int),
-                          cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy((void*)d_texSize, size.data(),
-                          (size_t)g_texCount * sizeof(int),
-                          cudaMemcpyHostToDevice));
-    return true;
-}
-
 // one chunk: re-mesh + rebuild its BLAS (and its SBT record is refreshed by
 // uploadSbt on the next sync)
 bool rebuildChunk(const World& w, int wci) {
@@ -669,9 +633,6 @@ void rt_optix_shutdown() {
     if (d_params) cudaFree((void*)d_params);
     if (g_hostfb) cudaFreeHost(g_hostfb);
     if (g_hostDepth) cudaFreeHost(g_hostDepth);
-    if (d_texData) cudaFree((void*)d_texData);
-    if (d_texOffset) cudaFree((void*)d_texOffset);
-    if (d_texSize) cudaFree((void*)d_texSize);
     if (g_pipeline) optixPipelineDestroy(g_pipeline);
     if (g_hitSphere) optixProgramGroupDestroy(g_hitSphere);
     if (g_hitVoxel) optixProgramGroupDestroy(g_hitVoxel);
@@ -687,7 +648,6 @@ void rt_optix_shutdown() {
     g_dInstances=g_dRaygen=g_dMiss=g_dHitgroup=g_dTemp=d_params=0;g_tempCap=0;
     g_compactSizeTable=0;g_compactSizeTableCap=0;g_pendingCompactions.clear();
     d_out=nullptr;d_depth=nullptr;g_hostfb=nullptr;g_hostDepth=nullptr;
-    d_texData=nullptr;d_texOffset=nullptr;d_texSize=nullptr;
 }
 
 bool rt_optix_sync(World& w) {
@@ -697,7 +657,13 @@ bool rt_optix_sync(World& w) {
     auto syncStart = std::chrono::steady_clock::now();
     int nc=w.winChunksX*w.winChunksY*w.winChunksZ;
     bool resized=nc!=g_nchunks||w.winChunksX!=g_cX||w.winChunksY!=g_cY||w.winChunksZ!=g_cZ;
-    if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged()))return true;
+    if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged())) {
+        // An older recorded event is still complete, but re-record so a
+        // caller that waits on it never sees a never-recorded event after a
+        // fresh init.
+        if (g_buildReady) CUDA_CHECK(cudaEventRecord(g_buildReady, 0));
+        return true;
+    }
     // The rebuilds below release and re-allocate BLAS buffers that the
     // previous frame's trace may still be traversing on its stream.
     rt_wait();
@@ -707,7 +673,7 @@ bool rt_optix_sync(World& w) {
         CUDA_CHECK(cudaMalloc((void**)&g_compactSizeTable,(size_t)nc*sizeof(uint64_t)));
         g_compactSizeTableCap=(size_t)nc;
     }
-    std::vector<int> changed=w.pendingMeshChunks();
+    std::vector<int> changed; // chunks whose SBT record actually needs a copy
     if(resized) {
         for(auto& c:g_chunks)releaseChunkAS(c);
         g_chunks.assign(nc,ChunkAS{});g_cX=w.winChunksX;g_cY=w.winChunksY;g_cZ=w.winChunksZ;g_nchunks=nc;
@@ -725,13 +691,15 @@ bool rt_optix_sync(World& w) {
             if(i<0||i>=nc) continue;
             if(!voxelChanged[i] && !forcedMesh[i] &&
                g_chunks[i].lod==w.chunkLODLevel(i)) continue;
-            if(!rebuildChunk(w,i))return false;changed.push_back(i);
+            if(!rebuildChunk(w,i))return false;
+            changed.push_back(i);
             // rebuildChunk released and re-allocated the BLAS buffers: the
             // SBT record must be refreshed and the TLAS rebuilt, exactly like
             // the LOD-only rebuilds below.
         }
         for(int i=0;i<nc;++i)if(g_chunks[i].lod!=w.chunkLODLevel(i)) {
-            if(!rebuildChunk(w,i))return false;changed.push_back(i);
+            if(!rebuildChunk(w,i))return false;
+            changed.push_back(i);
             // Its SBT geometry pointers changed even though voxel data did not.
             // Rebuild the small record upload list without repacking voxels.
         }
@@ -748,6 +716,10 @@ bool rt_optix_sync(World& w) {
         if(!buildTlas(w))return false;
         if (reportStats) g_syncStats.tlasMs += elapsedMs(tlasStart);
     }
+    // The render stream waits on this event in rt_optix_launch(). Without a
+    // record, cudaStreamWaitEvent() is a no-op and the launch can traverse
+    // an acceleration structure that the default stream is still building.
+    if (g_buildReady) CUDA_CHECK(cudaEventRecord(g_buildReady, 0));
     if (reportStats) {
         CUDA_CHECK(cudaDeviceSynchronize()); // include asynchronous OptiX build work in the reported sync time
         unsigned valid=0; unsigned long long tris=0;

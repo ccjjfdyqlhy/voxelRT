@@ -116,7 +116,7 @@ package also installs with the setuptools that ships with the distribution.
   side, change the other - the self-test will catch it.
 * `src/tools.cpp` is the in-game edit layer: single / brush / define tools,
   where the define-tool transforms are the same ops `v2sl transform` offers
-  (on the live window). `src/entities.cpp` physicalizes a selection into a
+  (on the live window). `src/physics/rigid.cpp` physicalizes a selection into a
   voxel rigid body that settles back into the save; `src/weather.cpp` is
   the biome-driven weather state machine.
 * `src/voxelshot.cpp` renders a saved scene offline; it is the binary

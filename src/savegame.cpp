@@ -1,4 +1,5 @@
 #include "savegame.h"
+#include "platform.h"   // platPid
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -43,17 +44,29 @@ void jput(const T& v) {
     g_journal.insert(g_journal.end(), p, p + sizeof(T));
 }
 
+// These paths are built with std::string and copied with an explicit bound.
+// snprintf was doing the same job, but GCC cannot prove the caller's buffer
+// is large enough and warns on every call site.
+void copyPath(char* out, size_t n, const std::string& p) {
+    if (!n) return;
+    size_t c = std::min(p.size(), n - 1);
+    memcpy(out, p.data(), c);
+    out[c] = 0;
+}
+
 void scenePath(char* out, size_t n, const char* file) {
-    snprintf(out, n, "%s/%s", g_sceneDir, file);
+    copyPath(out, n, std::string(g_sceneDir) + "/" + file);
 }
 
 void setPath(char* out, size_t n, int64_t sx, int64_t sy, int64_t sz) {
-    snprintf(out, n, "%s/set_%lld_%lld_%lld.bin", g_sceneDir,
-             (long long)sx, (long long)sy, (long long)sz);
+    copyPath(out, n, std::string(g_sceneDir) + "/set_" +
+                       std::to_string((long long)sx) + "_" +
+                       std::to_string((long long)sy) + "_" +
+                       std::to_string((long long)sz) + ".bin");
 }
 
 void sceneDirPath(char* out, size_t n, const char* name) {
-    snprintf(out, n, "%s/%s", SAVE_ROOT, name);
+    copyPath(out, n, std::string(SAVE_ROOT) + "/" + name);
 }
 
 long fileSize(const char* path) {
@@ -81,9 +94,8 @@ bool writeMetaFile(const char* dir, const SceneMeta& m) {
 }
 
 bool readMetaFile(const char* dir, SceneMeta& m) {
-    char path[320];
-    snprintf(path, sizeof(path), "%s/meta.bin", dir);
-    FILE* f = fopen(path, "rb");
+    const std::string path = std::string(dir) + "/meta.bin";
+    FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
     uint32_t magic = 0;
     bool ok = fread(&magic, 4, 1, f) == 1 && magic == META_MAGIC &&
@@ -249,7 +261,7 @@ bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
     // A far-LOD worker may read this set concurrently. Write a complete
     // replacement, then atomically expose it without truncating the old one.
     char temporary[576];
-    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,platPid());
     FILE* f=fopen(temporary,"wb");
     if(!f)return false;
     fwrite(&SET_MAGIC, 4, 1, f);
@@ -296,7 +308,7 @@ bool writeAllCachedSets(World& w) {
 bool truncateJournal() {
     char path[320],temporary[352];
     scenePath(path,sizeof(path),"journal.bin");
-    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,(long)getpid());
+    snprintf(temporary,sizeof(temporary),"%s.tmp.%ld",path,platPid());
     FILE* f=fopen(temporary,"wb");
     if(!f)return false;
     bool complete=fwrite(&JRN_MAGIC,4,1,f)==1 && fflush(f)==0;
@@ -477,9 +489,8 @@ bool save_scene_delete(const char* name) {
     if (!d) return false;
     while (dirent* e = readdir(d)) {
         if (e->d_name[0] == '.') continue;
-        char path[384];
-        snprintf(path, sizeof(path), "%s/%s", dir, e->d_name);
-        remove(path);
+        const std::string path = std::string(dir) + "/" + e->d_name;
+        remove(path.c_str());
     }
     closedir(d);
     return rmdir(dir) == 0;

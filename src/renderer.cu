@@ -28,8 +28,22 @@ namespace {
 // reference test mode launches the same layout now).
 __global__ void __launch_bounds__(128, 6)
 renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* normal,float* depth) {
+    // makeSky is a lot of trigonometry (sun/moon orbits, blackbody colours,
+    // atmosphere coefficients). It used to run for every pixel; one copy per
+    // block is enough and costs nothing measurable.
+    __shared__ char skyMem[sizeof(SkyParams)];
+    SkyParams* sky = reinterpret_cast<SkyParams*>(skyMem);
+    if (threadIdx.x == 0 && threadIdx.y == 0) {
+        *sky = makeSky(cam.dayTime, cam.atmo, cam.overcast, cam.pos.y + cam.originY);
+        sky->animTime = cam.animTime;
+        sky->windTime = cam.windTime;
+        sky->originX = cam.originX;
+        sky->originY = cam.originY;
+        sky->originZ = cam.originZ;
+    }
+    __syncthreads();
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    renderPixel(cam,w,x,y,accum,albedo,normal,depth);
+    renderPixel(cam,w,x,y,accum,albedo,normal,depth,*sky);
 }
 
 __global__ void debugTraceKernel(WorldGPU w,const TestRay* rays,TestHit* result,int count) {
@@ -86,7 +100,12 @@ __global__ void historyReprojectKernel(CamParams c,CamParams old,const float3* s
         int nx=min(c.width-1,max(0,x+dx)),ny=min(c.tileH-1,max(0,y+dy)),j=ny*c.width+nx;
         if(dot3(normal[i],normal[j])>.5f){lo=fmin3(lo,src[j]);hi=fmax3(hi,src[j]);}
     }
-    float3 historical=fmin3(hi+f3(.03f,.03f,.03f),fmax3(lo-f3(.03f,.03f,.03f),h.radiance));
+    // Keep the clamp box non-negative: a negative lower bound fed a
+    // negative exponent to the Reinhard tonemapper later on.
+    lo = fmax3(lo, f3(0.f, 0.f, 0.f));
+    hi = fmax3(hi, lo);
+    const float3 historical=fmin3(hi+f3(.03f,.03f,.03f),
+                                   fmax3(lo-f3(.03f,.03f,.03f),h.radiance));
     float weight=fminf(.9f,(float)h.length/(h.length+1.f));
     dst[i]=lerp3(current,historical,weight);lengths[i]=f3((float)min(32,h.length+1),0,0);
 }
@@ -120,15 +139,30 @@ __global__ void accumResampleKernel(const float3* src,int srcW,int srcH,
     int sy=(int)((y+0.5f)*(float)srcH/(float)dstH);if(sy>=srcH)sy=srcH-1;
     dst[y*dstW+x]=src[sy*srcW+sx];
 }
+__global__ void skyCacheKernel(CamParams cam,float4* cache,int width,int height,int y0,int y1) {
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=y0+blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=width||y>=y1)return;
+    const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
+    float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
+    SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
+    sky.animTime=cam.animTime;
+    sky.windTime=cam.windTime;
+    sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
+    uint32_t seed=(uint32_t)(y*width+x)*747796405u+277803737u;
+    float3 c=skyGradient(sky,d,&seed);
+    cache[y*width+x]=make_float4(c.x,c.y,c.z,1.f);
+}
 __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int height) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=width||y>=height)return;
     const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
-    SkyParams sky=makeSky(cam.dayTime);sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
-    weatherSky(sky,cam.overcast);
+    SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
+    sky.animTime=cam.animTime;
+    sky.windTime=cam.windTime;
+    sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+cam.frame*2891336453u+277803737u;
-    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission,cam.cloudTowers);
+    float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,&transmission,cam.cloudTowers,cam.cloudQuality);
     cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
@@ -138,15 +172,17 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
 // (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
 __device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
                                 float3 a0, float3 a1, float strength) {
-    float sc = 0.08f * strength;
+    float sc = fmaxf(0.08f * strength, 1e-3f);
     float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
+    q0 = fmax3(q0, f3(0.f, 0.f, 0.f));
+    q1 = fmax3(q1, f3(0.f, 0.f, 0.f));
     float w = expf(-dot3(q0 - q1, q0 - q1) / (sc * sc));
     float n0l = len3(n0), n1l = len3(n1);
     if (n0l > 1e-6f && n1l > 1e-6f)
         w *= expf(-(1.f - dot3(n0 / n0l, n1 / n1l)) * 40.f);
     else if (n0l > 1e-6f || n1l > 1e-6f)
         w *= 1e-4f; // sky/object boundary: keep the edge
-    float sa = 0.04f * strength;
+    float sa = fmaxf(0.04f * strength, 1e-3f);
     w *= expf(-dot3(a0 - a1, a0 - a1) / (sa * sa));
     return w;
 }
@@ -226,7 +262,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
         }
     }
 
-    float3 out = sum / wt;
+    float3 out = wt > 1e-20f ? sum / wt : f3(0.f, 0.f, 0.f);
     if (fb) {
         float3 tc = tonemap(out, cam.exposure, cam.contrast, cam.tonemapCurve);
         // fb is full-frame sized (absolute row), so the host can copy each
@@ -245,6 +281,46 @@ __global__ void tonemapKernel(CamParams cam,const float3* src,uchar4* fb) {
     if(x>=cam.width||y>=cam.tileH)return;
     float3 c=tonemap(src[y*cam.width+x],cam.exposure,cam.contrast,cam.tonemapCurve);
     fb[(y+cam.tileY0)*cam.width+x]=make_uchar4((unsigned char)(clampf(c.x,0,1)*255),(unsigned char)(clampf(c.y,0,1)*255),(unsigned char)(clampf(c.z,0,1)*255),255);
+}
+
+// Plan B antialiasing: a small deterministic FXAA. At 1 spp the image is
+// otherwise clean but the silhouette edges are hard, so one post pass blends
+// along the dominant edge. It reads the finished RGBA8 frame and never
+// touches the HDR buffers.
+__device__ inline float fxaaLuma(uchar4 c) {
+    return (0.299f * c.x + 0.587f * c.y + 0.114f * c.z) * (1.f / 255.f);
+}
+__global__ void fxaaKernel(const uchar4* src, uchar4* dst, int w, int h) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    auto at = [&](int xx, int yy) {
+        xx = xx < 0 ? 0 : (xx >= w ? w - 1 : xx);
+        yy = yy < 0 ? 0 : (yy >= h ? h - 1 : yy);
+        return src[yy * w + xx];
+    };
+    const uchar4 c = src[y * w + x];
+    const float lc = fxaaLuma(c);
+    const float ln = fxaaLuma(at(x, y - 1)), ls = fxaaLuma(at(x, y + 1));
+    const float le = fxaaLuma(at(x - 1, y)), lw = fxaaLuma(at(x + 1, y));
+    const float lmin = fminf(lc, fminf(fminf(ln, ls), fminf(le, lw)));
+    const float lmax = fmaxf(lc, fmaxf(fmaxf(ln, ls), fmaxf(le, lw)));
+    if (lmax - lmin < 0.06f) { dst[y * w + x] = c; return; }
+    float3 rgb;
+    if (fabsf(lw - le) > fabsf(ln - ls)) {
+        const uchar4 a = at(x - 1, y), b = at(x + 1, y);
+        rgb = f3((2.f * c.x + a.x + b.x) * 0.25f,
+                 (2.f * c.y + a.y + b.y) * 0.25f,
+                 (2.f * c.z + a.z + b.z) * 0.25f);
+    } else {
+        const uchar4 a = at(x, y - 1), b = at(x, y + 1);
+        rgb = f3((2.f * c.x + a.x + b.x) * 0.25f,
+                 (2.f * c.y + a.y + b.y) * 0.25f,
+                 (2.f * c.z + a.z + b.z) * 0.25f);
+    }
+    dst[y * w + x] = make_uchar4((unsigned char)clampf(rgb.x, 0.f, 255.f),
+                                 (unsigned char)clampf(rgb.y, 0.f, 255.f),
+                                 (unsigned char)clampf(rgb.z, 0.f, 255.f), 255);
 }
 
 // ------------------------------------------------------------- host state
@@ -271,6 +347,12 @@ struct DevCtx {
     int cloudMapW=0,cloudMapH=0;
     bool cloudValid=false;
     CamParams cloudCam{};
+    // clear-sky LUT, double buffered: the previous map stays readable while
+    // the next one is generated a band at a time
+    float4* skyMap[2]={nullptr,nullptr};
+    int skyMapW=0,skyMapH=0,skyReadIdx=0,skyBand=0;
+    bool skyValid=false;
+    CamParams skyCam{};
     ChunkUpload* chunkUpdates=nullptr;PoolUpload* poolUpdates=nullptr;
     size_t chunkUpdateCap=0,poolUpdateCap=0;
     ChunkMeta* meta = nullptr;
@@ -300,10 +382,17 @@ struct DevCtx {
     cudaEvent_t mirrorReady = nullptr; // recorded after async mirror scatters:
                                        // readers on OTHER streams (the RT3
                                        // default-stream mesher) wait on it
+    // pass timing markers: start, after trace, after history, after post.
+    // Recorded only while rt_pass_timing_enabled(), but allocated with the
+    // frame buffers so enabling the profiler never touches a live stream.
+    cudaEvent_t prof[4] = {nullptr, nullptr, nullptr, nullptr};
+    bool        profPending = false;
     int       id = -1;             // CUDA device index
     // frame buffers: fb/depth are full-frame sized (absolute row indexing in
     // the kernels); the accum/feature buffers are tile-local
     uchar4*   fb = nullptr;
+    uchar4*   fbAA = nullptr;   // clean-mode FXAA output
+    bool      useAA = false;
     float*    depth = nullptr;
     float3*   accum = nullptr;
     float3*   albedo = nullptr;
@@ -349,6 +438,18 @@ uint64_t g_worldEpoch=0;
 float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 int       g_poolSlots = DEFAULT_SUBDIV; // sub-grid pool slots (subdiv_pool_slots)
 
+// ------------------------------------------------------------- pass timing
+// One record per rendered frame, averaged over a short window. The profiler
+// synchronizes on the frame's last marker, so it stalls the CPU pipeline; it
+// is a measuring tool, not something to leave on while playing.
+bool  g_passTiming = false;
+struct ProfSample { float trace, history, denoise, present, cpu; };
+static constexpr int kProfWindow = 120;
+ProfSample g_profRing[kProfWindow]{};
+int        g_profAt = 0, g_profCount = 0;
+cudaEvent_t g_profPresent[2] = {nullptr, nullptr}; // on the GL stream
+bool        g_profPresentPending = false;
+
 #define CUDA_CHECK(x)                                                          \
     do { cudaError_t e = (x);                                                  \
          if (e != cudaSuccess) {                                               \
@@ -362,7 +463,10 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
     if(!d.done)CUDA_CHECK(cudaEventCreateWithFlags(&d.done,cudaEventDisableTiming));
     if(!d.uploaded)CUDA_CHECK(cudaEventCreateWithFlags(&d.uploaded,cudaEventDisableTiming));
     if(!d.mirrorReady)CUDA_CHECK(cudaEventCreateWithFlags(&d.mirrorReady,cudaEventDisableTiming));
+    for (auto& ev : d.prof)
+        if (!ev) CUDA_CHECK(cudaEventCreate(&ev)); // timing enabled
     CUDA_CHECK(cudaMalloc(&d.fb,    (size_t)w * h * sizeof(uchar4))); // full
+    CUDA_CHECK(cudaMalloc(&d.fbAA,  (size_t)w * h * sizeof(uchar4))); // FXAA
     CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
     size_t tile = (size_t)w * d.tileH;                                // local
     CUDA_CHECK(cudaMalloc(&d.accum,  tile * sizeof(float3)));
@@ -379,11 +483,13 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
 void devFreeFrame(DevCtx& d) {
     if (d.id < 0) return;
     cudaSetDevice(d.id);
-    cudaFree(d.fb); cudaFree(d.depth);cudaFree(d.history);cudaFree(d.cloudMap);
-    d.history=nullptr;d.cloudMap=nullptr;d.historyValid=d.cloudValid=false;d.cloudMapW=d.cloudMapH=0;
+    cudaFree(d.fb); cudaFree(d.fbAA); cudaFree(d.depth);cudaFree(d.history);cudaFree(d.cloudMap);
+    cudaFree(d.skyMap[0]); cudaFree(d.skyMap[1]);
+    d.history=nullptr;d.cloudMap=nullptr;d.skyMap[0]=d.skyMap[1]=nullptr;
+    d.historyValid=d.cloudValid=d.skyValid=false;d.cloudMapW=d.cloudMapH=0;d.skyMapW=d.skyMapH=0;
     cudaFree(d.accum); cudaFree(d.albedo); cudaFree(d.normal);
     cudaFree(d.scrA); cudaFree(d.scrB);
-    d.fb = nullptr; d.depth = nullptr; d.accum = nullptr;
+    d.fb = nullptr; d.fbAA = nullptr; d.useAA = false; d.depth = nullptr; d.accum = nullptr;
     d.albedo = nullptr; d.normal = nullptr; d.scrA = nullptr; d.scrB = nullptr;
 }
 
@@ -491,6 +597,10 @@ void devFreeWorld(DevCtx& d) {
     d.texCount = 0; d.texDataCap = 0;
     cudaFree(d.mats); d.mats = nullptr;
     cudaFree(d.probes); d.probes = nullptr; d.probeCap = 0;
+    cudaFree(d.readyMask); d.readyMask = nullptr; d.readyCap = 0;
+    d.readyModX=d.readyModY=d.readyModZ=0;
+    d.readyDimX=d.readyDimY=d.readyDimZ=0;
+    d.readySpan=0;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -530,8 +640,11 @@ bool configureDevices() {
         if(g_devs[i].done)cudaEventDestroy(g_devs[i].done);
         if(g_devs[i].uploaded)cudaEventDestroy(g_devs[i].uploaded);
         if(g_devs[i].mirrorReady)cudaEventDestroy(g_devs[i].mirrorReady);
+        for(auto& e:g_devs[i].prof){if(e)cudaEventDestroy(e);e=nullptr;}
+        g_devs[i].profPending=false;
         g_devs[i].stream=nullptr;g_devs[i].done=g_devs[i].uploaded=g_devs[i].mirrorReady=nullptr;
     }
+    g_profPresentPending=false;
     int eff = effectiveGpuMode(g_gpuMode);
     g_devs[0].id = (eff == 1) ? 1 : 0;
     g_devs[1].id = 1;
@@ -589,6 +702,14 @@ int rt_set_backend(int backend) {
              : RT_BACKEND_DDA;
     return g_backend;
 }
+const char* rt_backend_name(int backend) {
+    switch (backend) {
+        case RT_BACKEND_OPTIX: return "OptiX";
+        case RT_BACKEND_RT3:   return "RT3";
+        default:               return "CUDA DDA";
+    }
+}
+
 int rt_backend() { return g_backend; }
 
 // Switch the renderer backend at runtime. Mirrors rt_apply_gpu_config: the
@@ -642,6 +763,8 @@ int rt_apply_gpu_config(int mode,float split) {
 }
 bool rt_init(int w,int h) {
     g_w=w;g_h=h;g_frameSerial=0;g_hostSerial=~uint64_t(0);
+    // every frontend (game, voxelbench, voxelshot) honours the same switch
+    if(std::getenv("VOXELRT_PASS_TIMING")) rt_set_pass_timing(true);
     CUDA_CHECK(cudaMallocHost(&g_hostfb,(size_t)w*h*sizeof(uchar4)));
     CUDA_CHECK(cudaMallocHost(&g_hostDepth,(size_t)w*h*sizeof(float)));
     if(!configureDevices())return false;
@@ -670,18 +793,21 @@ bool rt_resize(int w,int h) {
     // a nearly black picture that slowly fades in.)
     std::vector<HistoryPixel*> resampled(g_ndev,nullptr);
     std::vector<float3*> savedAccum(g_ndev,nullptr);
+    std::vector<float3*> savedAlbedo(g_ndev,nullptr);
+    std::vector<float3*> savedNormal(g_ndev,nullptr);
+    auto saveFeature=[&](float3* src,float3*& dst,int i){
+        if(!src)return;
+        if(cudaMalloc(&dst,(size_t)oldW*oldTileH[i]*sizeof(float3))!=cudaSuccess){cudaGetLastError();dst=nullptr;return;}
+        cudaMemcpyAsync(dst,src,(size_t)oldW*oldTileH[i]*sizeof(float3),
+                        cudaMemcpyDeviceToDevice,g_devs[i].stream);
+    };
     for(int i=0;i<g_ndev;++i){
         DevCtx& d=g_devs[i];
         cudaSetDevice(d.id);
         const size_t pixels=(size_t)w*d.tileH;
-        if(d.accum){
-            float3* tmp=nullptr;
-            if(cudaMalloc(&tmp,(size_t)oldW*oldTileH[i]*sizeof(float3))==cudaSuccess){
-                cudaMemcpyAsync(tmp,d.accum,(size_t)oldW*oldTileH[i]*sizeof(float3),
-                                cudaMemcpyDeviceToDevice,d.stream);
-                savedAccum[i]=tmp;
-            }
-        }
+        saveFeature(d.accum,savedAccum[i],i);
+        saveFeature(d.albedo,savedAlbedo[i],i);
+        saveFeature(d.normal,savedNormal[i],i);
         if(!d.history)continue;
         HistoryPixel* nh=nullptr;
         if(cudaMalloc(&nh,pixels*sizeof(HistoryPixel))!=cudaSuccess)continue;
@@ -704,13 +830,20 @@ bool rt_resize(int w,int h) {
         cudaSetDevice(d.id);
         // the accumulated image: the converged picture moves to the new
         // resolution instead of starting from black
-        if(savedAccum[i]){
-            dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
-            accumResampleKernel<<<grid,block,0,d.stream>>>(savedAccum[i],oldW,oldTileH[i],
-                                                            d.accum,w,d.tileH);
+        const dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
+        auto resampleFeature=[&](float3* old,float3* dst){
+            if(!old)return;
+            accumResampleKernel<<<grid,block,0,d.stream>>>(old,oldW,oldTileH[i],
+                                                            dst,w,d.tileH);
             cudaStreamSynchronize(d.stream);
-            cudaFree(savedAccum[i]);
-        }
+            cudaFree(old);
+        };
+        resampleFeature(savedAccum[i],d.accum);
+        // The denoiser reads albedo/normal on the next frame even when the
+        // blend factor is small. Clearing them made edge preservation fail
+        // until the temporal accumulation caught up.
+        resampleFeature(savedAlbedo[i],d.albedo);
+        resampleFeature(savedNormal[i],d.normal);
         if(resampled[i]){d.history=resampled[i];d.historyValid=true;}
         // The history now lives in the new pixel grid, so the reprojection
         // has to look it up with the new dimensions (it used the width of the
@@ -729,6 +862,8 @@ void rt_shutdown() {
         if(d.stream){cudaSetDevice(d.id);cudaStreamDestroy(d.stream);}
         if(d.done)cudaEventDestroy(d.done);if(d.uploaded)cudaEventDestroy(d.uploaded);
         if(d.mirrorReady)cudaEventDestroy(d.mirrorReady);
+        for(auto& e:d.prof){if(e)cudaEventDestroy(e);e=nullptr;}
+        d.profPending=false;
         d.stream=nullptr;d.done=d.uploaded=d.mirrorReady=nullptr;d.id=-1;
     }
     cudaFreeHost(g_hostfb);cudaFreeHost(g_hostDepth);g_hostfb=nullptr;g_hostDepth=nullptr;
@@ -793,7 +928,14 @@ void rt_set_pool_slots(int slots) {
 
 int rt_pool_slots() { return g_poolSlots; }
 
-void rt_wait(){if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}for(int i=0;i<g_ndev;++i){if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}}}
+void rt_wait(){
+    int current=0;cudaGetDevice(&current);
+    if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}
+    for(int i=0;i<g_ndev;++i){
+        if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}
+    }
+    cudaSetDevice(current);
+}
 uint64_t rt_frame_serial(){return g_frameSerial;}
 void rt_set_window(int x,int y,int z,int rx,int ry,int rz,float lodStart,float sx,float sy,float sz) {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];d.cX=x;d.cY=y;d.cZ=z;d.ringX=rx;d.ringY=ry;d.ringZ=rz;d.lodStart=lodStart;d.previousCam.pos=d.previousCam.pos-f3(sx,sy,sz);d.cloudCam.pos=d.cloudCam.pos-f3(sx,sy,sz);}
@@ -855,6 +997,10 @@ void rt_upload_probes(const float4* data, int chunkCount,
             // OptiX path which never runs devGrowWorld): reallocate it. The
             // previous frame's trace may still be reading the old buffer.
             rt_wait();
+            // rt_wait() restores the caller's device, so re-select this
+            // device before allocating its probe buffer. Allocating it on
+            // the last device in the loop produced a cross-device pointer.
+            cudaSetDevice(d.id);
             cudaFree(d.probes);d.probes=nullptr;d.probeCap=0;
             if(cudaMalloc(&d.probes,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4))==cudaSuccess){
                 cudaMemset(d.probes,0,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4));
@@ -1067,6 +1213,10 @@ WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     w.probeCap=(noProbes||!g_lightCache)?0:d.probeCap;
     w.cX=d.cX;w.cY=d.cY;w.cZ=d.cZ;w.meta=d.meta;w.ringX=d.ringX;w.ringY=d.ringY;w.ringZ=d.ringZ;
     w.cloudMap=cam.cloudCache&&cam.cloudQuality>=2?d.cloudMap:nullptr;w.cloudMapW=d.cloudMapW;w.cloudMapH=d.cloudMapH;
+    // The baked sky is a Plan B (deterministic) optimisation; other modes and
+    // the reference tests keep the exact analytic gradient.
+    w.skyMap=(cam.deterministic&&d.skyValid)?d.skyMap[d.skyReadIdx]:nullptr;
+    w.skyMapW=d.skyMapW;w.skyMapH=d.skyMapH;
     w.cloudCenter=cam.pos;
     w.lodCenter=f3(floorf(cam.pos.x/CHUNK)*CHUNK+CHUNK*.5f,
                    floorf(cam.pos.y/CHUNK)*CHUNK+CHUNK*.5f,
@@ -1089,13 +1239,62 @@ void updateCloudCache(DevCtx& d,const CamParams& c) {
         gpuCheck(cudaMalloc(&d.cloudMap,(size_t)width*height*sizeof(float4)),"cloud cache allocation");
         d.cloudMapW=width;d.cloudMapH=height;d.cloudValid=false;
     }
-    bool changed=!d.cloudValid||c.resetHistory||len3(c.pos-d.cloudCam.pos)>.05f||
-        c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||
+    // In clean mode resetHistory is set on every frame by design. Treating
+    // that as a cache invalidation re-baked the whole cloud map 60 times a
+    // second. The camera/weather/day comparisons below still catch real
+    // changes; a moving sun is also tracked explicitly.
+    const bool clean = c.deterministic != 0;
+    bool changed=!d.cloudValid || (!clean && c.resetHistory) ||
+        len3(c.pos-d.cloudCam.pos)>.05f ||
+        c.cloudDensity!=d.cloudCam.cloudDensity||fabsf(c.windTime-d.cloudCam.windTime)>.25f||
         c.cloudTowers!=d.cloudCam.cloudTowers||c.overcast!=d.cloudCam.overcast||
         c.rngSeed!=d.cloudCam.rngSeed||fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||
-        c.frame%4==0;
+        fabsf(c.animTime-d.cloudCam.animTime)>.25f||
+        memcmp(&c.atmo,&d.cloudCam.atmo,sizeof(c.atmo))!=0||
+        (!clean && c.frame%4==0);
     if(changed){dim3 block(16,8),grid((width+15)/16,(height+7)/8);
         cloudCacheKernel<<<grid,block,0,d.stream>>>(c,d.cloudMap,width,height);d.cloudCam=c;d.cloudValid=true;}
+}
+// Bake the clear sky into a directional LUT. Eight horizontal bands are
+// generated per frame, so the sun moving does not create a frame spike; the
+// previous map stays bound until the new one is complete.
+void updateSkyCache(DevCtx& d, CamParams c) {
+    if(!c.deterministic) return;
+    const int W=512,H=256;
+    if(d.skyMapW!=W) {
+        for(auto& p:d.skyMap) if(p) { cudaFree(p); p=nullptr; }
+        if(cudaMalloc(&d.skyMap[0],(size_t)W*H*sizeof(float4))!=cudaSuccess||
+           cudaMalloc(&d.skyMap[1],(size_t)W*H*sizeof(float4))!=cudaSuccess) {
+            cudaGetLastError();
+            for(auto& p:d.skyMap) if(p) { cudaFree(p); p=nullptr; }
+            d.skyMapW=d.skyMapH=0; d.skyValid=false; return;
+        }
+        d.skyMapW=W;d.skyMapH=H;d.skyValid=false;d.skyBand=0;d.skyReadIdx=0;
+    }
+    // A bake in progress is not a parameter change. Treating !skyValid as
+    // one restarted the eight-band sequence at band 0 on every frame, so the
+    // clean-mode sky LUT never became valid.
+    const bool paramsChanged = (!d.skyValid && d.skyBand==0) ||
+        fabsf(c.dayTime-d.skyCam.dayTime)>2.f ||
+        fabsf((c.pos.y+c.originY)-(d.skyCam.pos.y+d.skyCam.originY))>0.1f ||
+        memcmp(&c.atmo,&d.skyCam.atmo,sizeof(c.atmo))!=0 ||
+        c.overcast!=d.skyCam.overcast;
+    if(paramsChanged && d.skyBand!=0) {
+        // The old code kept writing the remaining bands with new parameters
+        // into a buffer that already held old bands, producing visible
+        // horizontal seams. Restart the whole bake; the previous map stays
+        // bound until the new one is complete.
+        d.skyBand=0;
+        d.skyValid=false;
+    }
+    if(d.skyBand==0 && paramsChanged) { d.skyCam=c; d.skyValid=false; }
+    if(d.skyValid) return;
+    const int bands=8, rows=(H+bands-1)/bands;
+    const int y0=d.skyBand*rows, y1=std::min(H,y0+rows);
+    dim3 block(32,4), grid((W+31)/32,(y1-y0+3)/4);
+    skyCacheKernel<<<grid,block,0,d.stream>>>(c,d.skyMap[1-d.skyReadIdx],W,H,y0,y1);
+    if(++d.skyBand>=bands) { d.skyReadIdx=1-d.skyReadIdx; d.skyBand=0; d.skyValid=true;
+    }
 }
 void updateHistory(DevCtx& d,CamParams c) {
     if(!c.reproject){d.historyValid=false;return;}
@@ -1122,17 +1321,71 @@ void postDevice(DevCtx& d,CamParams c) {
         if(!last){src=dst;std::swap(dst,spare);}
     }
     if(!iters)tonemapKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.fb);
+    d.useAA = false;
+    // The kernel reads the full-frame image; with a split frame each device
+    // only filled its own band, so FXAA has to stay single-device.
+    if (c.deterministic && g_ndev == 1) {
+        dim3 aagrid((g_w + 15) / 16, (g_h + 15) / 16);
+        fxaaKernel<<<aagrid, block, 0, d.stream>>>(d.fb, d.fbAA, g_w, g_h);
+        d.useAA = true;
+    }
     gpuCheck(cudaPeekAtLastError(),"postprocess launch");
     gpuCheck(cudaEventRecord(d.done,d.stream),"frame event");
 }
 void hostReadback() {
     for(int i=0;i<g_ndev;++i) {
         auto& d=g_devs[i];cudaSetDevice(d.id);size_t pixels=(size_t)(d.ownY1-d.ownY0)*g_w;
-        gpuCheck(cudaMemcpyAsync(g_hostfb+(size_t)d.ownY0*g_w,d.fb+(size_t)d.ownY0*g_w,pixels*sizeof(uchar4),cudaMemcpyDeviceToHost,d.stream),"color readback");
+        const uchar4* src = d.useAA ? d.fbAA : d.fb;
+        gpuCheck(cudaMemcpyAsync(g_hostfb+(size_t)d.ownY0*g_w,src+(size_t)d.ownY0*g_w,pixels*sizeof(uchar4),cudaMemcpyDeviceToHost,d.stream),"color readback");
         int row=g_h-d.ownY1;
         gpuCheck(cudaMemcpyAsync(g_hostDepth+(size_t)row*g_w,d.depth+(size_t)row*g_w,pixels*sizeof(float),cudaMemcpyDeviceToHost,d.stream),"depth readback");
     }
     for(int i=0;i<g_ndev;++i){cudaSetDevice(g_devs[i].id);gpuCheck(cudaStreamSynchronize(g_devs[i].stream),"frame completion");}
+}
+// Read the markers of the frame that just finished. This synchronizes, so it
+// only runs while the profiler is on; it never touches the normal path.
+void collectPassTimes(double cpuMs) {
+    if(!g_passTiming) return;
+    float trace=0.f,history=0.f,denoise=0.f,present=0.f;
+    bool any=false;
+    for(int i=0;i<g_ndev;++i) {
+        auto& d=g_devs[i];
+        if(!d.profPending) continue;
+        cudaSetDevice(d.id);
+        if(cudaEventSynchronize(d.prof[3])!=cudaSuccess){cudaGetLastError();d.profPending=false;continue;}
+        float a=0.f,b=0.f,c=0.f;
+        cudaEventElapsedTime(&a,d.prof[0],d.prof[1]);
+        cudaEventElapsedTime(&b,d.prof[1],d.prof[2]);
+        cudaEventElapsedTime(&c,d.prof[2],d.prof[3]);
+        // the frame waits for the slowest device, so report the maximum
+        trace=fmaxf(trace,a);history=fmaxf(history,b);denoise=fmaxf(denoise,c);
+        d.profPending=false;any=true;
+    }
+    if(g_profPresentPending&&g_profPresent[1]) {
+        cudaSetDevice(g_glDevice>=0?g_glDevice:g_devs[0].id);
+        if(cudaEventSynchronize(g_profPresent[1])==cudaSuccess) {
+            float p=0.f;
+            cudaEventElapsedTime(&p,g_profPresent[0],g_profPresent[1]);
+            present=p;any=true;
+        } else cudaGetLastError();
+        g_profPresentPending=false;
+    }
+    if(!any) return;
+    g_profRing[g_profAt]=ProfSample{trace,history,denoise,present,(float)cpuMs};
+    g_profAt=(g_profAt+1)%kProfWindow;
+    if(g_profCount<kProfWindow)++g_profCount;
+    if(g_profCount==kProfWindow&&g_profAt==0) {
+        // one line per window, so offline runs (voxelbench) get a result too
+        double tr=0,hi=0,dn=0,pr=0,cp=0;
+        for(int i=0;i<kProfWindow;++i) {
+            tr+=g_profRing[i].trace;hi+=g_profRing[i].history;
+            dn+=g_profRing[i].denoise;pr+=g_profRing[i].present;
+            cp+=g_profRing[i].cpu;
+        }
+        const double n=(double)kProfWindow;
+        fprintf(stderr,"pass timing: trace %.2f  history %.2f  denoise %.2f  present %.2f  cpu %.2f ms (avg %d frames)\n",
+                tr/n,hi/n,dn/n,pr/n,cp/n,kProfWindow);
+    }
 }
 bool presentGL() {
     if(!g_glActive)return false;
@@ -1142,17 +1395,36 @@ bool presentGL() {
     cudaError_t error=cudaGraphicsResourceGetMappedPointer(&color,&colorBytes,g_glResources[0]);
     if(error==cudaSuccess)error=cudaGraphicsResourceGetMappedPointer(&depth,&depthBytes,g_glResources[1]);
     if(error==cudaSuccess&&(colorBytes<(size_t)g_w*g_h*4||depthBytes<(size_t)g_w*g_h*4))error=cudaErrorInvalidValue;
+    // wait on every device before the copies so the present timing marker
+    // measures the copy, not the render it was waiting for
+    for(int i=0;i<g_ndev&&error==cudaSuccess;++i)
+        error=cudaStreamWaitEvent(g_glStream,g_devs[i].done,0);
+    bool prof=g_passTiming;
+    if(prof&&(!g_profPresent[0]||!g_profPresent[1])) {
+        if(cudaEventCreate(&g_profPresent[0])!=cudaSuccess||
+           cudaEventCreate(&g_profPresent[1])!=cudaSuccess) {
+            cudaGetLastError();
+            if(g_profPresent[0]){cudaEventDestroy(g_profPresent[0]);g_profPresent[0]=nullptr;}
+            if(g_profPresent[1]){cudaEventDestroy(g_profPresent[1]);g_profPresent[1]=nullptr;}
+            prof=false;
+        }
+    }
+    if(prof&&error==cudaSuccess)cudaEventRecord(g_profPresent[0],g_glStream);
     for(int i=0;i<g_ndev&&error==cudaSuccess;++i) {
         const auto& d=g_devs[i];size_t bytes=(size_t)(d.ownY1-d.ownY0)*g_w*4;
-        error=cudaStreamWaitEvent(g_glStream,d.done,0);if(error!=cudaSuccess)break;
+        const uchar4* src = d.useAA ? d.fbAA : d.fb;
         void* cd=(uchar4*)color+(size_t)d.ownY0*g_w;void* dd=(float*)depth+(size_t)(g_h-d.ownY1)*g_w;
         if(d.id==g_glDevice) {
-            error=cudaMemcpyAsync(cd,d.fb+(size_t)d.ownY0*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
+            error=cudaMemcpyAsync(cd,src+(size_t)d.ownY0*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
             if(error==cudaSuccess)error=cudaMemcpyAsync(dd,d.depth+(size_t)(g_h-d.ownY1)*g_w,bytes,cudaMemcpyDeviceToDevice,g_glStream);
         } else {
-            error=cudaMemcpyPeerAsync(cd,g_glDevice,d.fb+(size_t)d.ownY0*g_w,d.id,bytes,g_glStream);
+            error=cudaMemcpyPeerAsync(cd,g_glDevice,src+(size_t)d.ownY0*g_w,d.id,bytes,g_glStream);
             if(error==cudaSuccess)error=cudaMemcpyPeerAsync(dd,g_glDevice,d.depth+(size_t)(g_h-d.ownY1)*g_w,d.id,bytes,g_glStream);
         }
+    }
+    if(prof&&error==cudaSuccess) {
+        cudaEventRecord(g_profPresent[1],g_glStream);
+        g_profPresentPending=true;
     }
     cudaError_t unmap=cudaGraphicsUnmapResources(2,g_glResources,g_glStream);
     if(error!=cudaSuccess||unmap!=cudaSuccess){cudaStreamSynchronize(g_glStream);cudaGetLastError();g_glActive=false;return false;}
@@ -1162,15 +1434,14 @@ bool presentGL() {
 }
 int rt_debug_history_reuse() {
     rt_wait();unsigned sum=0;
-    static unsigned* s_counters[16]={};
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];if(!d.history)continue;cudaSetDevice(d.id);
-        unsigned* counter=(i<16)?s_counters[i]:nullptr;
-        if(!counter){cudaMalloc(&counter,sizeof(unsigned));if(i<16)s_counters[i]=counter;}
+        unsigned* counter=nullptr;
+        if(cudaMalloc(&counter,sizeof(unsigned))!=cudaSuccess){cudaGetLastError();continue;}
         cudaMemsetAsync(counter,0,sizeof(unsigned),d.stream);
         int pixels=g_w*d.tileH;historyCountKernel<<<(pixels+127)/128,128,0,d.stream>>>(d.history,pixels,counter);
         unsigned n=0;gpuCheck(cudaMemcpyAsync(&n,counter,sizeof(n),cudaMemcpyDeviceToHost,d.stream),"history diagnostic");
         gpuCheck(cudaStreamSynchronize(d.stream),"history diagnostic");sum+=n;
-        if(i>=16)cudaFree(counter);}
+        cudaFree(counter);}
     return (int)sum;
 }
 bool rt_debug_trace(const TestRay* rays,TestHit* result,int count,bool reference) {
@@ -1192,6 +1463,8 @@ void rt_gl_unregister_buffers() {
     cudaSetDevice(g_glDevice);if(g_glStream)cudaStreamSynchronize(g_glStream);
     for(auto& resource:g_glResources){if(resource)cudaGraphicsUnregisterResource(resource);resource=nullptr;}
     if(g_glDone)cudaEventDestroy(g_glDone);if(g_glStream)cudaStreamDestroy(g_glStream);
+    for(auto& e:g_profPresent){if(e)cudaEventDestroy(e);e=nullptr;}
+    g_profPresentPending=false;
     g_glDone=nullptr;g_glStream=nullptr;g_glDevice=-1;g_glActive=g_glHasFrame=false;
 }
 bool rt_gl_register_buffers(unsigned color,unsigned depth) {
@@ -1215,6 +1488,8 @@ bool rt_gl_register_buffers(unsigned color,unsigned depth) {
     g_glActive=true;return true;
 }
 void rt_render(const CamParams& cam) {
+    auto profStart = g_passTiming ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
     if((cam.width!=g_w||cam.height!=g_h)&&cam.width>0&&cam.height>0) {
         // the per-device tile buffers are sized w*tileH: rendering with a
         // camera whose width differs from the frame indexes them out of
@@ -1228,7 +1503,9 @@ void rt_render(const CamParams& cam) {
         gpuCheck(cudaEventRecord(d.uploaded,0),"upload event");
         gpuCheck(cudaStreamWaitEvent(d.stream,d.uploaded,0),"upload dependency");
         if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"presentation dependency");
-        CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;updateCloudCache(d,c);WorldGPU w=deviceWorld(d,c);
+        CamParams c=cam;c.tileY0=d.tileY0;c.tileH=d.tileH;
+        if(g_passTiming)cudaEventRecord(d.prof[0],d.stream); // trace (with the cloud cache) starts here
+        updateCloudCache(d,c);updateSkyCache(d,c);WorldGPU w=deviceWorld(d,c);
         if(g_backend==RT_BACKEND_OPTIX) {
             if(!rt_optix_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
         } else if(g_backend==RT_BACKEND_RT3) {
@@ -1238,11 +1515,18 @@ void rt_render(const CamParams& cam) {
             renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);
             gpuCheck(cudaPeekAtLastError(),"path trace launch");
         }
-        updateHistory(d,c);postDevice(d,c);
+        if(g_passTiming)cudaEventRecord(d.prof[1],d.stream);
+        updateHistory(d,c);
+        if(g_passTiming)cudaEventRecord(d.prof[2],d.stream);
+        postDevice(d,c);
+        if(g_passTiming){cudaEventRecord(d.prof[3],d.stream);d.profPending=true;}
     }
     bool direct=presentGL();
     if(!direct)hostReadback();
     ++g_frameSerial;if(!direct)g_hostSerial=g_frameSerial;
+    if(g_passTiming)
+        collectPassTimes(std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-profStart).count());
 }
 void rt_postprocess(const CamParams& cam) {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];cudaSetDevice(d.id);if(g_glActive&&g_glHasFrame)gpuCheck(cudaStreamWaitEvent(d.stream,g_glDone,0),"postprocess presentation dependency");postDevice(d,cam);}
@@ -1260,3 +1544,27 @@ const float* rt_depth(){
 }
 int rt_width()  { return g_w; }
 int rt_height() { return g_h; }
+
+void rt_set_pass_timing(bool on) {
+    if(on==g_passTiming) return;
+    g_passTiming=on;
+    g_profAt=g_profCount=0;
+    g_profPresentPending=false;
+    for(int i=0;i<2;++i)g_devs[i].profPending=false;
+}
+bool rt_pass_timing_enabled() { return g_passTiming; }
+RtPassTimes rt_pass_times() {
+    RtPassTimes t{};
+    if(g_profCount<=0) return t;
+    double trace=0,history=0,denoise=0,present=0,cpu=0;
+    for(int i=0;i<g_profCount;++i) {
+        trace+=g_profRing[i].trace;history+=g_profRing[i].history;
+        denoise+=g_profRing[i].denoise;present+=g_profRing[i].present;
+        cpu+=g_profRing[i].cpu;
+    }
+    const double n=(double)g_profCount;
+    t.trace=(float)(trace/n);t.history=(float)(history/n);
+    t.denoise=(float)(denoise/n);t.present=(float)(present/n);
+    t.cpu=(float)(cpu/n);t.frames=g_profCount;
+    return t;
+}

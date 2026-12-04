@@ -19,7 +19,7 @@
 // The CPU side has the full double absolute coordinate and evaluates the same
 // table directly (waterSampleAbs), so host and device agree to float epsilon.
 
-#include "renderer.h"
+#include "rt_api.h"
 
 // First empty block Y above the water surface: the block at SEA_LEVEL-1 is the
 // topmost water block, so the flat water plane sits at y = WATER_SEA_LEVEL.

@@ -12,7 +12,7 @@
 // average) and packs them into a concatenated RGBA8 buffer that is uploaded to
 // every GPU device (see rt_upload_textures).
 
-#include "renderer.h"
+#include "core_types.h"
 
 #include <cstdint>
 #include <string>

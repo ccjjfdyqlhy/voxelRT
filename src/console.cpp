@@ -44,7 +44,7 @@ int     g_logScroll = 0;      // newest lines hidden (0 = stick to the bottom)
 // open animation: 0 = closed, eases to 1 while open
 float   g_anim = 0.f;
 
-int64_t floorDivI64(int64_t v, int64_t d) {
+[[maybe_unused]] int64_t floorDivI64(int64_t v, int64_t d) {
     int64_t q = v / d;
     if ((v % d != 0) && ((v < 0) != (d < 0))) --q;
     return q;
@@ -52,7 +52,10 @@ int64_t floorDivI64(int64_t v, int64_t d) {
 
 void logPush(const char* s, int kind) {
     LogLine& l = g_log[g_logNext];
-    snprintf(l.s, sizeof(l.s), "%s", s);
+    size_t n = strlen(s);
+    if (n >= sizeof l.s) n = sizeof l.s - 1;
+    memcpy(l.s, s, n);
+    l.s[n] = 0;
     l.kind = (unsigned char)kind;
     g_logNext = (g_logNext + 1) % LOG_CAP;
     if (g_logCount < LOG_CAP) ++g_logCount;
@@ -232,6 +235,8 @@ void tabComplete() {
     const bool firstWord = (start == 0);
     char word[IN_CAP + 1];
     int wlen = g_caret - start;
+    if (wlen < 0) wlen = 0;
+    if (wlen > IN_CAP) wlen = IN_CAP; // the input buffer caps the caret
     memcpy(word, g_in + start, (size_t)wlen);
     word[wlen] = 0;
 
