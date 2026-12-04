@@ -56,9 +56,11 @@ void BoxSel::dragTo(int x, int y, int z) {
 bool pickLargeCell(World& w, const Pick& pk, int& cx, int& cy, int& cz) {
     (void)w;
     if (pk.hit) { cx = pk.cx; cy = pk.cy; cz = pk.cz; return true; }
-    cx = (int)floorDivL((int64_t)floorf(pk.px), CHUNK);
-    cy = (int)floorDivL((int64_t)floorf(pk.py), CHUNK);
-    cz = (int)floorDivL((int64_t)floorf(pk.pz), CHUNK);
+    // pk.px/py/pz are already window-local block coordinates. Dividing by
+    // CHUNK moved an air selection eight times closer to the origin.
+    cx = (int)floorf(pk.px);
+    cy = (int)floorf(pk.py);
+    cz = (int)floorf(pk.pz);
     return true;
 }
 
