@@ -2,6 +2,7 @@
 #include "ui_engine.h"
 #include "config.h"
 #include "rt_api.h"
+#include "slideshow.h"
 #include "hwinfo.h"
 #include "third_party_notices.h" // generated from THIRD_PARTY_NOTICES.md
 #include <GL/gl.h>
@@ -482,6 +483,20 @@ void rnCycleDraw(int i, const char* txt, const char* tip, bool restartHint) {
     }
 }
 
+void rnActionDraw(int i, const char* label, const char* tip) {
+    int x, y, w, h;
+    rnCycleRect(i, x, y, w, h);
+    const bool hover = inRect(g_mx, g_my, x, y, w, h);
+    if (hover) setTip(tip);
+    const float hv = hoverAnim(widgetKeyId(6000 + i, widgetX(x), widgetY(y)), hover);
+    rect((float)x, (float)y, (float)w, (float)h,
+         0.12f + 0.10f * hv, 0.30f + 0.20f * hv, 0.55f + 0.25f * hv, 0.9f);
+    borderRect((float)x, (float)y, (float)w, (float)h, 1.f,
+               0.60f + 0.30f * hv, 0.70f + 0.25f * hv, 0.85f + 0.15f * hv, 1.f);
+    setCol(1.f, 1.f, 1.f, 1.f);
+    drawTextCentered(x + w * 0.5f, y + h * 0.5f, 1.0f, label);
+}
+
 void rnHeaderDraw(int i, const char* label) {
     const int y = rnRowY(i);
     setCol(0.55f, 0.80f, 0.95f, 1.f);
@@ -810,7 +825,7 @@ void infraTabDraw() {
 //   0 CROSSHAIR toggle        1 size        2 brightness    3 opacity
 //   4 VOXEL OUTLINE toggle    5 width       6 brightness    7 opacity
 //   8 PLACEMENT PREVIEW toggle 9 width      10 brightness   11 opacity
-constexpr int OV_SLIDERS[8] = { 1, 2, 3, 5, 6, 7, 10, 11 };
+constexpr int OV_SLIDERS[9] = { 1, 2, 3, 5, 6, 7, 10, 11, 13 };
 constexpr int OV_TOGGLES[3] = { 0, 4, 8 };
 
 void overlayToggleApply(int i) {
@@ -830,6 +845,7 @@ void overlaySliderApply(int i, int mouseX) {
     else if (i == 5)  v = roundf((1.f + t * 7.f) * 0.5f) * 0.5f; // outline width 1..8
     else if (i == 9)  v = roundf((1.f + t * 5.f) * 0.5f) * 0.5f; // preview width 1..6
     else if (i == 11) v = roundf((0.05f + t * 0.95f) / 0.05f) * 0.05f; // preview opacity 0.05..1
+    else if (i == 13) v = roundf((1.f + t * 59.f) * 2.f) * 0.5f;       // slide seconds 1..60
     else              v = roundf((0.1f + t * 0.9f) / 0.05f) * 0.05f; // brightness/opacity 0.1..1
     bool changed = false;
     switch (i) {
@@ -842,6 +858,7 @@ void overlaySliderApply(int i, int mouseX) {
         case 9:  if (v != g_cfg.previewThickness)    { g_cfg.previewThickness = v; changed = true; } break;
         case 10: if (v != g_cfg.previewBrightness)   { g_cfg.previewBrightness = v; changed = true; } break;
         case 11: if (v != g_cfg.previewOpacity)      { g_cfg.previewOpacity = v; changed = true; } break;
+        case 13: if (v != g_cfg.slideshowSeconds)    { g_cfg.slideshowSeconds = v; changed = true; } break;
     }
     if (changed) config_save();
 }
@@ -885,6 +902,23 @@ void overlayTabDraw() {
     rnLabel(11, "PREVIEW OPACITY");
     rnSliderDraw(11, g_cfg.previewOpacity, 0.05f, 1.f, "%.2f",
                  "Preview ghost transparency (0.05 = barely visible)");
+    // ---- main menu background
+    rnLabel(12, "HOME BACKGROUND");
+    rnCycleDraw(12, g_cfg.menuMode ? "SLIDESHOW" : "SANDBOX",
+                "Main menu background: the ray-traced sandbox, or a slideshow "
+                "of the PNGs in config/slideshow next to the executable", false);
+    rnLabel(13, "SLIDE SECONDS");
+    rnSliderDraw(13, g_cfg.slideshowSeconds, 1.f, 60.f, "%.1f S",
+                 "Seconds each slideshow image stays on screen");
+    rnLabel(14, "SLIDE ORDER");
+    rnCycleDraw(14, g_cfg.slideshowRandom ? "RANDOM" : "SEQUENTIAL",
+                "Play the slideshow in file-name order or at random", false);
+    rnLabel(15, "SLIDES");
+    {
+        char scan[48];
+        snprintf(scan, sizeof(scan), "RESCAN (%d FILES)", slideshowCount());
+        rnActionDraw(15, scan, "Rescan config/slideshow and restart the slideshow");
+    }
 }
 
 
@@ -1030,7 +1064,7 @@ int optContentHeight() {
     switch (g_optTab) {
         case TAB_LEGAL: return uiLegalContentHeight();
         case TAB_RENDER:    last = 6 + (RT_ROW_COUNT - 1) * RN_ROW; below = 10; break;
-        case TAB_INTERFACE: last = 6 + 11 * RN_ROW;           below = 4;  break;
+        case TAB_INTERFACE: last = 6 + 15 * RN_ROW;           below = 8;  break;
         case TAB_HARDWARE:
             below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
             break;
@@ -1162,7 +1196,7 @@ void uiOptionsDraw() {
         defaultTip = "Trace mode and the whole render pipeline, ordered by impact  -  wheel scrolls";
     } else if (g_optTab == TAB_INTERFACE) {
         overlayTabDraw();
-        defaultTip = "Crosshair / voxel outline / placement preview - changes apply instantly";
+        defaultTip = "Crosshair, outline, preview and the main-menu background - changes apply instantly";
     } else if (g_optTab == TAB_HARDWARE) {
         infraTabDraw();
         defaultTip = "GPU strategy applies instantly (the world re-uploads)";
@@ -1268,7 +1302,7 @@ void uiOptionsClick(int x, int y) {
 
     if (g_optTab == TAB_INTERFACE) {
         int bx, by, bw, bh;
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < 9; ++k) {
             int i = OV_SLIDERS[k];
             rnSliderRect(i, bx, by, bw, bh);
             if (inRect(x, y, bx - 6, by - 8, bw + 12, bh + 16)) {
@@ -1284,6 +1318,21 @@ void uiOptionsClick(int x, int y) {
                 overlayToggleApply(i);
                 return;
             }
+        }
+        // menu background cycles + rescan button
+        for (int i = 12; i <= 14; ++i) {
+            if (i == 13) continue; // slider handled above
+            rnCycleRect(i, bx, by, bw, bh);
+            if (!inRect(x, y, bx, by, bw, bh)) continue;
+            if (i == 12) g_cfg.menuMode = g_cfg.menuMode ? 0 : 1;
+            else         g_cfg.slideshowRandom = g_cfg.slideshowRandom ? 0 : 1;
+            config_save();
+            return;
+        }
+        rnCycleRect(15, bx, by, bw, bh);
+        if (inRect(x, y, bx, by, bw, bh)) {
+            slideshowReload();
+            return;
         }
     } else if (g_optTab == TAB_CONTROLS) {
         int rows[ACT_COUNT];

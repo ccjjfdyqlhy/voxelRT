@@ -40,6 +40,7 @@
     X(previewThickness,     "preview_thickness",      2.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
     X(previewBrightness,    "preview_brightness",     1.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
     X(previewOpacity,       "preview_opacity",      0.25f,   CFG_NO_F, CFG_NO_F, "%.2f") \
+    X(slideshowSeconds,     "slideshow_seconds",    8.f,     1.f,      60.f,    "%.1f") \
     /* Renderer: path-tracing pipeline */                                      \
     X(traceDist,            "trace_distance",       256.f,   CFG_NO_F, CFG_NO_F, "%.1f") \
     X(cloudDensity,         "cloud_density",          1.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
@@ -110,6 +111,8 @@
     X(crosshairEnabled,     "crosshair_enabled",      1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(outlineEnabled,       "outline_enabled",        1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(previewEnabled,       "preview_enabled",        1,    CFG_NO_I, CFG_NO_I, "%d") \
+    X(menuMode,             "menu_mode",              0,    CFG_NO_I, CFG_NO_I, "%d") \
+    X(slideshowRandom,      "slideshow_random",       0,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderPreset,         "render_preset",          2,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderSamples,        "render_samples",         4,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderBounces,        "render_bounces",         6,    CFG_NO_I, CFG_NO_I, "%d") \

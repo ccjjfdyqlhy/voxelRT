@@ -55,6 +55,10 @@ endif()
 
 find_package(CUDAToolkit REQUIRED)
 
+# PNG decoding for the main-menu slideshow. libpng is a system dependency
+# (zlib comes with it).
+find_package(PNG REQUIRED)
+
 # ------------------------------------------------------------- OptiX (HW RT)
 # RT Cores path: the OptiX headers are vendored in third_party/optix/include
 # (official NVIDIA/optix-dev), and the runtime is the NVIDIA driver's
@@ -205,8 +209,10 @@ add_executable(voxelrt
     src/hwinfo.cpp
     src/rt_optix.cpp
     src/renderer.cu
+    src/slideshow.cpp
 )
 target_link_libraries(voxelrt PRIVATE voxel_core)
+target_link_libraries(voxelrt PRIVATE PNG::PNG)
 
 
 target_include_directories(voxelrt PRIVATE src third_party/gmp/include

@@ -78,6 +78,7 @@
 #include "fluid.h"
 #include "textures.h"
 #include "console.h"        // in-game command console (T or /)
+#include "slideshow.h"      // main-menu slideshow background
 #include "mapui.h"          // minimap + fullscreen map (Enter)
 
 namespace {
@@ -4503,6 +4504,7 @@ int main() {
             rt_backend_name(rt_backend()),
             rt_gpu_mode()==2?2:1);
     initGL(rw, rh);
+    slideshowInit(); // scan config/slideshow once; images decode lazily
     // keep the card on screen through the slow CPU work, with its sweep
     // running: a frozen splash reads as a hang
     auto splashPump = [&](float close) {
@@ -4659,7 +4661,11 @@ int main() {
         // CPU on an empty frame. The UI is paced to 60 Hz instead: smooth
         // enough for a menu, and quiet on the machine.
         const bool uiBlocking = uiPauseOpen() || uiOptionsOpen();
-        paceFrame(prevFrameStart, uiBlocking ? 60 : g_cfg.maxFps);
+        {
+            int cap = uiBlocking ? 60 : g_cfg.maxFps;
+            if (g_app == APP_MENU && g_cfg.menuMode == 1 && cap == 0) cap = 60;
+            paceFrame(prevFrameStart, cap);
+        }
         const auto frameStart = std::chrono::steady_clock::now();
         auto tNow = frameStart;
         float dt = std::chrono::duration<float>(tNow - tPrev).count();
@@ -4865,8 +4871,12 @@ int main() {
                 stepLoading();
                 drawLoadingScreen();
             } else {
-                renderMenuFrame();
-                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                if (g_cfg.menuMode == 1) {
+                    slideshowDraw(g_winW, g_winH, dt);
+                } else {
+                    renderMenuFrame();
+                    blitFrame(rt_gl_active()?nullptr:rt_pixels());
+                }
                 stepLoading();
                 drawLoadingScreen();
             }
@@ -4879,8 +4889,14 @@ int main() {
         // ============================== main menu frame
         if (g_app == APP_MENU) {
             titleIntroUpdate(dt);
-            renderMenuFrame();
-            blitFrame(rt_gl_active()?nullptr:rt_pixels());
+            if (g_cfg.menuMode == 1) {
+                // slideshow background: the image is drawn instead of the
+                // ray-traced demo world, the menu UI stays on top
+                slideshowDraw(g_winW, g_winH, dt);
+            } else {
+                renderMenuFrame();
+                blitFrame(rt_gl_active()?nullptr:rt_pixels());
+            }
             uiDraw();
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
             glXSwapBuffers(g_dpy,g_win);

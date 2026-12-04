@@ -101,6 +101,10 @@ struct Config {
     float previewThickness;    // preview wire border width (px)
     float previewBrightness;   // 0..1 preview colour scale
     float previewOpacity;      // 0..1 preview fill alpha
+    // ---- Menu background (Interface tab)
+    int   menuMode;           // 0 = ray-traced sandbox, 1 = image slideshow
+    float slideshowSeconds;   // seconds per slideshow image
+    int   slideshowRandom;    // 0 = sequential, 1 = random order
     // ---- Renderer (path-tracing pipeline)
     int   renderPreset;     // RenderPreset
     int   renderSamples;    // paths per pixel per frame
