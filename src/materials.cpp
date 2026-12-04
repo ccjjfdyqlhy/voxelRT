@@ -12,6 +12,30 @@ namespace {
 
 std::vector<MaterialDef> g_mats;      // defined materials, id order
 MaterialDef              g_fallback;  // undefined ids render as quartz
+// O(1) property bytes used by the hot physics loops. matById() does a linear
+// scan of the editable table, which was called millions of times per second
+// from fluid/rigid collision code.
+uint8_t g_solidFlags[256]{};
+uint8_t g_liquidFlags[256]{};
+uint8_t g_plantFlags[256]{};
+uint8_t g_dielectricFlags[256]{};
+uint8_t g_emissiveFlags[256]{};
+void rebuildFlagTable() {
+    for (int i = 0; i < 256; ++i) {
+        g_solidFlags[i] = g_fallback.solid;
+        g_liquidFlags[i] = g_fallback.liquid;
+        g_plantFlags[i] = g_fallback.plant;
+        g_dielectricFlags[i] = g_fallback.kind == MK_DIELECTRIC;
+        g_emissiveFlags[i] = g_fallback.kind == MK_EMISSIVE;
+    }
+    for (const MaterialDef& d : g_mats) {
+        g_solidFlags[d.id] = d.solid;
+        g_liquidFlags[d.id] = d.liquid;
+        g_plantFlags[d.id] = d.plant;
+        g_dielectricFlags[d.id] = d.kind == MK_DIELECTRIC;
+        g_emissiveFlags[d.id] = d.kind == MK_EMISSIVE;
+    }
+}
 
 MaterialDef base(const char* name, int id, int kind, float r, float g, float b) {
     MaterialDef d;
@@ -153,6 +177,7 @@ void ensureBuilt() {
     static bool done = false;
     if (!done) {
         buildDefaults(g_mats);
+        rebuildFlagTable();
         done = true;
     }
 }
@@ -194,13 +219,13 @@ uint8_t matIdByName(const char* name) {
 
 const char* matDefName(uint8_t id) { return matById(id).name; }
 
-bool matIsSolid(uint8_t id)      { return matById(id).solid; }
-bool matIsLiquid(uint8_t id)     { return matById(id).liquid; }
-bool matIsPlant(uint8_t id)      { return matById(id).plant; }
-bool matIsNatural(uint8_t id)    { return matById(id).natural; }
-bool matIsMetal(uint8_t id)      { return matById(id).kind == MK_METAL; }
-bool matIsDielectric(uint8_t id) { return matById(id).kind == MK_DIELECTRIC; }
-bool matIsEmissive(uint8_t id)   { return matById(id).kind == MK_EMISSIVE; }
+bool matIsSolid(uint8_t id)      { ensureBuilt(); return g_solidFlags[id] != 0; }
+bool matIsLiquid(uint8_t id)     { ensureBuilt(); return g_liquidFlags[id] != 0; }
+bool matIsPlant(uint8_t id)      { ensureBuilt(); return g_plantFlags[id] != 0; }
+bool matIsNatural(uint8_t id)    { ensureBuilt(); return matById(id).natural; }
+bool matIsMetal(uint8_t id)      { ensureBuilt(); return matById(id).kind == MK_METAL; }
+bool matIsDielectric(uint8_t id) { ensureBuilt(); return g_dielectricFlags[id] != 0; }
+bool matIsEmissive(uint8_t id)   { ensureBuilt(); return g_emissiveFlags[id] != 0; }
 
 // ---- physics ----------------------------------------------------------------
 // Friction 0..1 (0 = ice slick, 1 = full grip) and linear air drag per
@@ -413,6 +438,7 @@ void materials_load() {
 
     FILE* f = fopen("materials.cfg", "r");
     if (!f) {
+        rebuildFlagTable();
         writeDefaultFile("materials.cfg");
         return;
     }
@@ -454,11 +480,15 @@ void materials_load() {
     fclose(f);
 
     for (const Section& s : sections) applySection(s);
+    rebuildFlagTable();
 }
 
 #ifndef __CUDACC__
 void materials_gpu_table(std::vector<MaterialGPU>& out) {
-    if (g_mats.empty()) buildDefaults(g_mats);
+    if (g_mats.empty()) {
+        buildDefaults(g_mats);
+        rebuildFlagTable();
+    }
     out.assign(256, MaterialGPU{});
     bool defined[256] = {};
     for (const MaterialDef& d : g_mats) {
