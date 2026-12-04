@@ -507,7 +507,11 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
     float3 fineLimit=fineMin+f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=fineMin.x&&ray.o.y>=fineMin.y&&ray.o.z>=fineMin.z&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
+    // While cells are still streaming in, also walk the proxies in front of
+    // a fine hit. A fine hit in the built part must not hide a hole in the
+    // not-yet-built part behind it; traceFar bounds itself by hit.t, so this
+    // costs nothing when the window is complete.
+    if((!any||!fromFine||w.cellReady)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
     return any;
 }
 #else
@@ -523,7 +527,7 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
     float3 fineLimit=f3(w.cX*CHUNK,w.cY*CHUNK,w.cZ*CHUNK);
     bool fromFine=ray.o.x>=0&&ray.o.y>=0&&ray.o.z>=0&&
                   ray.o.x<fineLimit.x&&ray.o.y<fineLimit.y&&ray.o.z<fineLimit.z;
-    if((!any||!fromFine)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
+    if((!any||!fromFine||w.cellReady)&&traceFar(w,ray,hit,maxDistance>0.f?maxDistance:1e30f,medium))any=true;
     if(w.sphereBvh && !w.reference) {
         int node=0;
         while(node<w.sphereNodeCount) {
@@ -659,8 +663,10 @@ struct SkyParams {
     float3 moonDir, moonCol;
     float3 ambientSky, sunTrans;
     float  sunI, moonI, daylight, time;
+    float  animTime = 0.f; // continuous time for wind, waves, clouds, aurora
     float  eclipseFactor = 1.f;
     float  originX = 0.f, originY = 0.f, originZ = 0.f;
+    float  eyeYAbs = 64.f; // absolute world Y of the eye
     float  overcast = 0.f;
     AtmoParams atmo{};
 };
@@ -756,7 +762,9 @@ __device__ inline SkyParams makeSky(float t, const AtmoParams& atmo = AtmoParams
     float a = t * 6.2831853f / DAY_LEN;
     SkyParams s{};
     s.time = t;
+    s.animTime = t;
     s.overcast = overcast;
+    s.eyeYAbs = eyeYAbs;
     s.atmo = atmo;
     s.sunDir = norm3(f3(cosf(a) * 0.71f, sinf(a), 0.32f));
 
@@ -832,7 +840,9 @@ __device__ inline SkyParams makeSky(float t, const AtmoParams& atmo = AtmoParams
 }
 
 __device__ inline void weatherSky(SkyParams& s, float overcast) {
+    const float anim = s.animTime;
     s = makeSky(s.time, s.atmo, overcast, fmaxf(0.f, s.originY + 64.f));
+    s.animTime = anim;
 }
 
 // ---------------- Eclipse atmospheric scattering (ROBOBO_sky.glsl)
@@ -1076,7 +1086,7 @@ __device__ inline float3 eclipseAurora(const SkyParams& s, float3 d, float noise
         float of = hashJ * smoothstepf(0.f, 12.f, mI);
         float pt = (0.8f + powf(mI, 1.4f) * 0.0016f) / fade - of;
         float2 zx = f2(d.z * pt, d.x * pt);
-        float rzt = auroraTriNoise2D(zx, s.time);
+        float rzt = auroraTriNoise2D(zx, s.animTime);
         float3 col2 = f3((sinf(a.auroraR + mI * 0.063f) * 0.5f + 0.5f) * rzt,
                          (sinf(a.auroraG + mI * 0.063f) * 0.5f + 0.5f) * rzt,
                          (sinf(a.auroraB + mI * 0.063f) * 0.5f + 0.5f) * rzt);
@@ -1204,7 +1214,10 @@ __device__ float3 skyGradient(const SkyParams& s, float3 d, uint32_t* seedOpt = 
 
     // ---- Eclipse Sky
     float jitter = seedOpt ? rnd(*seedOpt) : 0.5f;
-    float eyeAlt = fmaxf(0.f, s.originY + 64.f);
+    // makeSky() already receives cam.pos.y + originY. Reconstructing the
+    // altitude from the window origin dropped the camera's local height and
+    // had the sign backwards, so the sky jumped every 8 blocks of sliding.
+    float eyeAlt = fmaxf(0.f, s.eyeYAbs - 64.f);
     float3 trans;
     float3 col = eclipseAtmosphere(s, d, eyeAlt, jitter, trans);
 
@@ -1387,7 +1400,7 @@ __device__ void classicCloudSegment(const SkyParams& s, float3 ro, float3 rd,
         tA = fmaxf(tA, 0.f); tB = fminf(tB, tMax);
         if (tA >= tB) return;
     }
-    float3 wind = cloudWind(s.time, windSpeed);
+    float3 wind = cloudWind(s.animTime, windSpeed);
     const int STEPS = 16 + (int)(cp.towers * 16.f);
     float stepLen = (tB - tA) / STEPS;
     float jitter = rnd(seed), lightNoise = rnd(seed);
@@ -1448,9 +1461,9 @@ __device__ inline float2 ecPerlinGrad(float2 coord) {
     float v1 = g1.x * (f.x - 1.f) + g1.y * f.y;
     float v2 = g2.x * f.x + g2.y * (f.y - 1.f);
     float v3 = g3.x * (f.x - 1.f) + g3.y * (f.y - 1.f);
-    float ox = 1.f - u.x, oy = 1.f - u.y;
-    return f2(((v1 - v0) * oy + (v3 - v2) * u.y) * du.x,
-              ((v2 - v0) * ox + (v3 - v1) * u.x) * du.y);
+    const float dx = lerpf(v1 - v0, v3 - v2, u.y) * du.x;
+    const float dy = lerpf(v2 - v0, v3 - v1, u.x) * du.y;
+    return f2(dx, dy);
 }
 
 __device__ inline float2 ecCurl2D(float2 coord) {
@@ -1586,7 +1599,7 @@ __device__ inline float eclipseCloudShadow(const SkyParams& s, float3 worldPos,
     float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
     if (lightDir.y <= 0.04f) return 1.f;
 
-    float windMove = s.time * windSpeed;
+    float windMove = s.animTime * windSpeed;
     float3 stepOff = lightDir / fmaxf(lightDir.y, 0.08f);
     float sh = 0.f;
     if (a.cloudL0Enabled && worldPos.y < a.cloudL0Height + a.cloudL0Tallness) {
@@ -1688,7 +1701,7 @@ __device__ inline void eclipseMarchSlab(
         if (tA >= tB) return;
     }
 
-    float windMove = s.time * windSpeed;
+    float windMove = s.animTime * windSpeed;
     float3 lightVec = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
     float stepLen = (tB - tA) / (float)steps;
     float tallness = fmaxf(maxY - minY, 1.f);
@@ -1696,21 +1709,24 @@ __device__ inline void eclipseMarchSlab(
     // Internal cumulonimbus lightning timing
     float flashStrength = 0.f;
     float3 flashPos = f3(0.f, 0.f, 0.f);
-    if (a.lightningEnabled && (layer == EC_CUMULONIMBUS || a.thunderStrength > 0.05f) &&
-        a.lightningBrightness > 1e-4f) {
+    if (a.lightningEnabled && layer == EC_CUMULONIMBUS &&
+        a.thunderStrength > 0.5f && a.lightningBrightness > 1e-4f) {
         const float dur = 1.25f;
-        float timer = floorf(s.time / dur);
-        float inL = (s.time / dur - timer) * dur;
+        float timer = floorf(s.animTime / dur);
+        float inL = (s.animTime / dur - timer) * dur;
         float fade = smoothstepf(0.6f, 0.15f, inL);
         if (fade > 0.01f) {
-            float fl = lerpf(0.1f, 2.5f, fract1(sinf(floorf(s.time * 11.f) * 12.9898f) * 43758.5453f));
+            float fl = lerpf(0.1f, 2.5f, fract1(sinf(floorf(s.animTime * 11.f) * 12.9898f) * 43758.5453f));
             flashStrength = fade * fl * a.lightningBrightness *
                             (layer == EC_CUMULONIMBUS ? 1.f : a.thunderStrength);
             float ang = fract1(sinf(timer * 78.233f) * 43758.5453f) * 6.2831853f;
             float rad = 180.f + 240.f * fract1(sinf((timer + 1.f) * 19.13f) * 43758.5453f);
-            flashPos = f3(s.originX + ro.x + cosf(ang) * rad,
+            // Anchor the flash in the cloud field, not to this ray's
+            // origin. Reflected rays start at the water surface and used to
+            // see the flash at a different place than the direct view.
+            flashPos = f3(s.originX + cosf(ang) * rad,
                           minY + tallness * 0.52f,
-                          s.originZ + ro.z + sinf(ang) * rad);
+                          s.originZ + sinf(ang) * rad);
         }
     }
 
@@ -1791,7 +1807,7 @@ __device__ inline void eclipsePlanarLayer(
     float t = (layerH - (ro.y + s.originY)) / rd.y;
     if (t <= 0.f || t > tMax) return;
     float3 pos = f3(ro.x + rd.x * t + s.originX, layerH, ro.z + rd.z * t + s.originZ);
-    float shape = ecCloudShape(layer, 1, pos, layerH, layerH + 5.f, s.atmo, cloudDensity, s.time * windSpeed);
+    float shape = ecCloudShape(layer, 1, pos, layerH, layerH + 5.f, s.atmo, cloudDensity, s.animTime * windSpeed);
     if (shape <= 1e-4f) return;
 
     float sunShadowMask = shape * 0.45f * (1.f - fabsf(s.sunDir.y) * 0.5f);
@@ -1894,24 +1910,26 @@ __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
                          sunScat, moonScat, skyScat, backP, lobes, backP2, lobes2,
                          jitter, lightJ, hazeCol, cCB, cTCB);
 
+    // Once the accumulated transmittance is nearly zero, the remaining
+    // slabs are behind an opaque cloud and cannot contribute.
     if (camY < a.cloudL1Height) {
         blendLayer(cL0, cT0);
-        blendLayer(cL1, cT1);
-        blendLayer(cCB, cTCB);
-        blendLayer(cL2, cT2);
-        blendLayer(cL3, cT3);
+        if (Tout > 0.03f) blendLayer(cL1, cT1);
+        if (Tout > 0.03f) blendLayer(cCB, cTCB);
+        if (Tout > 0.03f) blendLayer(cL2, cT2);
+        if (Tout > 0.03f) blendLayer(cL3, cT3);
     } else if (camY < a.cloudL2Height) {
         blendLayer(cL1, cT1);
-        blendLayer(cCB, cTCB);
-        blendLayer(cL0, cT0);
-        blendLayer(cL2, cT2);
-        blendLayer(cL3, cT3);
+        if (Tout > 0.03f) blendLayer(cCB, cTCB);
+        if (Tout > 0.03f) blendLayer(cL0, cT0);
+        if (Tout > 0.03f) blendLayer(cL2, cT2);
+        if (Tout > 0.03f) blendLayer(cL3, cT3);
     } else {
         blendLayer(cL3, cT3);
-        blendLayer(cL2, cT2);
-        blendLayer(cCB, cTCB);
-        blendLayer(cL1, cT1);
-        blendLayer(cL0, cT0);
+        if (Tout > 0.03f) blendLayer(cL2, cT2);
+        if (Tout > 0.03f) blendLayer(cCB, cTCB);
+        if (Tout > 0.03f) blendLayer(cL1, cT1);
+        if (Tout > 0.03f) blendLayer(cL0, cT0);
     }
 }
 
@@ -1952,7 +1970,7 @@ __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
     float dc = t * sqrtf(d.x * d.x + d.z * d.z);
     float warp = 1.f / (1.f + dc * 5e-4f);
     wp = f2(wp.x * warp, wp.y * warp);
-    float3 wind = cloudWind(s.time, windSpeed);
+    float3 wind = cloudWind(s.animTime, windSpeed);
     float2 pos = f2(wp.x * 0.04f - wind.x, wp.y * 0.04f - wind.z);
     float2 warpN = f2(vnoise2(f2(pos.x * 0.04f + 9.1f, pos.y * 0.04f + 3.7f)) - 0.5f,
                       vnoise2(f2(pos.x * 0.04f + 71.9f, pos.y * 0.04f + 47.3f)) - 0.5f);
@@ -2185,7 +2203,9 @@ __device__ inline const float4* probeNode(const WorldGPU& w, int bx, int by, int
 // device pointer of the probe owning a position (the large block containing
 // it); null outside the window / buffer
 __device__ inline float4* probeOwner(const WorldGPU& w, float3 pos) {
-    int bx = (int)floorf(pos.x), by = (int)floorf(pos.y), bz = (int)floorf(pos.z);
+    const float3 local = pos - w.windowOrigin;
+    int bx = (int)floorf(local.x), by = (int)floorf(local.y),
+        bz = (int)floorf(local.z);
     if ((unsigned)bx >= (unsigned)(w.cX * CHUNK) ||
         (unsigned)by >= (unsigned)(w.cY * CHUNK) ||
         (unsigned)bz >= (unsigned)(w.cZ * CHUNK)) return nullptr;
@@ -2213,7 +2233,10 @@ __device__ inline float4* probeOwner(const WorldGPU& w, float3 pos) {
 // terminating on it is unbiased.
 __device__ inline bool probeGI(const WorldGPU& w, float3 pos, float3& out) {
     if (!w.probes) return false;
-    float3 g = pos - f3(0.5f, 0.5f, 0.5f);   // node centres at +0.5
+    // RT3 traces in a rebased world frame; probes are indexed in window-local
+    // blocks. DDA and OptiX have windowOrigin == 0, so this is a no-op there.
+    const float3 local = pos - w.windowOrigin;
+    float3 g = local - f3(0.5f, 0.5f, 0.5f);   // node centres at +0.5
     int bx = (int)floorf(g.x), by = (int)floorf(g.y), bz = (int)floorf(g.z);
     float tx = g.x - (float)bx, ty = g.y - (float)by, tz = g.z - (float)bz;
     float informed = 0.f;
@@ -2304,7 +2327,7 @@ __device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPo
     float cloudyFog = 0.f;
     if (a.sandStorm < 0.99f && a.snowStorm < 0.99f) {
         float3 sp = f3(absPos.x * 0.055f, absPos.y * 0.042f, absPos.z * 0.055f);
-        float shape = 1.f - vnoise3(sp + f3(s.time * windSpeed * 0.02f, 0.f, 0.f));
+        float shape = 1.f - vnoise3(sp + f3(s.animTime * windSpeed * 0.02f, 0.f, 0.f));
         float erosion = 1.f - vnoise3(sp * 3.5f);
         cloudyFog = fmaxf(clampf((shape - 0.55f) * 2.f, 0.f, 1.f) - erosion * 0.35f, 0.f) *
                     expf(-0.05f * fmaxf(absPos.y - (fogY + 18.f), 0.f));
@@ -2313,8 +2336,8 @@ __device__ inline float eclipseFogVolumeDensity(const SkyParams& s, float3 absPo
                      (1.f + a.thunderStrength) * a.fogRainAmount;
     if (a.sandStorm > 0.f || a.snowStorm > 0.f) {
         float stormSt = clampf(a.sandStorm + a.snowStorm, 0.f, 1.f);
-        float3 sp2 = f3(absPos.x * 0.04f - s.time * 0.6f, absPos.y * 0.025f,
-                        absPos.z * 0.04f - s.time * 0.6f);
+        float3 sp2 = f3(absPos.x * 0.04f - s.animTime * 0.6f, absPos.y * 0.025f,
+                        absPos.z * 0.04f - s.animTime * 0.6f);
         float intense = powf(1.f - vnoise3(sp2), 2.f) * lerpf(1.f, medGrad, a.snowStorm);
         cloudyFog = lerpf(cloudyFog, intense, stormSt);
         lowGrad   = lerpf(lowGrad, 1.f, stormSt);
@@ -2400,7 +2423,7 @@ __device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
     if (a.vlFogEnabled) {
         const int steps = 5;
         const float expFactor = 11.f;
-        float jitter = rnd(seed);
+        float jitter = opts.deterministic ? 0.5f : rnd(seed);
         float dPrev = 0.f;
         float fogT = 1.f;
 
@@ -2488,7 +2511,8 @@ __device__ inline float3 eclipseRainbow(const SkyParams& s, float3 rd,
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const SkyParams& sky, const RenderOpts& opts,
                             const WaterParams& wp,
-                            float3& oAlbedo, float3& oNormal, float& oPrimaryT) {
+                            float3& oAlbedo, float3& oNormal, float& oPrimaryT,
+                            float3& oPrimaryPos) {
     float3 T = f3(1, 1, 1), L = f3(0, 0, 0);
     // clouds in FRONT of the primary hit: when the camera is above/inside
     // the slab and the ray hits geometry beyond it, the crossed cloud
@@ -2501,17 +2525,33 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     float preCloudT = 1.f;
     bool preCloudDone = false;
     oPrimaryT = -1.f; // no primary scene hit (transparent surfaces pass through)
+    oPrimaryPos = f3(0.f, 0.f, 0.f);
     bool first = true, bouncedDiffuse=false;
+    float travelled = 0.f; // distance along the path before this segment
     // stable-light attribution: a fresh diffuse hit tags its probe; when the
     // path finally ends, the radiance gathered since the tag (the bounce
     // light the cache would have to reproduce) is added to that probe
     float4* pendingProbe = nullptr;
     float3 Lbase = f3(0, 0, 0);
+    float3 pendingAlbedo = f3(1.f, 1.f, 1.f);
     auto flushProbe = [&]() {
-        if (pendingProbe) {
-            probeAdd(pendingProbe, L - Lbase);
-            pendingProbe = nullptr;
-        }
+        if (!pendingProbe) return;
+        // The downstream path was multiplied by the surface albedo. Divide
+        // it back out so the cache holds incident radiance. It can then be
+        // reused at a surface with a different colour and multiplied by that
+        // surface's albedo on read, instead of bleeding the source surface's
+        // colour into every neighbour.
+        const float3 d = L - Lbase;
+        // The only factor between the surface's outgoing and incident
+        // radiance is its diffuse albedo. Dividing by the whole path
+        // throughput would also cancel the radiance that came through the
+        // path and would make the cached field depend on the view.
+        const float3 inc = f3(
+            pendingAlbedo.x > 1e-5f ? d.x / pendingAlbedo.x : 0.f,
+            pendingAlbedo.y > 1e-5f ? d.y / pendingAlbedo.y : 0.f,
+            pendingAlbedo.z > 1e-5f ? d.z / pendingAlbedo.z : 0.f);
+        probeAdd(pendingProbe, inc);
+        pendingProbe = nullptr;
     };
     // Water body tracking for Beer-Lambert absorption: a ray accumulates the
     // distance it travels inside water, and the extinction is applied once, on
@@ -2519,7 +2559,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     // read as pale turquoise over sand and deep water go dark blue, instead of
     // the old flat per-interface tint that ignored depth entirely.
     bool  inWater = opts.underwater != 0;
-    float waterEnterT = 0.f, waterDist = 0.f;
+    float waterDist = 0.f;
     // the dielectric the path is currently travelling through (MAT_EMPTY = air)
     uint8_t medium = opts.underwater ? (uint8_t)MAT_WATER : (uint8_t)MAT_EMPTY;
     const int maxB = opts.bounces > 0 ? opts.bounces : 1;
@@ -2535,7 +2575,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 // column must not silently use the (longer) primary budget
                 float lim = bouncedDiffuse ? fminf(w.traceDist, w.nearTraceDist)
                                            : w.traceDist;
-                float d = waterDist + fmaxf(0.f, lim - waterEnterT);
+                float d = waterDist + fmaxf(0.f, lim);
                 tail = waterTransmittance(d) * tail + waterInScatter(d) * sky.sunI;
             }
             L += T * tail;
@@ -2558,7 +2598,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             if (inWater) {
                 // escaped while still submerged: the water column cuts off
                 // everything beyond the trace limit
-                float d = waterDist + fmaxf(0.f, pathLimit - waterEnterT);
+                float d = waterDist + fmaxf(0.f, pathLimit);
                 env = waterTransmittance(d) * env + waterInScatter(d) * sky.sunI;
             }
             // aerial fog on the primary ray: distance to where the ray
@@ -2591,17 +2631,29 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // light that was scattered back out of it. This is what gives depth
         // its colour: sand stays visible under 1-2 units, the seafloor fades
         // to blue by ~10 and is gone well before 40.
+        const float hitPathT = travelled + hit.t;
         if (inWater) {
-            waterDist += fmaxf(0.f, hit.t - waterEnterT);
+            // ray.o was reset to the entry face, so hit.t is exactly the
+            // distance travelled in the water since the previous interface.
+            waterDist += fmaxf(0.f, hit.t);
             inWater = false;
             float3 wamb = lerp3(f3(0.05f, 0.06f, 0.10f),
                                 f3(0.30f, 0.36f, 0.46f), sky.daylight)
                        + sky.sunCol * (sky.sunI * 0.10f);
             float3 Tr = waterTransmittance(waterDist);
-            T = T * Tr + waterInScatterFrom(Tr) * wamb;
+            const float3 Tin = T;
+            T = T * Tr;
+            L += Tin * waterInScatterFrom(Tr) * wamb;
+            waterDist = 0.f;
         }
-        if (b == 0 && kind != MK_DIELECTRIC)
-            oPrimaryT = hit.t;
+        if (b == 0 && kind != MK_DIELECTRIC) {
+            // The first solid hit behind a transparent surface has to be at
+            // path length travelled + hit.t. The old code wrote only the
+            // last local segment, putting a lake floor a metre in front of
+            // the camera and breaking overlay occlusion/reprojection.
+            oPrimaryT = hitPathT;
+            oPrimaryPos = hit.pos;
+        }
         if (first) {
             first = false;
             oNormal = (dot3(ray.d, hit.n) < 0.f) ? hit.n : -hit.n;
@@ -2630,6 +2682,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
 
         if (kind == MK_METAL) {
             T = T * f3(md->tint.x, md->tint.y, md->tint.z);
+            travelled = hitPathT;
             ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
             ray.o = hit.pos + nl * 1e-4f;
             continue;
@@ -2638,7 +2691,10 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             float ior = md->optical.x;
             if (m == MAT_GLASS || m == MAT_WATER) {
                 float disp = (m == MAT_GLASS) ? 0.025f : 0.010f;
-                ior += (rnd(seed) - 0.5f) * 2.f * disp;
+                // Clean mode: dispersion must be a stable per-pixel pattern,
+                // otherwise the frame shimmers even at 1 spp.
+                const float j = opts.deterministic ? 0.f : (rnd(seed) - 0.5f);
+                ior += j * 2.f * disp;
             }
 
             // ---- wave surface: tilt the normal at the top face
@@ -2717,7 +2773,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                         // Beer-Lambert is applied later, over the full distance
                         // the path spends submerged; here we only open the
                         // segment (or close it, when leaving the water).
-                        if (entering) { inWater = true; waterEnterT = hit.t; }
+                        if (entering) { inWater = true; waterDist = 0.f; }
                     }
                 }
             }
@@ -2729,12 +2785,13 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 ray.d = norm3(ray.d - nl * (2.f * dot3(ray.d, nl)));
                 ray.o = hit.pos + nl * 1e-4f;
                 // total internal reflection from inside the water keeps us wet
-                if (m == MAT_WATER && !entering) { inWater = true; waterEnterT = hit.t; }
+                if (m == MAT_WATER && !entering) { inWater = true; waterDist = 0.f; }
             } else {
                 ray.d = norm3(rd);
                 ray.o = facePos - nl * 1e-4f; // just inside the voxel we entered
                 medium = entering ? m : MAT_EMPTY;
             }
+            travelled = hitPathT;
             if (dielBounces < 12) { --b; ++dielBounces; }
             continue;
         }
@@ -2772,11 +2829,12 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                     if (!traceScene(w,sr,sh,pathLimit,sMedium)) {
                         float3 sun = ts;
                         if (tw > 0.f) {
-                            // one exp set for both terms: this runs on EVERY
-                            // shadow ray, so the expf cost matters
+                            // Throughput only: the caller already multiplies
+                            // by sunCol * sunI once. Adding them here too
+                            // squared the direct light and turned water
+                            // shadows green / overbright.
                             float3 Tr = waterTransmittance(tw);
-                            sun = ts * Tr + waterInScatterFrom(Tr) * sky.sunCol *
-                                  (sky.sunI * 0.2f);
+                            sun = ts * Tr + waterInScatterFrom(Tr) * 0.2f;
                         }
                         direct = albedo * sky.sunCol * (ndl * sky.sunI * cSh) * sun;
                         L += T * direct;
@@ -2799,13 +2857,12 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             ts = ts * matAlbedoFlat(w, sh.mat);
                         sMedium = sh.mat;
                     }
-                    if (sh.mat == MAT_WATER && sh.n.y > 0.5f) {
-                        // the sun crossing the surface sees the swell too
-                        float wh, wdx, wdz;
-                        waterSampleLocal(wp, sh.pos.x, sh.pos.z, wh, wdx, wdz);
-                        sh.n = norm3(f3(-wdx, 1.f, -wdz));
-                    }
-                    float3 sn = dot3(sr.d, sh.n) < 0.f ? sh.n : -sh.n;
+                    // Step past the geometric voxel face. Perturbing this
+                    // normal with the wave field can point back into the
+                    // water at low sun angles, re-hitting the same surface
+                    // until the eight-crossing budget runs out.
+                    const float3 geomN = sh.n;
+                    float3 sn = dot3(sr.d, geomN) < 0.f ? geomN : -geomN;
                     sr.o = sh.pos - sn * 1e-4f; // step past the surface
                 }
             }
@@ -2820,11 +2877,45 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                     : 1.f;
                 bool moonLit = true;
                 if (opts.shadows) {
+                    // Moonlight goes through the same glass/water test as
+                    // sunlight. A single traceScene() call treated the first
+                    // water or glass interface as a full blocker, so every
+                    // shadow under a pane or a lake was pitch black.
+                    float3 ts = f3(1.f, 1.f, 1.f);
+                    float tw = 0.f;
+                    int sMedium = medium;
+                    Ray sr{hit.pos + nl * 1e-4f, sky.moonDir};
                     Hit msh;
-                    moonLit = !traceScene(w, Ray{hit.pos + nl * 1e-4f, sky.moonDir}, msh, pathLimit, medium);
-                }
-                if (moonLit)
+                    for (int k = 0; k < 8; ++k) {
+                        if (!traceScene(w, sr, msh, pathLimit, sMedium)) {
+                            if (tw > 0.f) {
+                                float3 Tr = waterTransmittance(tw);
+                                ts = ts * Tr + waterInScatterFrom(Tr) * 0.2f;
+                            }
+                            break;
+                        }
+                        if (matKindOf(w, msh.mat) != MK_DIELECTRIC) {
+                            moonLit = false;
+                            break;
+                        }
+                        if (sMedium == msh.mat) {
+                            if (msh.mat == MAT_WATER) tw += fmaxf(0.f, msh.t);
+                            sMedium = MAT_EMPTY;
+                        } else {
+                            if (msh.mat != MAT_WATER)
+                                ts = ts * matAlbedoFlat(w, msh.mat);
+                            sMedium = msh.mat;
+                        }
+                        const float3 geomN = msh.n;
+                        const float3 sn = dot3(sr.d, geomN) < 0.f ? geomN : -geomN;
+                        sr.o = msh.pos - sn * 1e-4f;
+                    }
+                    if (moonLit)
+                        L += T * albedo * sky.moonCol *
+                             (mndl * sky.moonI * mcSh) * ts;
+                } else {
                     L += T * albedo * sky.moonCol * (mndl * sky.moonI * mcSh);
+                }
             }
         }
         float3 amb = (sky.atmo.model == ATMO_ECLIPSE)
@@ -2879,30 +2970,42 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             float3 cached;
             const bool ready = probeGI(w, ps, cached);
             if (ready && (opts.deterministic || rnd(seed) >= 0.0625f)) {
-                L += T * cached; // the stable light, loaded from the cache
-                flushProbe();    // an earlier fresh hit still gets its due
+                L += T * albedo * cached; // incident light times this surface
+                flushProbe();             // an earlier fresh hit still gets its due
                 break;
             }
-            if (opts.deterministic) {
-                // Clean mode: never trace a random bounce. The direct sun and
-                // the analytic sky ambient above stand in until the probe
-                // warms (the loading screen warms the cache before play).
-                break;
-            }
-            // fresh path: keep the real continuation and attribute its
-            // downstream radiance to this hit's probe (1/16 of the hits in
-            // converged areas, all of them while the probe is forming)
+            // A cache miss must still trace a fresh path, also in clean mode.
+            // The old early break meant clean frames never accumulated probe
+            // samples at all after a daylight reset or a window slide, so all
+            // indirect light (including MAT_LIGHT spill) vanished.
+            flushProbe(); // close the previous probe before re-tagging
             pendingProbe = probeOwner(w, ps);
             Lbase = L;
         }
-        // GI off only dims the ambient term above; the fresh path must keep
-        // going. Terminating here also removed every indirect contribution
-        // (bounce light, emissive spill and the specular/refraction chains
-        // that reach a diffuse surface first), which the UI/README promise
-        // to keep -- the probe path above preserves them through the cache.
+        // GI off means no indirect diffuse transport at all. The old code
+        // skipped the probe cache but still continued the full multi-bounce
+        // diffuse path, so turning GI off was slower than leaving it on.
+        if (!opts.gi) { flushProbe(); break; }
         T = T * albedo;
+        pendingAlbedo = albedo;
         bouncedDiffuse=true;
-        ray.d = cosineDir(nl, seed);
+        if (opts.deterministic) {
+            // Stable hemispherical tap keyed to the hit point. It is fixed
+            // for a view, so clean mode does not shimmer, but the path is
+            // still traced and feeds the probe cache.
+            uint32_t hs = (uint32_t)(hit.pos.x * 73856093.f) ^
+                          (uint32_t)(hit.pos.y * 19349663.f) ^
+                          (uint32_t)(hit.pos.z * 83492791.f) ^
+                          (uint32_t)(b * 2654435761u);
+            const float3 up = fabsf(nl.y) < 0.99f ? f3(0, 1, 0) : f3(1, 0, 0);
+            const float3 bt = norm3(cross3(up, nl));
+            const float3 bn = cross3(nl, bt);
+            const float phi = 6.2831853f * rnd(hs);
+            const float r = sqrtf(rnd(hs));
+            ray.d = norm3(nl + bt * (cosf(phi) * r) + bn * (sinf(phi) * r));
+        } else {
+            ray.d = cosineDir(nl, seed);
+        }
         ray.o = hit.pos + nl * 1e-4f;
         if (b >= 2) {
             float p = fmaxf(T.x, fmaxf(T.y, T.z));
@@ -2915,13 +3018,17 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
 
 // RRT + ODT fit applied per component (shared by ACES and AgX)
 __device__ inline float3 smoothRRT(float3 x) {
-    return f3(
+    // The fit has a slightly negative value at exactly zero; clamp the input
+    // and the fitted curve so powf() never sees a negative base.
+    x = fmax3(x, f3(0.f, 0.f, 0.f));
+    float3 y = f3(
         (x.x * (x.x + 0.0245786f) - 0.000090537f) /
-        (x.x * (0.983729f * x.x + 0.4329510f) + 0.238081f),
+        (x.x * (0.983729f * x.x + 0.4329510f) + 0.238081f + 1e-8f),
         (x.y * (x.y + 0.0245786f) - 0.000090537f) /
-        (x.y * (0.983729f * x.y + 0.4329510f) + 0.238081f),
+        (x.y * (0.983729f * x.y + 0.4329510f) + 0.238081f + 1e-8f),
         (x.z * (x.z + 0.0245786f) - 0.000090537f) /
-        (x.z * (0.983729f * x.z + 0.4329510f) + 0.238081f));
+        (x.z * (0.983729f * x.z + 0.4329510f) + 0.238081f + 1e-8f));
+    return fmax3(y, f3(0.f, 0.f, 0.f));
 }
 
 // ACES filmic fit (AcademyFit from shader/post/tonemap_aces.glsl)
@@ -2931,7 +3038,7 @@ __device__ inline float3 tonemapAces(float3 c, float exposure) {
     float r = 1.0498110175f * c.x - 0.4959030231f * c.y;
     float g = 1.3733130458f * c.y;
     float b = -0.0000974845f * c.x + 0.0982400361f * c.y + 0.9912520182f * c.z;
-    float3 a = smoothRRT(f3(r, g, b));
+    float3 a = smoothRRT(f3(fmaxf(r, 0.f), fmaxf(g, 0.f), fmaxf(b, 0.f)));
     // desaturation toward luminance (0.93)
     float lum = 0.2126f * a.x + 0.7152f * a.y + 0.0722f * a.z;
     a = lerp3(f3(lum, lum, lum), a, 0.93f);
@@ -2952,7 +3059,7 @@ __device__ inline float3 tonemapAgx(float3 c, float exposure) {
 // curve: 0 reinhard (original), 1 aces, 2 agx. Output is display (sRGB) space.
 __device__ inline float3 tonemap(float3 c, float exposure, float contrast,
                                  int curve) {
-    c = fmin3(c, f3(48.f, 48.f, 48.f));
+    c = fmax3(fmin3(c, f3(48.f, 48.f, 48.f)), f3(0.f, 0.f, 0.f));
     float3 t;
     if (curve == 1)      t = tonemapAces(c, exposure);
     else if (curve == 2) t = tonemapAgx(c, exposure);
@@ -3008,13 +3115,16 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
                   cam.tanHalfFov * cam.aspect;
         float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
         Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
-        float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0);
+        float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0), pHit = f3(0, 0, 0);
         float pT = -1.f;
-        Lsum += tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT);
+        Lsum += tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT, pHit);
         Asum += alb;
         Nsum += nrm;
         if (pT > 0.f) {
-            float d = pT * dot3(ray.d, cam.fwd); // view-space |z| of the hit
+            // Project the first solid hit on the camera axis. This remains
+            // correct when the primary ray crossed a refractive surface and
+            // its final direction is no longer the view direction.
+            const float d = fmaxf(0.f, dot3(pHit - cam.pos, cam.fwd));
             if (d < dMin) dMin = d;
         }
     }

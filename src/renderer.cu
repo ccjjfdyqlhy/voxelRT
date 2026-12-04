@@ -35,6 +35,7 @@ renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* norma
     SkyParams* sky = reinterpret_cast<SkyParams*>(skyMem);
     if (threadIdx.x == 0 && threadIdx.y == 0) {
         *sky = makeSky(cam.dayTime, cam.atmo, cam.overcast, cam.pos.y + cam.originY);
+        sky->animTime = cam.animTime;
         sky->originX = cam.originX;
         sky->originY = cam.originY;
         sky->originZ = cam.originZ;
@@ -98,7 +99,12 @@ __global__ void historyReprojectKernel(CamParams c,CamParams old,const float3* s
         int nx=min(c.width-1,max(0,x+dx)),ny=min(c.tileH-1,max(0,y+dy)),j=ny*c.width+nx;
         if(dot3(normal[i],normal[j])>.5f){lo=fmin3(lo,src[j]);hi=fmax3(hi,src[j]);}
     }
-    float3 historical=fmin3(hi+f3(.03f,.03f,.03f),fmax3(lo-f3(.03f,.03f,.03f),h.radiance));
+    // Keep the clamp box non-negative: a negative lower bound fed a
+    // negative exponent to the Reinhard tonemapper later on.
+    lo = fmax3(lo, f3(0.f, 0.f, 0.f));
+    hi = fmax3(hi, lo);
+    const float3 historical=fmin3(hi+f3(.03f,.03f,.03f),
+                                   fmax3(lo-f3(.03f,.03f,.03f),h.radiance));
     float weight=fminf(.9f,(float)h.length/(h.length+1.f));
     dst[i]=lerp3(current,historical,weight);lengths[i]=f3((float)min(32,h.length+1),0,0);
 }
@@ -138,6 +144,7 @@ __global__ void skyCacheKernel(CamParams cam,float4* cache,int width,int height,
     const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
     SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
+    sky.animTime=cam.animTime;
     sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+277803737u;
     float3 c=skyGradient(sky,d,&seed);
@@ -149,6 +156,7 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
     const float PI=3.14159265358979323846f;float phi=((x+.5f)/width-.5f)*2*PI,theta=(y+.5f)/height*PI;
     float3 d=f3(cosf(phi)*sinf(theta),cosf(theta),sinf(phi)*sinf(theta));
     SkyParams sky=makeSky(cam.dayTime,cam.atmo,cam.overcast,cam.pos.y+cam.originY);
+    sky.animTime=cam.animTime;
     sky.originX=cam.originX;sky.originY=cam.originY;sky.originZ=cam.originZ;
     uint32_t seed=(uint32_t)(y*width+x)*747796405u+cam.frame*2891336453u+277803737u;
     float transmission=1.f;float3 scattering=volClouds(sky,cam.pos,d,f3(0,0,0),seed,cam.cloudDensity,cam.windSpeed,&transmission,cam.cloudTowers,cam.cloudQuality);
@@ -161,15 +169,17 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
 // (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
 __device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
                                 float3 a0, float3 a1, float strength) {
-    float sc = 0.08f * strength;
+    float sc = fmaxf(0.08f * strength, 1e-3f);
     float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
+    q0 = fmax3(q0, f3(0.f, 0.f, 0.f));
+    q1 = fmax3(q1, f3(0.f, 0.f, 0.f));
     float w = expf(-dot3(q0 - q1, q0 - q1) / (sc * sc));
     float n0l = len3(n0), n1l = len3(n1);
     if (n0l > 1e-6f && n1l > 1e-6f)
         w *= expf(-(1.f - dot3(n0 / n0l, n1 / n1l)) * 40.f);
     else if (n0l > 1e-6f || n1l > 1e-6f)
         w *= 1e-4f; // sky/object boundary: keep the edge
-    float sa = 0.04f * strength;
+    float sa = fmaxf(0.04f * strength, 1e-3f);
     w *= expf(-dot3(a0 - a1, a0 - a1) / (sa * sa));
     return w;
 }
@@ -249,7 +259,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
         }
     }
 
-    float3 out = sum / wt;
+    float3 out = wt > 1e-20f ? sum / wt : f3(0.f, 0.f, 0.f);
     if (fb) {
         float3 tc = tonemap(out, cam.exposure, cam.contrast, cam.tonemapCurve);
         // fb is full-frame sized (absolute row), so the host can copy each
@@ -584,6 +594,10 @@ void devFreeWorld(DevCtx& d) {
     d.texCount = 0; d.texDataCap = 0;
     cudaFree(d.mats); d.mats = nullptr;
     cudaFree(d.probes); d.probes = nullptr; d.probeCap = 0;
+    cudaFree(d.readyMask); d.readyMask = nullptr; d.readyCap = 0;
+    d.readyModX=d.readyModY=d.readyModZ=0;
+    d.readyDimX=d.readyDimY=d.readyDimZ=0;
+    d.readySpan=0;
 }
 
 // split the frame rows between the active devices (with halo overlap)
@@ -776,18 +790,21 @@ bool rt_resize(int w,int h) {
     // a nearly black picture that slowly fades in.)
     std::vector<HistoryPixel*> resampled(g_ndev,nullptr);
     std::vector<float3*> savedAccum(g_ndev,nullptr);
+    std::vector<float3*> savedAlbedo(g_ndev,nullptr);
+    std::vector<float3*> savedNormal(g_ndev,nullptr);
+    auto saveFeature=[&](float3* src,float3*& dst,int i){
+        if(!src)return;
+        if(cudaMalloc(&dst,(size_t)oldW*oldTileH[i]*sizeof(float3))!=cudaSuccess){cudaGetLastError();dst=nullptr;return;}
+        cudaMemcpyAsync(dst,src,(size_t)oldW*oldTileH[i]*sizeof(float3),
+                        cudaMemcpyDeviceToDevice,g_devs[i].stream);
+    };
     for(int i=0;i<g_ndev;++i){
         DevCtx& d=g_devs[i];
         cudaSetDevice(d.id);
         const size_t pixels=(size_t)w*d.tileH;
-        if(d.accum){
-            float3* tmp=nullptr;
-            if(cudaMalloc(&tmp,(size_t)oldW*oldTileH[i]*sizeof(float3))==cudaSuccess){
-                cudaMemcpyAsync(tmp,d.accum,(size_t)oldW*oldTileH[i]*sizeof(float3),
-                                cudaMemcpyDeviceToDevice,d.stream);
-                savedAccum[i]=tmp;
-            }
-        }
+        saveFeature(d.accum,savedAccum[i],i);
+        saveFeature(d.albedo,savedAlbedo[i],i);
+        saveFeature(d.normal,savedNormal[i],i);
         if(!d.history)continue;
         HistoryPixel* nh=nullptr;
         if(cudaMalloc(&nh,pixels*sizeof(HistoryPixel))!=cudaSuccess)continue;
@@ -810,13 +827,20 @@ bool rt_resize(int w,int h) {
         cudaSetDevice(d.id);
         // the accumulated image: the converged picture moves to the new
         // resolution instead of starting from black
-        if(savedAccum[i]){
-            dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
-            accumResampleKernel<<<grid,block,0,d.stream>>>(savedAccum[i],oldW,oldTileH[i],
-                                                            d.accum,w,d.tileH);
+        const dim3 block(16,16),grid((w+15)/16,(d.tileH+15)/16);
+        auto resampleFeature=[&](float3* old,float3* dst){
+            if(!old)return;
+            accumResampleKernel<<<grid,block,0,d.stream>>>(old,oldW,oldTileH[i],
+                                                            dst,w,d.tileH);
             cudaStreamSynchronize(d.stream);
-            cudaFree(savedAccum[i]);
-        }
+            cudaFree(old);
+        };
+        resampleFeature(savedAccum[i],d.accum);
+        // The denoiser reads albedo/normal on the next frame even when the
+        // blend factor is small. Clearing them made edge preservation fail
+        // until the temporal accumulation caught up.
+        resampleFeature(savedAlbedo[i],d.albedo);
+        resampleFeature(savedNormal[i],d.normal);
         if(resampled[i]){d.history=resampled[i];d.historyValid=true;}
         // The history now lives in the new pixel grid, so the reprojection
         // has to look it up with the new dimensions (it used the width of the
@@ -901,7 +925,14 @@ void rt_set_pool_slots(int slots) {
 
 int rt_pool_slots() { return g_poolSlots; }
 
-void rt_wait(){if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}for(int i=0;i<g_ndev;++i){if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}}}
+void rt_wait(){
+    int current=0;cudaGetDevice(&current);
+    if(g_glStream){cudaSetDevice(g_glDevice);cudaStreamSynchronize(g_glStream);}
+    for(int i=0;i<g_ndev;++i){
+        if(g_devs[i].stream){cudaSetDevice(g_devs[i].id);cudaStreamSynchronize(g_devs[i].stream);}
+    }
+    cudaSetDevice(current);
+}
 uint64_t rt_frame_serial(){return g_frameSerial;}
 void rt_set_window(int x,int y,int z,int rx,int ry,int rz,float lodStart,float sx,float sy,float sz) {
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];d.cX=x;d.cY=y;d.cZ=z;d.ringX=rx;d.ringY=ry;d.ringZ=rz;d.lodStart=lodStart;d.previousCam.pos=d.previousCam.pos-f3(sx,sy,sz);d.cloudCam.pos=d.cloudCam.pos-f3(sx,sy,sz);}
@@ -963,6 +994,10 @@ void rt_upload_probes(const float4* data, int chunkCount,
             // OptiX path which never runs devGrowWorld): reallocate it. The
             // previous frame's trace may still be reading the old buffer.
             rt_wait();
+            // rt_wait() restores the caller's device, so re-select this
+            // device before allocating its probe buffer. Allocating it on
+            // the last device in the loop produced a cross-device pointer.
+            cudaSetDevice(d.id);
             cudaFree(d.probes);d.probes=nullptr;d.probeCap=0;
             if(cudaMalloc(&d.probes,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4))==cudaSuccess){
                 cudaMemset(d.probes,0,(size_t)chunkCount*PROBES_PER_CHUNK*sizeof(float4));
@@ -1201,12 +1236,19 @@ void updateCloudCache(DevCtx& d,const CamParams& c) {
         gpuCheck(cudaMalloc(&d.cloudMap,(size_t)width*height*sizeof(float4)),"cloud cache allocation");
         d.cloudMapW=width;d.cloudMapH=height;d.cloudValid=false;
     }
-    bool changed=!d.cloudValid||c.resetHistory||len3(c.pos-d.cloudCam.pos)>.05f||
+    // In clean mode resetHistory is set on every frame by design. Treating
+    // that as a cache invalidation re-baked the whole cloud map 60 times a
+    // second. The camera/weather/day comparisons below still catch real
+    // changes; a moving sun is also tracked explicitly.
+    const bool clean = c.deterministic != 0;
+    bool changed=!d.cloudValid || (!clean && c.resetHistory) ||
+        len3(c.pos-d.cloudCam.pos)>.05f ||
         c.cloudDensity!=d.cloudCam.cloudDensity||c.windSpeed!=d.cloudCam.windSpeed||
         c.cloudTowers!=d.cloudCam.cloudTowers||c.overcast!=d.cloudCam.overcast||
         c.rngSeed!=d.cloudCam.rngSeed||fabsf(c.dayTime-d.cloudCam.dayTime)>.1f||
+        fabsf(c.animTime-d.cloudCam.animTime)>.25f||
         memcmp(&c.atmo,&d.cloudCam.atmo,sizeof(c.atmo))!=0||
-        c.frame%4==0;
+        (!clean && c.frame%4==0);
     if(changed){dim3 block(16,8),grid((width+15)/16,(height+7)/8);
         cloudCacheKernel<<<grid,block,0,d.stream>>>(c,d.cloudMap,width,height);d.cloudCam=c;d.cloudValid=true;}
 }
@@ -1226,10 +1268,22 @@ void updateSkyCache(DevCtx& d, CamParams c) {
         }
         d.skyMapW=W;d.skyMapH=H;d.skyValid=false;d.skyBand=0;d.skyReadIdx=0;
     }
-    const bool paramsChanged = !d.skyValid ||
+    // A bake in progress is not a parameter change. Treating !skyValid as
+    // one restarted the eight-band sequence at band 0 on every frame, so the
+    // clean-mode sky LUT never became valid.
+    const bool paramsChanged = (!d.skyValid && d.skyBand==0) ||
         fabsf(c.dayTime-d.skyCam.dayTime)>2.f ||
+        fabsf((c.pos.y+c.originY)-(d.skyCam.pos.y+d.skyCam.originY))>0.1f ||
         memcmp(&c.atmo,&d.skyCam.atmo,sizeof(c.atmo))!=0 ||
         c.overcast!=d.skyCam.overcast;
+    if(paramsChanged && d.skyBand!=0) {
+        // The old code kept writing the remaining bands with new parameters
+        // into a buffer that already held old bands, producing visible
+        // horizontal seams. Restart the whole bake; the previous map stays
+        // bound until the new one is complete.
+        d.skyBand=0;
+        d.skyValid=false;
+    }
     if(d.skyBand==0 && paramsChanged) { d.skyCam=c; d.skyValid=false; }
     if(d.skyValid) return;
     const int bands=8, rows=(H+bands-1)/bands;
@@ -1265,6 +1319,8 @@ void postDevice(DevCtx& d,CamParams c) {
     }
     if(!iters)tonemapKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.fb);
     d.useAA = false;
+    // The kernel reads the full-frame image; with a split frame each device
+    // only filled its own band, so FXAA has to stay single-device.
     if (c.deterministic && g_ndev == 1) {
         dim3 aagrid((g_w + 15) / 16, (g_h + 15) / 16);
         fxaaKernel<<<aagrid, block, 0, d.stream>>>(d.fb, d.fbAA, g_w, g_h);
@@ -1375,15 +1431,14 @@ bool presentGL() {
 }
 int rt_debug_history_reuse() {
     rt_wait();unsigned sum=0;
-    static unsigned* s_counters[16]={};
     for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];if(!d.history)continue;cudaSetDevice(d.id);
-        unsigned* counter=(i<16)?s_counters[i]:nullptr;
-        if(!counter){cudaMalloc(&counter,sizeof(unsigned));if(i<16)s_counters[i]=counter;}
+        unsigned* counter=nullptr;
+        if(cudaMalloc(&counter,sizeof(unsigned))!=cudaSuccess){cudaGetLastError();continue;}
         cudaMemsetAsync(counter,0,sizeof(unsigned),d.stream);
         int pixels=g_w*d.tileH;historyCountKernel<<<(pixels+127)/128,128,0,d.stream>>>(d.history,pixels,counter);
         unsigned n=0;gpuCheck(cudaMemcpyAsync(&n,counter,sizeof(n),cudaMemcpyDeviceToHost,d.stream),"history diagnostic");
         gpuCheck(cudaStreamSynchronize(d.stream),"history diagnostic");sum+=n;
-        if(i>=16)cudaFree(counter);}
+        cudaFree(counter);}
     return (int)sum;
 }
 bool rt_debug_trace(const TestRay* rays,TestHit* result,int count,bool reference) {

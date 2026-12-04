@@ -21,7 +21,7 @@ extern float          g_costFloor;
 
 float adaptiveBudgetMs();
 void  stepAdaptiveResolution(bool rendering, bool converged, bool viewMoving,
-                             float frameMs);
+                             float frameMs, float frameDt = 1.f / 60.f);
 
 // Test hook: replay a scripted timeline and return the final scale, or -1 if
 // the controller ever left the supported range.

@@ -657,7 +657,13 @@ bool rt_optix_sync(World& w) {
     auto syncStart = std::chrono::steady_clock::now();
     int nc=w.winChunksX*w.winChunksY*w.winChunksZ;
     bool resized=nc!=g_nchunks||w.winChunksX!=g_cX||w.winChunksY!=g_cY||w.winChunksZ!=g_cZ;
-    if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged()))return true;
+    if(!resized && w.pendingMeshChunks().empty() && !w.spheresDirty() && (!w.lodEnabled()||!w.viewChanged())) {
+        // An older recorded event is still complete, but re-record so a
+        // caller that waits on it never sees a never-recorded event after a
+        // fresh init.
+        if (g_buildReady) CUDA_CHECK(cudaEventRecord(g_buildReady, 0));
+        return true;
+    }
     // The rebuilds below release and re-allocate BLAS buffers that the
     // previous frame's trace may still be traversing on its stream.
     rt_wait();
@@ -667,7 +673,7 @@ bool rt_optix_sync(World& w) {
         CUDA_CHECK(cudaMalloc((void**)&g_compactSizeTable,(size_t)nc*sizeof(uint64_t)));
         g_compactSizeTableCap=(size_t)nc;
     }
-    std::vector<int> changed=w.pendingMeshChunks();
+    std::vector<int> changed; // chunks whose SBT record actually needs a copy
     if(resized) {
         for(auto& c:g_chunks)releaseChunkAS(c);
         g_chunks.assign(nc,ChunkAS{});g_cX=w.winChunksX;g_cY=w.winChunksY;g_cZ=w.winChunksZ;g_nchunks=nc;
@@ -710,6 +716,10 @@ bool rt_optix_sync(World& w) {
         if(!buildTlas(w))return false;
         if (reportStats) g_syncStats.tlasMs += elapsedMs(tlasStart);
     }
+    // The render stream waits on this event in rt_optix_launch(). Without a
+    // record, cudaStreamWaitEvent() is a no-op and the launch can traverse
+    // an acceleration structure that the default stream is still building.
+    if (g_buildReady) CUDA_CHECK(cudaEventRecord(g_buildReady, 0));
     if (reportStats) {
         CUDA_CHECK(cudaDeviceSynchronize()); // include asynchronous OptiX build work in the reported sync time
         unsigned valid=0; unsigned long long tris=0;
