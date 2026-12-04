@@ -283,6 +283,102 @@ __global__ void tonemapKernel(CamParams cam,const float3* src,uchar4* fb) {
     fb[(y+cam.tileY0)*cam.width+x]=make_uchar4((unsigned char)(clampf(c.x,0,1)*255),(unsigned char)(clampf(c.y,0,1)*255),(unsigned char)(clampf(c.z,0,1)*255),255);
 }
 
+// ------------------------------------------------------------------ bloom
+// The low-spec route has no traced bounce to give a bright surface its
+// glow, so it gets one the cheap way: a downsample/upsample pyramid over the
+// HDR frame (the same shape petalwake uses). No threshold - a fixed small
+// fraction of ALL light is scattered, which is what a real lens does and
+// what keeps the pass free of thresholding artefacts.
+//
+// Only meaningful on a single device: the pyramid reads the whole frame,
+// while a split frame gives each device its own band. postDevice skips it
+// when more than one device is active, exactly like the FXAA pass below.
+
+constexpr int kBloomLevels = 5;
+
+// half-resolution 4-tap box downsample of the full-res HDR frame
+__global__ void bloomPrefilterKernel(const float3* src, int srcW, int srcH,
+                                     float3* dst, int dstW, int dstH) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dstW || y >= dstH) return;
+    int sx = x * 2, sy = y * 2;
+    auto at = [&](int xx, int yy) {
+        xx = xx < 0 ? 0 : (xx >= srcW ? srcW - 1 : xx);
+        yy = yy < 0 ? 0 : (yy >= srcH ? srcH - 1 : yy);
+        return src[yy * srcW + xx];
+    };
+    float3 c = at(sx, sy) + at(sx + 1, sy) + at(sx, sy + 1) + at(sx + 1, sy + 1);
+    dst[y * dstW + x] = c * 0.25f;
+}
+
+// 4-tap box downsample of one pyramid level
+__global__ void bloomDownKernel(const float3* src, int srcW, int srcH,
+                                float3* dst, int dstW, int dstH) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dstW || y >= dstH) return;
+    int sx = x * 2, sy = y * 2;
+    auto at = [&](int xx, int yy) {
+        xx = xx < 0 ? 0 : (xx >= srcW ? srcW - 1 : xx);
+        yy = yy < 0 ? 0 : (yy >= srcH ? srcH - 1 : yy);
+        return src[yy * srcW + xx];
+    };
+    float3 c = at(sx, sy) + at(sx + 1, sy) + at(sx, sy + 1) + at(sx + 1, sy + 1);
+    dst[y * dstW + x] = c * 0.25f;
+}
+
+// bilinear upsample of a coarser level, ADDED into the finer one. The two
+// levels are different buffers, so the read-modify-write is race free and
+// the pyramid needs no separate up chain.
+__global__ void bloomUpKernel(const float3* src, int srcW, int srcH,
+                              float3* dst, int dstW, int dstH) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= dstW || y >= dstH) return;
+    // destination pixel centre -> source texel space
+    float fx = ((float)x + 0.5f) * 0.5f - 0.5f;
+    float fy = ((float)y + 0.5f) * 0.5f - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    auto at = [&](int xx, int yy) {
+        xx = xx < 0 ? 0 : (xx >= srcW ? srcW - 1 : xx);
+        yy = yy < 0 ? 0 : (yy >= srcH ? srcH - 1 : yy);
+        return src[yy * srcW + xx];
+    };
+    float3 a = at(x0, y0), b = at(x0 + 1, y0);
+    float3 c = at(x0, y0 + 1), d = at(x0 + 1, y0 + 1);
+    float3 up = lerp3(lerp3(a, b, tx), lerp3(c, d, tx), ty);
+    dst[y * dstW + x] = dst[y * dstW + x] + up;
+}
+
+// tonemap with the bloom level 0 added back in (bilinear, because level 0
+// is half resolution)
+__global__ void tonemapBloomKernel(CamParams cam, const float3* src,
+                                   const float3* bloom, int bW, int bH,
+                                   float strength, uchar4* fb) {
+    int x = blockIdx.x * blockDim.x + threadIdx.x;
+    int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= cam.width || y >= cam.tileH) return;
+    float fx = ((float)x + 0.5f) * 0.5f - 0.5f;
+    float fy = ((float)y + 0.5f) * 0.5f - 0.5f;
+    int x0 = (int)floorf(fx), y0 = (int)floorf(fy);
+    float tx = fx - (float)x0, ty = fy - (float)y0;
+    auto at = [&](int xx, int yy) {
+        xx = xx < 0 ? 0 : (xx >= bW ? bW - 1 : xx);
+        yy = yy < 0 ? 0 : (yy >= bH ? bH - 1 : yy);
+        return bloom[yy * bW + xx];
+    };
+    float3 g = lerp3(lerp3(at(x0, y0), at(x0 + 1, y0), tx),
+                     lerp3(at(x0, y0 + 1), at(x0 + 1, y0 + 1), tx), ty);
+    float3 c = tonemap(src[y * cam.width + x] + g * strength, cam.exposure,
+                       cam.contrast, cam.tonemapCurve);
+    fb[(y + cam.tileY0) * cam.width + x] =
+        make_uchar4((unsigned char)(clampf(c.x, 0, 1) * 255),
+                    (unsigned char)(clampf(c.y, 0, 1) * 255),
+                    (unsigned char)(clampf(c.z, 0, 1) * 255), 255);
+}
+
 // Plan B antialiasing: a small deterministic FXAA. At 1 spp the image is
 // otherwise clean but the silhouette edges are hard, so one post pass blends
 // along the dominant edge. It reads the finished RGBA8 frame and never
@@ -399,6 +495,10 @@ struct DevCtx {
     float3*   normal = nullptr;
     float3*   scrA = nullptr;
     float3*   scrB = nullptr;
+    // low-spec bloom pyramid, finest first; level i is (w>>(i+1)) x (h>>(i+1))
+    float3*   bloomMip[kBloomLevels] = {};
+    int       bloomW[kBloomLevels] = {};
+    int       bloomH[kBloomLevels] = {};
     // full world mirror
     uint8_t*  large = nullptr;
     int32_t*  subdiv = nullptr;
@@ -477,6 +577,17 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
     CUDA_CHECK(cudaMemset(d.accum,  0, tile * sizeof(float3)));
     CUDA_CHECK(cudaMemset(d.albedo, 0, tile * sizeof(float3)));
     CUDA_CHECK(cudaMemset(d.normal, 0, tile * sizeof(float3)));
+    // bloom pyramid: level 0 is half resolution, each further level halves
+    // again. A level smaller than one pixel in either axis is skipped, so a
+    // tiny frame simply gets a shorter pyramid.
+    int bw = w, bh = h;
+    for (int i = 0; i < kBloomLevels; ++i) {
+        bw = (bw + 1) / 2; bh = (bh + 1) / 2;
+        if (bw < 1 || bh < 1) { d.bloomW[i] = d.bloomH[i] = 0; d.bloomMip[i] = nullptr; continue; }
+        CUDA_CHECK(cudaMalloc(&d.bloomMip[i], (size_t)bw * bh * sizeof(float3)));
+        CUDA_CHECK(cudaMemset(d.bloomMip[i], 0, (size_t)bw * bh * sizeof(float3)));
+        d.bloomW[i] = bw; d.bloomH[i] = bh;
+    }
     return true;
 }
 
@@ -489,6 +600,8 @@ void devFreeFrame(DevCtx& d) {
     d.historyValid=d.cloudValid=d.skyValid=false;d.cloudMapW=d.cloudMapH=0;d.skyMapW=d.skyMapH=0;
     cudaFree(d.accum); cudaFree(d.albedo); cudaFree(d.normal);
     cudaFree(d.scrA); cudaFree(d.scrB);
+    for (auto& m : d.bloomMip) { cudaFree(m); m = nullptr; }
+    for (int i = 0; i < kBloomLevels; ++i) { d.bloomW[i] = d.bloomH[i] = 0; }
     d.fb = nullptr; d.fbAA = nullptr; d.useAA = false; d.depth = nullptr; d.accum = nullptr;
     d.albedo = nullptr; d.normal = nullptr; d.scrA = nullptr; d.scrB = nullptr;
 }
@@ -1099,6 +1212,31 @@ void rt_set_cell_ready(const uint64_t* bits,int dimX,int dimY,int dimZ,int span,
 
 void rt_set_trace_dist(float d) { g_traceDist = d; }
 
+void rt_apply_low_spec(CamParams& cam) {
+    cam.lowSpec       = 1;
+    // complete as drawn: one sample, no history, nothing to converge
+    cam.deterministic = 1;
+    cam.spp           = 1;
+    cam.blend         = 1.f;
+    cam.reproject     = 0;
+    cam.resetHistory  = 1;
+    cam.frame         = 1;
+    cam.cloudCache    = 1;
+    // a deterministic frame has no noise, so the denoiser has nothing to do
+    cam.denoise       = 0;
+    cam.denoiseRadius = 0;
+    // no traced bounce: the shader's hemisphere ambient replaces it
+    cam.gi            = 0;
+    cam.bounces       = 1;
+    // The cloud quality is NOT lowered. The deterministic frame reads the
+    // clouds from the baked cache instead of marching them per pixel, so the
+    // volumetric slab measures the same as the planar one (1.20 vs 1.21 ms at
+    // 480x270 with a fast-moving camera) - there is nothing to buy here and
+    // the cumulus sky is worth keeping.
+    // the bloom pyramid gives the glow the bounce used to provide
+    if (cam.bloom <= 0.f) cam.bloom = 0.085f;
+}
+
 // ---- stable-light cache switch --------------------------------------------
 // The irradiance probe cache (the GI accelerator) can be turned off at
 // runtime: the device world then exposes no probe buffer (every GI bounce
@@ -1320,7 +1458,37 @@ void postDevice(DevCtx& d,CamParams c) {
         denoiseKernel<<<grid,block,0,d.stream>>>(c,src,d.albedo,d.normal,last?nullptr:dst,last?d.fb:nullptr,dilation[k]);
         if(!last){src=dst;std::swap(dst,spare);}
     }
-    if(!iters)tonemapKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.fb);
+    // Low-spec bloom. A split frame cannot run it (see the kernel comment),
+    // and the frame has to be at least 2x2 for a pyramid to exist at all.
+    bool bloom = c.lowSpec && c.bloom > 0.f && g_ndev == 1 && d.bloomMip[0];
+    if (bloom) {
+        // level 0: half-res prefilter of the HDR frame
+        dim3 b0((d.bloomW[0] + 15) / 16, (d.bloomH[0] + 15) / 16);
+        bloomPrefilterKernel<<<b0,block,0,d.stream>>>(d.accum,g_w,g_h,
+                                                      d.bloomMip[0],d.bloomW[0],d.bloomH[0]);
+        // down the pyramid
+        int levels = 1;
+        for (int i = 1; i < kBloomLevels; ++i) {
+            if (!d.bloomMip[i]) break;
+            dim3 bd((d.bloomW[i] + 15) / 16, (d.bloomH[i] + 15) / 16);
+            bloomDownKernel<<<bd,block,0,d.stream>>>(d.bloomMip[i-1],d.bloomW[i-1],d.bloomH[i-1],
+                                                     d.bloomMip[i],d.bloomW[i],d.bloomH[i]);
+            ++levels;
+        }
+        // back up, adding each coarser level into the finer one
+        for (int i = levels - 1; i > 0; --i) {
+            dim3 bu((d.bloomW[i-1] + 15) / 16, (d.bloomH[i-1] + 15) / 16);
+            bloomUpKernel<<<bu,block,0,d.stream>>>(d.bloomMip[i],d.bloomW[i],d.bloomH[i],
+                                                   d.bloomMip[i-1],d.bloomW[i-1],d.bloomH[i-1]);
+        }
+        // the accumulated pyramid is N times the energy of one level, so the
+        // strength is divided by the level count to keep it a fraction
+        tonemapBloomKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.bloomMip[0],
+                                                      d.bloomW[0],d.bloomH[0],
+                                                      c.bloom / (float)levels,d.fb);
+    } else if(!iters) {
+        tonemapKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.fb);
+    }
     d.useAA = false;
     // The kernel reads the full-frame image; with a split frame each device
     // only filled its own band, so FXAA has to stay single-device.

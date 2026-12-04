@@ -140,12 +140,14 @@ void rnLabel(int i, const char* s) {
 // rows 0..RT_CORE_ROWS-1 are the preset-driven pipeline rows: changing one
 // switches the quality preset to CUSTOM. The atmosphere/world/output rows do
 // not touch the preset.
-constexpr int RT_CORE_ROWS = 21;
+constexpr int RT_CORE_ROWS = 22;
 
 static const RowDef RENDER_ROWS[] = {
     // ---- path tracing: how much work one frame does
     { RK_TRACE,     "TRACE MODE",          &g_cfg.cleanMode, 0,0,0, nullptr, 0, nullptr,
       "CLEAN: one deterministic sample per frame (no noise, no temporal history). RANDOM: path-traced samples accumulated over time" },
+    { RK_TOGGLE,    "LOW SPEC",            &g_cfg.lowSpec, 0,0,0, nullptr, 0, nullptr,
+      "Low-spec route: one deterministic frame, no traced GI (hemisphere ambient + contact occlusion instead), bloom instead of the denoiser. Everything else in this tab is overridden while it is on" },
     { RK_PRESET,    "QUALITY PRESET",      &g_cfg.renderPreset, 0,0,0, nullptr, RP_CUSTOM, renderPresetName,
       "Preset for samples / denoiser / temporal scheme; any manual change switches it to CUSTOM" },
     { RK_SLIDER_F,  "RENDER SCALE",        &g_cfg.renderScale, 0.35f, 1.5f, 0.05f, "%.2fX", 0, nullptr,
@@ -591,7 +593,10 @@ void renderTabClick(int x, int y) {
         if (d.kind == RK_TOGGLE) {
             int* p = (int*)d.ptr;
             *p = *p ? 0 : 1;
-            if (i < RT_CORE_ROWS) markRenderCustom();
+            // LOW SPEC overrides the whole pipeline rather than tweaking it,
+            // so it is not a preset change: the preset the user picked comes
+            // back untouched when the mode is switched off.
+            if (i < RT_CORE_ROWS && d.ptr != &g_cfg.lowSpec) markRenderCustom();
             // a few toggles own runtime state beyond the config value
             if (d.ptr == &g_cfg.lightCache)
                 rt_enable_light_cache(g_cfg.lightCache != 0);
