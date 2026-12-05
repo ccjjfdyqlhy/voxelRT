@@ -414,7 +414,8 @@ void windowSetFullscreen(bool on) {
         GetWindowRect(g_hwnd, &g_windowedRect);
         MONITORINFO mi{};
         mi.cbSize = sizeof(mi);
-        if (!GetMonitorInfo(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTOPRIMARY), &mi))
+        // the monitor the window is on (not always the primary one)
+        if (!GetMonitorInfo(MonitorFromWindow(g_hwnd, MONITOR_DEFAULTTONEAREST), &mi))
             return;
         SetWindowLongA(g_hwnd, GWL_STYLE, WS_POPUP | WS_VISIBLE);
         SetWindowPos(g_hwnd, HWND_TOP,
