@@ -390,6 +390,21 @@ target_compile_options(configtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME config_roundtrip COMMAND configtest
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(config_roundtrip PROPERTIES TIMEOUT 60)
+# The Win32 event translation, tested against a mock of the Windows API
+# (tools/win32_mock). The backend itself is the real one - the mock only
+# lets the logic (auto-repeat, text, wheel, resize) be checked where there
+# is no Windows.
+if(NOT WIN32)
+    add_executable(win32eventtest
+        src/test_win32_events.cpp
+        src/platform/window_win32.cpp)
+    target_include_directories(win32eventtest BEFORE PRIVATE tools/win32_mock src)
+    target_compile_definitions(win32eventtest PRIVATE _WIN32=1)
+    target_compile_options(win32eventtest PRIVATE ${VOXELRT_CXX_O2})
+    add_test(NAME win32_events COMMAND win32eventtest)
+    set_tests_properties(win32_events PROPERTIES TIMEOUT 60)
+endif()
+
 # The platform layer: the key ids have to stay the X11 keysyms (the config
 # file stores them), and the Win32 mapping and the coordinate readout have to
 # behave.

@@ -202,7 +202,10 @@ report "driver too old" on every current driver.
   changes at runtime need a resize + UI re-layout pass (already supported by
   the F11 work).
 * **Pointer capture**: `ClipCursor` + `SetCursorPos` must not fight the
-  UI overlays (pause/options/map/console release the capture).
+  UI overlays (pause/options/map/console release the capture). The game
+  grabs the pointer on the first frame now - before the port the state said
+  "grabbed" while nothing was grabbed, so the cursor stayed visible until
+  the first overlay was closed. Both platforms behave the same now.
 * **Fullscreen**: borderless is not exclusive; some users expect a mode
   switch. Start borderless, add exclusive later if needed.
 * **Path handling**: the code uses `/` in paths, which Win32 accepts; keep

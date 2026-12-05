@@ -25,10 +25,9 @@ Window     g_win = 0;
 GLXContext g_ctx = nullptr;
 Cursor     g_invisCursor = 0;
 Atom       g_wmDelete = 0;
-// The grab state starts as "grabbed", like the game had it before the port:
-// the pointer is only really captured when the first overlay closes. The
-// game reads the state through windowPointerGrabbed().
-bool       g_grabbed = true;
+// The pointer is not grabbed yet: the game grabs it on the first frame (and
+// releases it while an overlay is open).
+bool       g_grabbed = false;
 bool       g_fullscreen = false;
 int        g_swapInterval = -1;   // -1 = unknown / unsupported
 int        g_width = 0, g_height = 0;
