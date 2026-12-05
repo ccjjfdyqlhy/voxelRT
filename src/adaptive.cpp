@@ -11,6 +11,8 @@
 #if defined(VOXELRT_HAVE_XRANDR)
 #include <X11/Xlib.h>
 #include <X11/extensions/Xrandr.h>
+#elif defined(VOXELRT_PLATFORM_WINDOWS)
+#include "platform.h"   // pulls in <windows.h> (NOMINMAX etc.)
 #endif
 
 float g_adaptiveScale = 1.f;
@@ -52,6 +54,23 @@ float adaptiveBudgetMs() {
                 if (info) { refresh = XRRConfigCurrentRate(info); XRRFreeScreenConfigInfo(info); }
                 XCloseDisplay(d);
             }
+        }
+        hz = (refresh > 20 && refresh <= 480) ? (float)refresh : 60.f;
+    }
+#elif defined(VOXELRT_PLATFORM_WINDOWS)
+    else {
+        // the display mode of the primary monitor, cached for a few seconds
+        static int    refresh = -1;
+        static double probedAt = -1.0;
+        if (refresh < 0 || nowSeconds() - probedAt > 5.0) {
+            probedAt = nowSeconds();
+            refresh = 0;
+            DEVMODE dm;
+            ZeroMemory(&dm, sizeof(dm));
+            dm.dmSize = sizeof(dm);
+            if (EnumDisplaySettings(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+                dm.dmDisplayFrequency > 1)
+                refresh = (int)dm.dmDisplayFrequency;
         }
         hz = (refresh > 20 && refresh <= 480) ? (float)refresh : 60.f;
     }

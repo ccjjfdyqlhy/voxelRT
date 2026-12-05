@@ -11,7 +11,7 @@
 #include "config.h"
 #include "platform.h"
 
-#include <GL/gl.h>
+#include "platform/gl.h"
 #include <png.h>
 
 #include <algorithm>

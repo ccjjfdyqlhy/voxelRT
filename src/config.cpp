@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
-#include <X11/keysym.h>
+#include "platform/keycodes.h"
 
 Config g_cfg;
 
@@ -70,19 +70,19 @@ void setDefaults() {
     CONFIG_UINTS(CFG_DEFAULT_U)
 #undef CFG_DEFAULT_U
     renderPresetApply(RP_HIGH); // the preset owns the temporal sample settings
-    g_cfg.bind[ACT_FORWARD]   = XK_w;
-    g_cfg.bind[ACT_BACK]      = XK_s;
-    g_cfg.bind[ACT_LEFT]      = XK_a;
-    g_cfg.bind[ACT_RIGHT]     = XK_d;
-    g_cfg.bind[ACT_JUMP]      = XK_space;
-    g_cfg.bind[ACT_SPRINT]    = XK_Shift_L;
-    g_cfg.bind[ACT_FLYUP]     = XK_space;
-    g_cfg.bind[ACT_FLYDOWN]   = XK_c;
-    g_cfg.bind[ACT_FLY]       = XK_f;
-    g_cfg.bind[ACT_CATALOG]   = XK_e;
-    g_cfg.bind[ACT_CLEARSLOT] = XK_x;
-    g_cfg.bind[ACT_ZOOM]      = XK_v;
-    g_cfg.bind[ACT_TOOL]      = XK_Tab;
+    g_cfg.bind[ACT_FORWARD]   = KEY_w;
+    g_cfg.bind[ACT_BACK]      = KEY_s;
+    g_cfg.bind[ACT_LEFT]      = KEY_a;
+    g_cfg.bind[ACT_RIGHT]     = KEY_d;
+    g_cfg.bind[ACT_JUMP]      = KEY_SPACE;
+    g_cfg.bind[ACT_SPRINT]    = KEY_SHIFT_L;
+    g_cfg.bind[ACT_FLYUP]     = KEY_SPACE;
+    g_cfg.bind[ACT_FLYDOWN]   = KEY_c;
+    g_cfg.bind[ACT_FLY]       = KEY_f;
+    g_cfg.bind[ACT_CATALOG]   = KEY_e;
+    g_cfg.bind[ACT_CLEARSLOT] = KEY_x;
+    g_cfg.bind[ACT_ZOOM]      = KEY_v;
+    g_cfg.bind[ACT_TOOL]      = KEY_TAB;
 }
 
 bool applyPair(const char* k, double v) {

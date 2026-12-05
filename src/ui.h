@@ -90,7 +90,7 @@ bool uiTextKey(int keysym, const char* text);
 
 // ------------------------------------------------------------- key binding
 bool uiWaitingForKey();    // options screen is capturing the next key press
-void uiBindKeySym(int ks); // assign (XK_Escape cancels)
+void uiBindKeySym(int ks); // assign (KEY_ESCAPE cancels)
 
 // ------------------------------------------------------------- input (X11 coords)
 void uiSetMouse(int x, int y);

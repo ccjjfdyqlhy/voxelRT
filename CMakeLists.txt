@@ -24,6 +24,13 @@ else()
     add_compile_definitions(VOXELRT_PLATFORM_LINUX=1)
 endif()
 
+# Extra defines for the standalone nvcc calls (the PTX builds). They do not
+# go through a target, so they need the Windows hygiene macros explicitly.
+set(VOXELRT_WIN32_DEFINES "")
+if(WIN32)
+    set(VOXELRT_WIN32_DEFINES -DNOMINMAX -DWIN32_LEAN_AND_MEAN)
+endif()
+
 # Optimisation flags. MSVC rejects the GNU flags; nvcc keeps its own set.
 if(MSVC)
     set(VOXELRT_CXX_O3     $<$<COMPILE_LANGUAGE:CXX>:/O2>)
@@ -41,7 +48,15 @@ set(VOXELRT_CUDA_OPT $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
 # coming from them is a signal to wrap that include in -isystem rather than to
 # silence the whole target.
 if(MSVC)
+    # NOMINMAX: <windows.h> would otherwise define min/max as macros, which
+    # breaks std::max in the vendored OptiX headers.
+    # WIN32_LEAN_AND_MEAN: keeps the huge winsock/ole headers out.
+    # _CRT_SECURE_NO_WARNINGS: the code uses the portable fopen/sscanf.
+    # /utf-8: the source files are UTF-8 (the UI text is Chinese).
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
     add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W3>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/utf-8>)
+    add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/utf-8>)
 else()
     add_compile_options(
         $<$<COMPILE_LANGUAGE:CXX>:-Wall>
@@ -56,8 +71,21 @@ endif()
 find_package(CUDAToolkit REQUIRED)
 
 # PNG decoding for the main-menu slideshow. libpng is a system dependency
-# (zlib comes with it).
-find_package(PNG REQUIRED)
+# (zlib comes with it). On Windows it is optional: without it the slideshow
+# degrades to a no-op and the headless tools still build.
+if(WIN32)
+    find_package(PNG QUIET)
+    if(PNG_FOUND)
+        message(STATUS "PNG: found - the main-menu slideshow works")
+        set(VOXELRT_SLIDESHOW_SOURCES src/slideshow.cpp)
+    else()
+        message(WARNING "libpng not found - the PNG slideshow is disabled (VOXELRT_NO_SLIDESHOW)")
+        set(VOXELRT_SLIDESHOW_SOURCES "")
+    endif()
+else()
+    find_package(PNG REQUIRED)
+    set(VOXELRT_SLIDESHOW_SOURCES src/slideshow.cpp)
+endif()
 
 # ------------------------------------------------------------- OptiX (HW RT)
 # RT Cores path: the OptiX headers are vendored in third_party/optix/include
@@ -160,6 +188,7 @@ add_custom_command(
     COMMAND ${CMAKE_CUDA_COMPILER} -ptx -O3 --use_fast_math
         -arch=compute_${OPTIX_ARCH}
         ${OPTIX_HOST_ARG}
+        ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu -o ${OPTIX_PTX}
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu ${CMAKE_SOURCE_DIR}/src/render_device.cuh ${CMAKE_SOURCE_DIR}/src/renderer.h
@@ -182,8 +211,11 @@ target_include_directories(voxel_core PUBLIC src ${OPTIX_INCLUDE_DIR} ${GMP_INCL
 target_link_libraries(voxel_core PUBLIC CUDA::cudart)
 target_compile_options(voxel_core PRIVATE ${VOXELRT_CXX_O3})
 
-add_executable(voxelrt
-    src/main.cpp
+# The game code without main(), as a library. The game executable links it,
+# and the Windows build compiles it as well - even before the Win32 window
+# layer exists - so the platform-neutral parts (UI, config, console, map,
+# hardware info) keep compiling there too.
+add_library(voxel_game STATIC
     src/adaptive.cpp
     src/app_state.cpp
     src/rt3/rt3_backend.cu
@@ -209,9 +241,28 @@ add_executable(voxelrt
     src/hwinfo.cpp
     src/rt_optix.cpp
     src/renderer.cu
-    src/slideshow.cpp
+    ${VOXELRT_SLIDESHOW_SOURCES}
 )
-target_link_libraries(voxelrt PRIVATE voxel_core)
+target_link_libraries(voxel_game PUBLIC voxel_core)
+target_include_directories(voxel_game PUBLIC src third_party/gmp/include
+    ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_link_libraries(voxel_game PUBLIC CUDA::cudart)
+target_compile_options(voxel_game PRIVATE ${VOXELRT_CXX_NATIVE} ${VOXELRT_CUDA_OPT})
+add_dependencies(voxel_game voxelrt_optix_ptx)
+if(PNG_FOUND)
+    target_link_libraries(voxel_game PUBLIC PNG::PNG)
+endif()
+if(WIN32)
+    # GetProcessMemoryInfo (the process' own resident set) lives in psapi
+    target_link_libraries(voxel_game PUBLIC psapi)
+endif()
+
+# The game executable itself. On Windows it still needs the Win32 window
+# layer (milestone M2 in docs/windows-port.md), so it is only built there
+# once that backend lands.
+if(NOT WIN32)
+add_executable(voxelrt src/main.cpp)
+target_link_libraries(voxelrt PRIVATE voxel_game)
 target_link_libraries(voxelrt PRIVATE PNG::PNG)
 
 
@@ -261,6 +312,11 @@ target_compile_options(voxelrt PRIVATE
     ${VOXELRT_CXX_NATIVE}
     ${VOXELRT_CUDA_OPT}
 )
+else()
+    message(STATUS
+        "Windows: the game executable waits for the Win32 window layer (M2); "
+        "the headless tools are built instead")
+endif()
 
 # offline renderer for a save scene (no X11): agent-facing camera control.
 # Loads saves/<scene>/ and renders one or more views to PPM.
@@ -408,6 +464,7 @@ add_custom_command(
     COMMAND ${CMAKE_CUDA_COMPILER} -ptx -O3 --use_fast_math
         -arch=compute_${OPTIX_ARCH}
         ${OPTIX_HOST_ARG}
+        ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu -o ${RT3_PTX}
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu
@@ -445,6 +502,9 @@ target_compile_options(rt3meshbench PRIVATE
 # Small-block (MAT_SUBDIV) regression: the RT3 backend meshes large blocks on
 # the GPU and appends the small-block geometry on the CPU. This checks that
 # the appended triangles are actually linked (index bias) and reach the GAS.
+# These three compare two renderers by running each in a child process
+# (fork/exec). That is POSIX only for now - see docs/windows-port.md.
+if(NOT WIN32)
 add_executable(rt3_subdiv_test src/rt3/rt3_subdiv_test.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_link_libraries(rt3_subdiv_test PRIVATE voxel_core)
@@ -462,9 +522,11 @@ add_test(NAME rt3_subdiv COMMAND rt3_subdiv_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 set_tests_properties(rt3_subdiv PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
     SKIP_RETURN_CODE 77)
+endif()
 
 # RT3 backend regressions: the far-LOD proxies must not float above the
 # ground (coordinate space) and a newly placed block must show its material.
+if(NOT WIN32)
 add_executable(rt3_regress_test src/rt3/rt3_regress_test.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_link_libraries(rt3_regress_test PRIVATE voxel_core)
@@ -482,10 +544,12 @@ add_test(NAME rt3_regress COMMAND rt3_regress_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 set_tests_properties(rt3_regress PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
     SKIP_RETURN_CODE 77)
+endif()
 
 # M2 acceptance: every material (and every texture material) has to render
 # the same in the RT3 backend as in the reference backends, with the full
 # lighting path (sun + shadows + GI + sky).
+if(NOT WIN32)
 add_executable(rt3_material_test src/rt3/rt3_material_test.cpp
     src/rt_optix.cpp src/renderer.cu src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
 target_link_libraries(rt3_material_test PRIVATE voxel_core)
@@ -503,6 +567,9 @@ add_test(NAME rt3_material COMMAND rt3_material_test
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(rt3_material PROPERTIES RUN_SERIAL TRUE TIMEOUT 600
     SKIP_RETURN_CODE 77)
+else()
+    message(STATUS "Windows: the rt3 fork-based regressions are skipped for now")
+endif()
 
 # Smoke test for the M0 spike: builds a small scene, checks that the three
 # acceleration-structure topologies resolve the same geometry.
