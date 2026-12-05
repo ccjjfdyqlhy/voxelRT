@@ -172,9 +172,16 @@ dependency from the binary as well. `third_party/gmp/` is gone.
 
 ### OptiX
 
-On Linux CMake links `libnvoptix.so.1`. On Windows the vendored
-`optix_stubs.h` loads `nvoptix_7.dll` at runtime, so nothing is linked;
-CMake skips the library search on `WIN32`.
+On Linux CMake links `libnvoptix.so.1`. On Windows there is no link-time
+dependency at all: the runtime comes from the driver and is loaded at
+runtime.
+
+The vendored `optix_stubs.h` (OptiX 9.0.0) still looks for the **old**
+`nvoptix.dll`; the drivers of the last years ship the OptiX 7 runtime as
+`nvoptix_7.dll`. `src/rt_optix.cpp` therefore loads the DLL itself on
+Windows (`nvoptix_7.dll`, with `nvoptix.dll` as the fallback) and fills the
+function table the way the stub does. Without that the OptiX backend would
+report "driver too old" on every current driver.
 
 ### Toolchain
 
