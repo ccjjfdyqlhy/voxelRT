@@ -7,7 +7,7 @@ procedurally generated world and arbitrary-precision coordinates.
   <img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT License">
   <img src="https://img.shields.io/badge/renderer-CUDA%20path%20tracer-76b5ea" alt="CUDA path tracer">
   <img src="https://img.shields.io/badge/backend-OptiX%20RT%20Core-e8732a" alt="OptiX RT Core backend">
-  <img src="https://img.shields.io/badge/coordinates-int64%20%2B%20GMP-8a8a8a" alt="int64 + GMP arbitrary-precision coordinates">
+  <img src="https://img.shields.io/badge/coordinates-exact%20int64-8a8a8a" alt="exact int64 coordinates">
   <img src="https://img.shields.io/badge/materials-32%20defined%20%2B%2010%20natural-8a8a8a" alt="32 material definitions plus 10 natural-series materials">
 </p>
 
@@ -40,8 +40,8 @@ procedurally generated world and arbitrary-precision coordinates.
   is generated for Y in [-128, 8192] with the horizon at Y = 1. Rendering,
   physics and picking work in window-local float coordinates, so precision
   never degrades no matter how far you travel; the *absolute* position is
-  reconstructed exactly with GMP arbitrary-precision arithmetic and shown in
-  the HUD (F3).
+  reconstructed exactly (an int64 block coordinate plus the local offset, two
+  decimals) and shown in the HUD (F3).
 - **Window-relative rendering**: the GPU only ever sees a sliding **cubic**
   window centered (with hysteresis) on the player — the render distance
   (8–128 chunks = 64–1024 blocks) applies to all three axes, Y included.
@@ -251,12 +251,6 @@ Requirements:
 - Linux with X11 and GL/GLX development headers
 - NVIDIA GPU with the CUDA Toolkit (sm_75 by default)
 - CMake ≥ 3.18, C++17 / CUDA 17
-- GMP: linked **dynamically** against the system `libgmp` by default (LGPL-3.0
-  compliance: the user can swap the library). Headers are vendored under
-  `third_party/gmp/include`, so no `libgmp-dev` is needed. Pass
-  `-DVOXELRT_GMP_MODE=static` to link the vendored archives instead (offline
-  builds - then the LGPL relink obligation is yours). See
-  `THIRD_PARTY_NOTICES.md`.
 
 ```sh
 ./tools/build.sh
@@ -389,8 +383,9 @@ budget at 160 blocks; the far LOD covers beyond it.
 
 `clean off` returns to the path-traced temporal mode.
 
-The **LEGAL** tab lists the licenses of everything bundled or linked (GMP,
-LanaPixel, NVIDIA OptiX/CUDA); the same text is in `THIRD_PARTY_NOTICES.md`.
+The **LEGAL** tab lists the licenses of everything bundled or linked
+(LanaPixel, NVIDIA OptiX/CUDA); the same text is in
+`THIRD_PARTY_NOTICES.md`.
 
 When a tab is taller than the panel the content scrolls smoothly with the
 wheel and a scrollbar shows the position.
@@ -603,7 +598,6 @@ tools/shoot.sh   renders the screenshot camera list with the headless renderer
 src/voxelshot.cpp    offline renderer for a save scene (drives `v2sl render`)
 shader/              GLSL reference shaders for the pipeline implemented in CUDA
 tools/bake_font.py   bakes the LanaPixel TTF into src/lanapixel_font.h
-third_party/gmp/     vendored GMP static libraries (arbitrary precision)
 ```
 
 ## Architecture notes
@@ -612,8 +606,8 @@ third_party/gmp/     vendored GMP static libraries (arbitrary precision)
   axes with int64 block coordinates. `World` keeps a sparse chunk cache keyed
   by int64 chunk coords; the render window is recentered (by whole chunks)
   when the player strays too far. Absolute position = window origin (int64,
-  exact) + local offset (float), summed exactly with GMP `mpf` at 256-bit
-  precision.
+  exact) + local offset (float); the HUD prints both with two decimals, so
+  no bignum library is needed.
 - **Hierarchical DDA**: chunk/group occupancy masks skip empty space,
   then the GPU traces 1-unit large blocks with a 3D DDA; cells
   marked `MAT_SUBDIV` recurse into an 8×8×8 small-block grid traced at

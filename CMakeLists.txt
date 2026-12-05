@@ -126,50 +126,13 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # ------------------------------------------------------------- GMP
-# Arbitrary-precision absolute coordinates (mpf_class in src/main.cpp).
-#
-# GMP is LGPL-3.0-or-later, NOT MIT. Linking it statically into a binary makes
-# you responsible for the LGPL "relink a modified library" obligation
-# (LGPL-3.0 sec. 4), which is why the default is DYNAMIC linking against the
-# system libgmp: the user can then swap the library. VOXELRT_GMP_MODE=static
-# links the vendored archives instead (offline/air-gapped builds); if you
-# ship such a binary you must satisfy the LGPL relink rule yourself.
-# See THIRD_PARTY_NOTICES.md.
-if(WIN32)
-    # The vendored archives are Linux objects. A Windows build needs a native
-    # gmp.lib/gmp-10.dll (MSYS2/vcpkg) or the portable bignum replacement
-    # described in docs/windows-port.md (milestone M1).
-    message(STATUS "GMP: Windows needs a native gmp library (TODO, docs/windows-port.md)")
-    set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
-    set(GMP_LIBS "")
-else()
-set(VOXELRT_GMP_MODE "dynamic" CACHE STRING "GMP linkage: dynamic (default, LGPL friendly) or static (vendored archives)")
-set_property(CACHE VOXELRT_GMP_MODE PROPERTY STRINGS dynamic static)
-
-set(GMP_LIBS "")
+# The game does not use GMP any more: the absolute coordinate readout in the
+# HUD (src/main.cpp) formats the int64 block coordinate and the fractional
+# offset itself, which is exact and needs no bignum library. That also drops
+# the LGPL-3.0 obligation (and the missing Windows build of libgmp) from
+# the binary - see THIRD_PARTY_NOTICES.md.
 set(GMP_INCLUDE_DIR "")
-if(VOXELRT_GMP_MODE STREQUAL "dynamic")
-    # runtime soname + headers. The headers are vendored (same 6.2.1 version
-    # as libgmp.so.10) so a machine without libgmp-dev still builds.
-    find_library(GMP_SHARED_LIB NAMES gmp libgmp.so.10 libgmp.so
-        PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/local/lib /lib)
-    if(GMP_SHARED_LIB)
-        # only the C library is used (the C++ wrapper was removed so that no
-        # static LGPL archive has to be linked into the binary)
-        set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
-        list(APPEND GMP_LIBS ${GMP_SHARED_LIB})
-        message(STATUS "GMP: dynamic (${GMP_SHARED_LIB}) - LGPL friendly, no static archive")
-    else()
-        message(WARNING "no shared libgmp found, falling back to the vendored static archives")
-        set(VOXELRT_GMP_MODE "static")
-    endif()
-endif()
-if(NOT GMP_LIBS)
-    set(GMP_INCLUDE_DIR ${CMAKE_SOURCE_DIR}/third_party/gmp/include)
-    set(GMP_LIBS ${CMAKE_SOURCE_DIR}/third_party/gmp/lib/libgmp.a)
-    message(STATUS "GMP: static (vendored) - LGPL relink obligation applies to redistributed binaries")
-endif()
-endif()  # WIN32
+set(GMP_LIBS "")
 
 # PTX for the OptiX device programs. Must be compiled standalone (the main
 # renderer.cu is built as a CUDA runtime object; OptiX loads its kernels from
@@ -207,9 +170,17 @@ add_library(voxel_core STATIC
     src/textures.cpp
     src/mesh.cpp
     src/physics/solver.cpp)
-target_include_directories(voxel_core PUBLIC src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_include_directories(voxel_core PUBLIC src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxel_core PUBLIC CUDA::cudart)
 target_compile_options(voxel_core PRIVATE ${VOXELRT_CXX_O3})
+
+# The window / OpenGL / input backend of the platform layer: the X11 one on
+# Linux, the Win32 one on Windows.
+if(WIN32)
+    set(VOXELRT_WINDOW_BACKEND src/platform/window_win32.cpp)
+else()
+    set(VOXELRT_WINDOW_BACKEND src/platform/window_x11.cpp)
+endif()
 
 # The game code without main(), as a library. The game executable links it,
 # and the Windows build compiles it as well - even before the Win32 window
@@ -244,38 +215,38 @@ add_library(voxel_game STATIC
     ${VOXELRT_SLIDESHOW_SOURCES}
 )
 target_link_libraries(voxel_game PUBLIC voxel_core)
-target_include_directories(voxel_game PUBLIC src third_party/gmp/include
-    ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_include_directories(voxel_game PUBLIC src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxel_game PUBLIC CUDA::cudart)
 target_compile_options(voxel_game PRIVATE ${VOXELRT_CXX_NATIVE} ${VOXELRT_CUDA_OPT})
 add_dependencies(voxel_game voxelrt_optix_ptx)
 if(PNG_FOUND)
     target_link_libraries(voxel_game PUBLIC PNG::PNG)
+else()
+    # no libpng: the slideshow becomes a no-op (src/slideshow.h)
+    target_compile_definitions(voxel_game PUBLIC VOXELRT_NO_SLIDESHOW=1)
 endif()
 if(WIN32)
     # GetProcessMemoryInfo (the process' own resident set) lives in psapi
     target_link_libraries(voxel_game PUBLIC psapi)
 endif()
 
-# The game executable itself. On Windows it still needs the Win32 window
-# layer (milestone M2 in docs/windows-port.md), so it is only built there
-# once that backend lands.
-if(NOT WIN32)
-add_executable(voxelrt src/main.cpp)
+# The game executable. The window layer is behind the platform interface
+# (src/platform/window.h), so the same sources build on Linux and Windows.
+add_executable(voxelrt src/main.cpp ${VOXELRT_WINDOW_BACKEND})
 target_link_libraries(voxelrt PRIVATE voxel_game)
-target_link_libraries(voxelrt PRIVATE PNG::PNG)
+if(PNG_FOUND)
+    target_link_libraries(voxelrt PRIVATE PNG::PNG)
+endif()
 
 
-target_include_directories(voxelrt PRIVATE src third_party/gmp/include
-    ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_include_directories(voxelrt PRIVATE src ${OPTIX_INCLUDE_DIR})
 # dl: NVML is dlopened at runtime for the Infra hardware monitor
 # nvoptix: OptiX runtime stub (the real driver implementation is loaded by it)
-# GMP: see the VOXELRT_GMP_MODE block above (dynamic by default, LGPL)
 # Xrandr: the adaptive resolution reads the display refresh rate when MAX FPS
 # is UNLIMITED (the refresh is the frame budget in that case)
 if(WIN32)
     set(XRANDR_LIBRARY "")
-    target_link_libraries(voxelrt PRIVATE CUDA::cudart opengl32 ${GMP_LIBS})
+    target_link_libraries(voxelrt PRIVATE CUDA::cudart opengl32)
 else()
     find_library(XRANDR_LIBRARY NAMES Xrandr
         PATHS /usr/lib/x86_64-linux-gnu /usr/lib /usr/lib64 /usr/local/lib)
@@ -285,7 +256,7 @@ else()
     else()
         message(WARNING "libXrandr not found - the adaptive resolution assumes 60 Hz")
     endif()
-    target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS} ${GMP_LIBS})
+    target_link_libraries(voxelrt PRIVATE CUDA::cudart X11 GL ${CMAKE_DL_LIBS})
 endif()
 if(NVOPTIX_LIBRARY)
     target_link_libraries(voxelrt PRIVATE ${NVOPTIX_LIBRARY})
@@ -312,11 +283,6 @@ target_compile_options(voxelrt PRIVATE
     ${VOXELRT_CXX_NATIVE}
     ${VOXELRT_CUDA_OPT}
 )
-else()
-    message(STATUS
-        "Windows: the game executable waits for the Win32 window layer (M2); "
-        "the headless tools are built instead")
-endif()
 
 # offline renderer for a save scene (no X11): agent-facing camera control.
 # Loads saves/<scene>/ and renders one or more views to PPM.
@@ -418,7 +384,7 @@ set_tests_properties(particle_physics PROPERTIES TIMEOUT 120)
 add_executable(configtest src/test_config.cpp src/config.cpp)
 target_link_libraries(configtest PRIVATE voxel_core)
 
-target_include_directories(configtest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_include_directories(configtest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(configtest PRIVATE CUDA::cudart)
 target_compile_options(configtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME config_roundtrip COMMAND configtest
@@ -430,7 +396,7 @@ set_tests_properties(config_roundtrip PROPERTIES TIMEOUT 60)
 add_executable(adaptivetest src/test_adaptive.cpp src/adaptive.cpp src/app_state.cpp
     src/config.cpp)
 target_link_libraries(adaptivetest PRIVATE voxel_core)
-target_include_directories(adaptivetest PRIVATE src ${OPTIX_INCLUDE_DIR} ${GMP_INCLUDE_DIR})
+target_include_directories(adaptivetest PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(adaptivetest PRIVATE CUDA::cudart)
 target_compile_options(adaptivetest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME adaptive_controller COMMAND adaptivetest)
@@ -586,3 +552,27 @@ set_tests_properties(rt3_mesh PROPERTIES RUN_SERIAL TRUE TIMEOUT 300
 # scene and stay close to the OptiX backend's image.
 add_test(NAME rt3_backend COMMAND voxelbench --scene demo --gi 1 --rt3 1 --frames 3)
 set_tests_properties(rt3_backend PROPERTIES RUN_SERIAL TRUE TIMEOUT 300)
+
+# ------------------------------------------------------- CUDA runtime DLL
+# On Windows the loader does not find the CUDA runtime in the toolkit
+# directory, so the DLL has to sit next to the executable - otherwise the
+# programs do not even start ("cudart64_*.dll not found").
+if(WIN32)
+    set(VOXELRT_CUDA_RUNTIME_DLL
+        "${CUDAToolkit_BIN_DIR}/cudart64_${CUDAToolkit_VERSION_MAJOR}.dll")
+    if(EXISTS "${VOXELRT_CUDA_RUNTIME_DLL}")
+        get_property(VOXELRT_ALL_TARGETS DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+        foreach(tgt ${VOXELRT_ALL_TARGETS})
+            get_target_property(tgt_type ${tgt} TYPE)
+            if(tgt_type STREQUAL "EXECUTABLE")
+                add_custom_command(TARGET ${tgt} POST_BUILD
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                        "${VOXELRT_CUDA_RUNTIME_DLL}" "$<TARGET_FILE_DIR:${tgt}>")
+            endif()
+        endforeach()
+    else()
+        message(WARNING
+            "the CUDA runtime DLL was not found (${VOXELRT_CUDA_RUNTIME_DLL}); "
+            "the executables need it next to them to start")
+    endif()
+endif()

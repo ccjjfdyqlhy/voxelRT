@@ -234,6 +234,12 @@ constexpr int kOem5      = 0xDC;   // backslash
 constexpr int kOem6      = 0xDD;   // ]
 constexpr int kOem7      = 0xDE;   // '
 constexpr int kOem8      = 0xDF;   // `
+constexpr int kLShift    = 0xA0;   // the left shift / right shift ...
+constexpr int kRShift    = 0xA1;
+constexpr int kLCtrl     = 0xA2;
+constexpr int kRCtrl     = 0xA3;
+constexpr int kLMenu     = 0xA4;
+constexpr int kRMenu     = 0xA5;
 } // namespace win32vk
 
 // Win32 virtual-key -> neutral id.
@@ -243,13 +249,13 @@ constexpr int kOem8      = 0xDF;   // `
 // not triggered while shift is held - on both platforms.
 //
 // Returns 0 for a key the game does not bind.
-inline KeyId keyFromWin32Vk(int vk, bool shift, bool capsLock) {
+inline KeyId keyFromWin32Vk(int vk) {
     using namespace win32vk;
-    // letters
-    if (vk >= kA && vk <= kZ) {
-        const bool upper = shift ^ capsLock;
-        return upper ? (KeyId)(KEY_A + (vk - kA)) : (KeyId)(KEY_a + (vk - kA));
-    }
+    // The letters are always the lower case id: that is what the X11
+    // XLookupKeysym(event, 0) returned, and the shift state shows up in the
+    // text of the key press instead (the text fields need the shifted
+    // character).
+    if (vk >= kA && vk <= kZ) return (KeyId)(KEY_a + (vk - kA));
     // digits (the top row)
     if (vk >= kDigit0 && vk <= kDigit9) return (KeyId)(KEY_0 + (vk - kDigit0));
     // numeric keypad: the X11 keysyms have their own ids there
@@ -277,9 +283,15 @@ inline KeyId keyFromWin32Vk(int vk, bool shift, bool capsLock) {
         case kRight:     return KEY_RIGHT;
         case kDown:      return KEY_DOWN;
         case kDelete:    return KEY_DELETE;
-        case kShift:     return shift ? KEY_SHIFT_R : KEY_SHIFT_L;
+        case kShift:     return KEY_SHIFT_L;
+        case kLShift:    return KEY_SHIFT_L;
+        case kRShift:    return KEY_SHIFT_R;
         case kControl:   return KEY_CTRL_L;
+        case kLCtrl:     return KEY_CTRL_L;
+        case kRCtrl:     return KEY_CTRL_R;
         case kMenu:      return KEY_ALT_L;
+        case kLMenu:     return KEY_ALT_L;
+        case kRMenu:     return KEY_ALT_R;
         case kDivide:    return KEY_SLASH;
         case kOemPlus:   return KEY_EQUAL;
         case kOemMinus:  return KEY_MINUS;

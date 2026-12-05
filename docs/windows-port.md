@@ -62,7 +62,7 @@ replaced by a platform `keyName(id)` table.
 
 ## Milestones
 
-### M0 - groundwork (this commit)
+### M0 - groundwork (done)
 
 * `src/platform.h`: OS macros + portable helpers (`platExecutablePath`,
   `platExecutableDir`, `platLocalTime`, `platCaseInsensitiveEqual`,
@@ -75,7 +75,7 @@ replaced by a platform `keyName(id)` table.
 
 Linux build and headless tests must pass unchanged.
 
-### M1 - headless Windows build
+### M1 - headless Windows build (done)
 
 Goal: `voxeltest`, `voxelshot`, `voxelregress`, `voxelbench` build and run
 with MSVC + CUDA, no window.
@@ -89,7 +89,42 @@ with MSVC + CUDA, no window.
   `WIN32_LEAN_AND_MEAN`.
 * Verify OptiX PTX is found next to the .exe (`platExecutableDir`).
 
-### M2 - window, input, GL (playable)
+What landed:
+
+* `src/savegame.cpp`, `src/textures.cpp`, `src/voxelshot.cpp` use
+  `std::filesystem` (with `std::error_code`, never exceptions).
+* `src/hwinfo.cpp` loads `nvml.dll` with `LoadLibrary`/`GetProcAddress`,
+  reads the RAM with `GlobalMemoryStatusEx` and the process' own resident
+  set with `GetProcessMemoryInfo`.
+* **GMP is gone**: the HUD readout formats the int64 block coordinate and
+  the fractional offset itself (`formatAbsCoord` in `src/main.cpp`), which is
+  exact and needs no bignum library. That also drops the LGPL-3.0 obligation
+  from the binary and removes the missing-Windows-build problem.
+* `tools/build-win.ps1` drives the build (VS dev shell + CMake + Ninja),
+  `tools/win-sync.sh` pushes the working tree to the Windows box.
+* The CUDA runtime DLL is copied next to the executables, otherwise the
+  loader does not find `cudart64_*.dll` and the programs do not start.
+
+### M1.5 - the platform layer (window, GL, input) (done, needs a Windows box)
+
+The X11 code moved out of `src/main.cpp` into the platform layer, so the
+game loop talks to one interface on both platforms:
+
+    src/platform/window.h          the interface (events, pointer, fullscreen)
+    src/platform/window_x11.cpp    the Linux backend (Xlib + GLX)
+    src/platform/window_win32.cpp  the Windows backend (Win32 + WGL)
+    src/platform/keycodes.h        neutral key ids (values == X11 keysyms)
+    src/platform/gl.h              the OpenGL headers + the entry points
+                                   beyond OpenGL 1.1 (Windows resolves them
+                                   through wglGetProcAddress)
+
+The key ids keep the X11 keysym values, so `config.cfg` needs no migration.
+The Win32 backend is not verified on real hardware yet - it was written
+against the Win32 documentation and compiles cleanly for the Windows target,
+but it has never run.
+
+### M2 - window, input, GL (playable) - the platform layer is in, the
+### Win32 backend still has to be run on a real machine
 
 * `platform/window.h` + Win32/WGL backend:
   * register window class, `WS_OVERLAPPEDWINDOW`, OpenGL pixel format,
@@ -124,20 +159,16 @@ with MSVC + CUDA, no window.
 
 ## Build decisions
 
-### GMP
+### GMP - settled: not used any more
 
-`main.cpp` uses GMP (`mpf_t`) for the exact absolute-coordinate HUD. The
-vendored `third_party/gmp/lib/libgmp.a` is a Linux archive and cannot be
-linked by MSVC. Options, in order of preference:
+`main.cpp` used GMP (`mpf_t`) for the exact absolute-coordinate HUD. The
+vendored `third_party/gmp/lib/libgmp.a` was a Linux archive and could not be
+linked by MSVC.
 
-1. Ship a Windows `gmp.lib` import library + `gmp-10.dll` (MSYS2/vcpkg
-   build), keeping the existing code.
-2. Replace the HUD path with a header-only bignum (Boost.Multiprecision) or
-   a small custom fixed-point formatter; removes the LGPL dependency too.
-3. Compile the HUD readout only for Linux and use double formatting on
-   Windows (loses exactness at extreme coordinates).
-
-M1 must pick one before `main.cpp` can link.
+The HUD now formats the coordinate itself: the block coordinate stays an
+exact int64 and only the fractional part is rounded (two decimals). That is
+option 2 above - a small custom formatter - and it removes the LGPL
+dependency from the binary as well. `third_party/gmp/` is gone.
 
 ### OptiX
 
@@ -156,8 +187,10 @@ CMake skips the library search on `WIN32`.
 ## Risks / open questions
 
 * **Keybinds in config.cfg** are X11 keysyms. The neutral-id plan preserves
-  them, but every `XK_*` use must be audited (config defaults, console,
-  map, scenes, options labels).
+  them: `src/platform/keycodes.h` defines the `KEY_*` ids with the same
+  values, and every `XK_*` use outside `src/main.cpp` was replaced. The
+  remaining `XK_*` uses are in `src/main.cpp` only (the X11 event loop is
+  gone; the file uses `KEY_*` now as well).
 * **HiDPI**: the renderer and UI work in framebuffer pixels; per-monitor DPI
   changes at runtime need a resize + UI re-layout pass (already supported by
   the F11 work).
@@ -168,5 +201,10 @@ CMake skips the library search on `WIN32`.
 * **Path handling**: the code uses `/` in paths, which Win32 accepts; keep
   it, but use `std::filesystem` for joins where practical. Non-ASCII install
   paths require the `W` APIs eventually.
-* **Tests**: `rt3_*_test.cpp` use `fork`/`waitpid`; skip them on Windows
-  until ported, and keep the headless render/water/entity tests in CI.
+* **Tests**: `rt3_*_test.cpp` use `fork`/`waitpid`; they are skipped on
+  Windows until ported (the CMake guards them). The headless
+  render/water/entity tests run there.
+* **The Win32 window backend is unverified**: no Windows machine was
+  available when it was written. It was checked with a cross compiler
+  (`zig c++ -target x86_64-windows-gnu`), which caught the API mistakes,
+  but it has to be run on the real thing.

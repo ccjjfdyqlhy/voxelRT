@@ -18,7 +18,8 @@ param(
     [string]$BuildDir = 'build-win',
     [string]$Target   = '',
     [switch]$Clean,
-    [switch]$ConfigureOnly
+    [switch]$ConfigureOnly,
+    [switch]$Test
 )
 
 $ErrorActionPreference = 'Stop'

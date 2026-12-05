@@ -30,16 +30,9 @@
 //   saves/<scene>/meta.bin    - scene metadata (name, dates, play time)
 //   saves/last.txt            - last opened scene (Continue button)
 
-#include <X11/Xlib.h>
-#include <X11/keysym.h>
-#if defined(VOXELRT_HAVE_XRANDR)
-#include <X11/extensions/Xrandr.h>   // display refresh: the UNLIMITED budget
-#endif
+// The OpenGL extension prototypes (the buffer objects of the CUDA/GL
+// interop): the Mesa headers declare them with this macro.
 #define GL_GLEXT_PROTOTYPES
-#include <GL/gl.h>
-#include <GL/glx.h>
-
-#include <gmp.h>
 
 #include <array>
 #include <vector>
@@ -55,6 +48,9 @@
 #include <system_error>
 
 #include "platform.h"     // platLocalTime, platMkdir (Windows port groundwork)
+#include "platform/gl.h"  // the OpenGL headers (windows.h first on Windows)
+#include "platform/window.h"  // the window / GL / input layer
+#include "platform/keycodes.h"
 #include "renderer.h"
 #include "materials.h"
 #include "water.h"
@@ -88,14 +84,8 @@ constexpr int WIN_H = 720;
 constexpr float PICK_DIST = 7.f;
 
 // ------------------------------------------------------------------ globals
-Display*   g_dpy = nullptr;
-Window     g_win = 0;
-GLXContext g_ctx = nullptr;
-Cursor     g_invisCursor = 0;
-Atom       g_wmDelete;
 bool       g_running = true;
-bool       g_grabbed = true;
-bool       g_fullscreen = false;     // F11: EWMH fullscreen is currently on
+bool       g_fullscreen = false;     // F11: fullscreen is currently on
 bool       g_windowResized = false;  // ConfigureNotify: retarget the tracer
 std::array<bool, 65536> g_keys{};
 
@@ -1021,38 +1011,9 @@ void backToMenu() {
 // option (Graphics tab) is the only thing that limits the frame rate. This
 // also stops a 60 Hz display from halving the rate to 30 when a frame takes
 // slightly longer than one refresh.
-using SwapIntervalEXT_t = void (*)(Display*, GLXDrawable, int);
-using SwapIntervalMESA_t = int (*)(unsigned int);
-using SwapIntervalSGI_t = int (*)(int);
-
-static int g_swapInterval = -1; // -1 = unknown / unsupported
-
-void glxSwapInterval(int interval) {
-    if (interval < 0) interval = 0;
-    if (g_dpy) {
-        if (auto fn = (SwapIntervalEXT_t)glXGetProcAddressARB(
-                (const GLubyte*)"glXSwapIntervalEXT")) {
-            fn(g_dpy, g_win, interval);
-            g_swapInterval = interval;
-            return;
-        }
-        if (auto fn = (SwapIntervalMESA_t)glXGetProcAddressARB(
-                (const GLubyte*)"glXSwapIntervalMESA")) {
-            fn((unsigned int)interval);
-            g_swapInterval = interval;
-            return;
-        }
-        if (auto fn = (SwapIntervalSGI_t)glXGetProcAddressARB(
-                (const GLubyte*)"glXSwapIntervalSGI")) {
-            fn(interval);
-            g_swapInterval = interval;
-            return;
-        }
-    }
-    // No swap control available: fall back to the driver default (often
-    // vblank synced) and let the frame pacer do its best.
-    g_swapInterval = -1;
-}
+// The window, the OpenGL context and the input live in the platform layer
+// (src/platform/window.h): the X11 backend on Linux, the Win32 backend on
+// Windows. The game only calls that interface.
 
 // Sleep until the next frame is due. fpsCap 0 means "as fast as possible".
 void paceFrame(std::chrono::steady_clock::time_point frameStart, int fpsCap) {
@@ -1072,101 +1033,31 @@ void paceFrame(std::chrono::steady_clock::time_point frameStart, int fpsCap) {
     }
 }
 
-bool createWindowGL() {
-    g_dpy = XOpenDisplay(nullptr);
-    if (!g_dpy) { fprintf(stderr, "cannot open X display\n"); return false; }
-    int screen = DefaultScreen(g_dpy);
-
-    int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
-    XVisualInfo* vi = glXChooseVisual(g_dpy, screen, attribs);
-    if (!vi) { fprintf(stderr, "glXChooseVisual failed\n"); return false; }
-
-    Colormap cmap = XCreateColormap(g_dpy, RootWindow(g_dpy, vi->screen),
-                                    vi->visual, AllocNone);
-    XSetWindowAttributes swa{};
-    swa.colormap = cmap;
-    swa.event_mask = ExposureMask | KeyPressMask | KeyReleaseMask |
-                     ButtonPressMask | ButtonReleaseMask | PointerMotionMask |
-                     StructureNotifyMask;
-    g_win = XCreateWindow(g_dpy, RootWindow(g_dpy, vi->screen), 100, 100,
-                          WIN_W, WIN_H, 0, vi->depth, InputOutput, vi->visual,
-                          CWColormap | CWEventMask, &swa);
-    XStoreName(g_dpy, g_win, "V2RT"); // static title: info lives in the HUD
-    g_winW = WIN_W; g_winH = WIN_H;   // the frame loop follows ConfigureNotify
-
-    // No PMinSize/PMaxSize lock: the window manager has to be able to resize
-    // the window when F11 asks for fullscreen (the render target follows).
-
-    g_wmDelete = XInternAtom(g_dpy, "WM_DELETE_WINDOW", False);
-    XSetWMProtocols(g_dpy, g_win, &g_wmDelete, 1);
-
-    g_ctx = glXCreateContext(g_dpy, vi, nullptr, GL_TRUE);
-    if (!g_ctx) { fprintf(stderr, "glXCreateContext failed\n"); return false; }
-    glXMakeCurrent(g_dpy, g_win, g_ctx);
-    glxSwapInterval(0); // start with vsync off: the frame loop owns pacing
-    if(!std::getenv("VOXELRT_HIDDEN_WINDOW"))XMapWindow(g_dpy,g_win);
-
-    Pixmap empty = XCreatePixmap(g_dpy, g_win, 1, 1, 1);
-    XColor black{};
-    g_invisCursor = XCreatePixmapCursor(g_dpy, empty, empty, &black, &black, 0, 0);
-    XFreePixmap(g_dpy, empty);
-    XFlush(g_dpy);
-    return true;
-}
-
-// F11: ask the window manager for fullscreen through EWMH. The WM resizes
-// the window and the ConfigureNotify handler below turns that into a render
-// target resize, so nothing here has to know the screen geometry.
+// F11: fullscreen. The platform asks the window manager (Linux) or the
+// monitor (Windows); the new size arrives as a Resize event.
 void setFullscreen(bool on) {
-    if (g_fullscreen == on || !g_dpy || !g_win) return;
+    if (g_fullscreen == on) return;
     g_fullscreen = on;
-    const Atom wmState = XInternAtom(g_dpy, "_NET_WM_STATE", False);
-    const Atom fs      = XInternAtom(g_dpy, "_NET_WM_STATE_FULLSCREEN", False);
-    XEvent ev{};
-    ev.type = ClientMessage;
-    ev.xclient.window = g_win;
-    ev.xclient.message_type = wmState;
-    ev.xclient.format = 32;
-    ev.xclient.data.l[0] = on ? 1 : 0;   // _NET_WM_STATE_ADD / _NET_WM_STATE_REMOVE
-    ev.xclient.data.l[1] = (long)fs;
-    ev.xclient.data.l[2] = 0;
-    ev.xclient.data.l[3] = 1;            // source indication: application
-    XSendEvent(g_dpy, DefaultRootWindow(g_dpy), False,
-               SubstructureNotifyMask | SubstructureRedirectMask, &ev);
-    XFlush(g_dpy);
-}
-
-void destroyWindowGL() {
-    if (g_dpy) {
-        XUngrabPointer(g_dpy, CurrentTime);
-        if (g_ctx) { glXMakeCurrent(g_dpy, None, nullptr); glXDestroyContext(g_dpy, g_ctx); }
-        if (g_win) XDestroyWindow(g_dpy, g_win);
-        XCloseDisplay(g_dpy);
-        g_dpy = nullptr; g_win = 0; g_ctx = nullptr;
-    }
+    windowSetFullscreen(on);
 }
 
 // keep the pointer grab in sync with UI overlay state (called every frame)
 void ensureGrabState() {
-    if(std::getenv("VOXELRT_HIDDEN_WINDOW")){g_grabbed=false;uiSetMouse(-1,-1);return;}
-    bool wantFree = uiAnyOverlayOpen() || consoleIsOpen() || mapFullscreenOpen();
-    if (wantFree == !g_grabbed) return; // already in the right state
-    if (wantFree) {
-        XUngrabPointer(g_dpy, CurrentTime);
-        XUndefineCursor(g_dpy, g_win);
-        g_grabbed = false;
-        Window root, child; int rx, ry, wx, wy; unsigned mask;
-        XQueryPointer(g_dpy, g_win, &root, &child, &rx, &ry, &wx, &wy, &mask);
-        uiSetMouse(wx, wy);
-    } else {
-        XDefineCursor(g_dpy, g_win, g_invisCursor);
-        XGrabPointer(g_dpy, g_win, True,
-                     PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
-                     GrabModeAsync, GrabModeAsync, g_win, g_invisCursor, CurrentTime);
-        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, g_winW / 2, g_winH / 2);
-        g_grabbed = true;
+    if (std::getenv("VOXELRT_HIDDEN_WINDOW")) {
+        windowGrabPointer(false);
+        uiSetMouse(-1, -1);
+        return;
     }
-    XFlush(g_dpy);
+    const bool wantFree = uiAnyOverlayOpen() || consoleIsOpen() || mapFullscreenOpen();
+    const bool grabbed = windowPointerGrabbed();
+    if (wantFree == !grabbed) return;   // already in the right state
+    windowGrabPointer(!wantFree);
+    if (wantFree) {
+        // the pointer is the user's again: tell the UI where it is
+        int mx = -1, my = -1;
+        windowPointerPosition(mx, my);
+        uiSetMouse(mx, my);
+    }
 }
 
 // ------------------------------------------------------------------ streaming
@@ -1266,35 +1157,46 @@ const char* blockSizeName(int s) {
     }
 }
 
-// Top-left overlay (F3): absolute coordinates (GMP infinite precision) plus
-// all the info that used to be in the window title.
+// The absolute coordinate readout: the window origin (an exact int64) plus
+// the local offset (a double), printed with two decimals.
+//
+// The integer part stays exact at any distance - it is an int64, not a
+// double - so the readout does not need a bignum library (GMP was LGPL and
+// had no Windows build; the port brought its own small helper instead).
+static void formatAbsCoord(char* out, size_t n, int64_t block, double frac) {
+    // the fraction into [0,1), carrying into the integer part
+    if (frac >= 1.0 || frac < 0.0) {
+        const double carry = std::floor(frac);
+        block += (int64_t)carry;
+        frac -= carry;
+    }
+    bool negative = false;
+    int64_t ipart = block;
+    double fpart = frac;
+    if (ipart < 0) {                       // the magnitude of a negative value
+        negative = true;
+        if (fpart > 0.0) { ipart = -ipart - 1; fpart = 1.0 - fpart; }
+        else             { ipart = -ipart;     fpart = -fpart; }
+    }
+    long centi = (long)(fpart * 100.0 + 0.5);
+    if (centi >= 100) { centi -= 100; ipart += 1; }
+    snprintf(out, n, "%s%lld.%02ld", negative ? "-" : "", (long long)ipart, centi);
+}
+
+// Top-left overlay (F3): absolute coordinates plus all the info that used
+// to be in the window title.
 void drawHud(int fps) {
     // absolute position: window origin (int64, exact) + local offset (float,
     // exactly representable in mpf) -> the sum is exact at ANY distance
     static char l1[256], l2[192], l3[128], l4[128], l5[192];
     static int tick = 0;
     if ((tick++ & 7) == 0) { // refresh text ~8x/s, draw every frame
-        // plain C API (no gmpxx): the only GMP dependency is libgmp itself,
-        // which the build links dynamically (LGPL, see THIRD_PARTY_NOTICES.md)
-        mpf_t ax, ay, az;
-        mpf_init(ax); mpf_init(ay); mpf_init(az);
-        mpf_set_si(ax, (long)g_world.originBlockX());
-        mpf_set_si(ay, (long)g_world.originBlockY());
-        mpf_set_si(az, (long)g_world.originBlockZ());
-        mpf_t px, py, pz;
-        mpf_init(px); mpf_init(py); mpf_init(pz);
-        mpf_set_d(px, (double)g_player.pos.x);
-        mpf_set_d(py, (double)g_player.pos.y);
-        mpf_set_d(pz, (double)g_player.pos.z);
-        mpf_add(ax, ax, px);
-        mpf_add(ay, ay, py);
-        mpf_add(az, az, pz);
+        // the window origin is exact (int64), the local offset is added
+        // with two decimals
         char sx[80], sy[80], sz[80];
-        gmp_snprintf(sx, sizeof(sx), "%.2Ff", ax);
-        gmp_snprintf(sy, sizeof(sy), "%.2Ff", ay);
-        gmp_snprintf(sz, sizeof(sz), "%.2Ff", az);
-        mpf_clear(ax); mpf_clear(ay); mpf_clear(az);
-        mpf_clear(px); mpf_clear(py); mpf_clear(pz);
+        formatAbsCoord(sx, sizeof(sx), g_world.originBlockX(), (double)g_player.pos.x);
+        formatAbsCoord(sy, sizeof(sy), g_world.originBlockY(), (double)g_player.pos.y);
+        formatAbsCoord(sz, sizeof(sz), g_world.originBlockZ(), (double)g_player.pos.z);
         snprintf(l1, sizeof(l1), "XYZ %s / %s / %s", sx, sy, sz);
 
         int64_t absBX = g_world.originBlockX() + (int64_t)floorf(g_player.pos.x);
@@ -1865,7 +1767,7 @@ void toolTick(float dt) {
 }
 
 // ------------------------------------------------------------------ input
-bool keyDown(KeySym ks) { return ks < (KeySym)g_keys.size() && g_keys[ks]; }
+bool keyDown(KeyId ks) { return ks >= 0 && ks < (KeyId)g_keys.size() && g_keys[ks]; }
 
 double nowSeconds() {
     return std::chrono::duration<double>(
@@ -1900,15 +1802,15 @@ void takeScreenshot() {
     }
 }
 
-void handleKey(KeySym ks, bool down) {
-    if (ks < (KeySym)g_keys.size()) g_keys[ks] = down;
+void handleKey(KeyId ks, bool down) {
+    if (ks >= 0 && ks < (KeyId)g_keys.size()) g_keys[ks] = down;
 
     // Alt (hold) lifts the inventory column above the selected hotbar slot;
     // the wheel walks the cursor and the release swaps (see ui_game.cpp).
     // The RELEASE has to be handled here, before the "key up is ignored"
     // shortcut below: otherwise the column stays open forever and, worse,
     // the open column keeps swallowing every mouse click in the game.
-    if (ks == XK_Alt_L || ks == XK_Alt_R) { uiAltHold(down); return; }
+    if (ks == KEY_ALT_L || ks == KEY_ALT_R) { uiAltHold(down); return; }
 
     if (!down) return;
 
@@ -1925,7 +1827,7 @@ void handleKey(KeySym ks, bool down) {
     if (uiWaitingForKey()) { uiBindKeySym((int)ks); return; }
 
     // ESC hierarchy: catalog -> options -> scenes -> pause -> open pause
-    if (ks == XK_Escape) {
+    if (ks == KEY_ESCAPE) {
         if (uiMenuOpen())         uiSetMenuOpen(false);
         else if (uiOptionsOpen()) uiBackToPause();
         else if (uiScenesOpen())  uiEnterMenu();
@@ -1941,8 +1843,8 @@ void handleKey(KeySym ks, bool down) {
     // while suspended (pause/options), ignore game keys
     if (uiPauseOpen() || uiOptionsOpen()) return;
 
-    if (ks == XK_F2) { takeScreenshot(); return; }
-    if (ks == XK_F1) {                     // hide every gameplay overlay
+    if (ks == KEY_F2) { takeScreenshot(); return; }
+    if (ks == KEY_F1) {                     // hide every gameplay overlay
         g_uiHidden = !g_uiHidden;
         snprintf(g_uiToast, sizeof(g_uiToast), "%s",
                  g_uiHidden ? "UI hidden  -  press F1 to show it again"
@@ -1950,8 +1852,8 @@ void handleKey(KeySym ks, bool down) {
         g_uiToastT = 2.2f;
         return;
     }
-    if (ks == XK_F3) {
-        const bool shift = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
+    if (ks == KEY_F3) {
+        const bool shift = keyDown(KEY_SHIFT_L) || keyDown(KEY_SHIFT_R);
         if (shift) {                       // Shift+F3: all debug overlays
             const bool allOn = g_showHud && g_dbgFrame && g_dbgWorld && g_dbgSim;
             const bool on = !allOn;
@@ -1962,20 +1864,20 @@ void handleKey(KeySym ks, bool down) {
         }
         return;
     }
-    if (ks >= XK_1 && ks <= XK_9) { uiSelectSlot((int)(ks - XK_1)); return; }
-    if (ks == (KeySym)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
-    if (ks == (KeySym)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
+    if (ks >= KEY_1 && ks <= KEY_9) { uiSelectSlot((int)(ks - KEY_1)); return; }
+    if (ks == (KeyId)g_cfg.bind[ACT_CATALOG])   { uiSetMenuOpen(!uiMenuOpen()); return; }
+    if (ks == (KeyId)g_cfg.bind[ACT_CLEARSLOT]) { uiClearSlot(); return; }
 
     // ---- tools (game keys)
-    if (ks == (KeySym)g_cfg.bind[ACT_TOOL]) {
+    if (ks == (KeyId)g_cfg.bind[ACT_TOOL]) {
         g_tool = (g_tool + 1) % TOOL_COUNT;
         return;
     }
-    if (g_tool == TOOL_BRUSH && (ks == XK_b || ks == XK_B)) {
+    if (g_tool == TOOL_BRUSH && (ks == KEY_b || ks == KEY_B)) {
         g_brushKind = 1 - g_brushKind;
         return;
     }
-    if (g_tool == TOOL_DEFINE && (ks == XK_b || ks == XK_B)) {
+    if (g_tool == TOOL_DEFINE && (ks == KEY_b || ks == KEY_B)) {
         g_defineKind = 1 - g_defineKind;
         return;
     }
@@ -1983,7 +1885,7 @@ void handleKey(KeySym ks, bool down) {
         // the transform chords, mirroring the Python SDK's ops. Single keys
         // act immediately; an axis key right after R/M applies to that axis.
         if (g_selChord == 'r' || g_selChord == 'm') {
-            int axis = ks == XK_x ? 0 : ks == XK_y ? 1 : ks == XK_z ? 2 : -1;
+            int axis = ks == KEY_x ? 0 : ks == KEY_y ? 1 : ks == KEY_z ? 2 : -1;
             if (axis >= 0) {
                 if (g_selChord == 'r') selectionTransform(g_world, SEL_ROTATE, axis, 1);
                 else                   selectionTransform(g_world, SEL_MIRROR, axis);
@@ -1992,9 +1894,9 @@ void handleKey(KeySym ks, bool down) {
             }
             g_selChord = 0; // any other key cancels the chord
         }
-        if (ks == XK_r || ks == XK_R) { g_selChord = 'r'; return; }
-        if (ks == XK_m || ks == XK_M) { g_selChord = 'm'; return; }
-        if (ks == XK_g || ks == XK_G) { // nudge one cell towards the crosshair
+        if (ks == KEY_r || ks == KEY_R) { g_selChord = 'r'; return; }
+        if (ks == KEY_m || ks == KEY_M) { g_selChord = 'm'; return; }
+        if (ks == KEY_g || ks == KEY_G) { // nudge one cell towards the crosshair
             Pick pk;
             float3 eye = g_player.pos + f3(0, Player::EYE, 0);
             if (worldRaycast(g_world, eye, playerForward(g_player), PICK_DIST, pk)) {
@@ -2005,34 +1907,34 @@ void handleKey(KeySym ks, bool down) {
             }
             return;
         }
-        if (ks == XK_s || ks == XK_S) { selectionTransform(g_world, SEL_SCALE, 0,0,0, 2); return; }
-        if (ks == XK_p || ks == XK_P) { selectionTransform(g_world, SEL_STAMP); return; }
-        if (ks == XK_Delete || ks == XK_BackSpace) {
+        if (ks == KEY_s || ks == KEY_S) { selectionTransform(g_world, SEL_SCALE, 0,0,0, 2); return; }
+        if (ks == KEY_p || ks == KEY_P) { selectionTransform(g_world, SEL_STAMP); return; }
+        if (ks == KEY_DELETE || ks == KEY_BACKSPACE) {
             selectionTransform(g_world, SEL_FILL, 0,0,0, MAT_EMPTY);
             return;
         }
-        if (ks == XK_Escape) { g_sel.active = false; return; }
+        if (ks == KEY_ESCAPE) { g_sel.active = false; return; }
     }
 
     // console + maps: T or / opens the console, Enter toggles the fullscreen
     // map, M toggles the corner minimap. After the define-tool chords so the
     // tool's M (mirror) keeps priority there, before the jump double-tap.
     if (!uiAnyOverlayOpen()) {
-        if (ks == XK_t || ks == XK_T) { consoleSetOpen(true); return; }
-        if (ks == XK_slash) {
+        if (ks == KEY_t || ks == KEY_T) { consoleSetOpen(true); return; }
+        if (ks == KEY_SLASH) {
             consoleSetOpen(true);
-            consoleTextKey((int)XK_slash, "/");   // prefill the prompt
+            consoleTextKey((int)KEY_SLASH, "/");   // prefill the prompt
             return;
         }
-        if (ks == XK_Return || ks == XK_KP_Enter) { mapSetFullscreen(true); return; }
-        if ((ks == XK_m || ks == XK_M) && g_tool != TOOL_DEFINE) {
+        if (ks == KEY_RETURN || ks == KEY_KP_ENTER) { mapSetFullscreen(true); return; }
+        if ((ks == KEY_m || ks == KEY_M) && g_tool != TOOL_DEFINE) {
             mapToggleMinimap();
             return;
         }
     }
 
     // double-tap JUMP (Space by default) toggles fly mode
-    if (ks == (KeySym)g_cfg.bind[ACT_JUMP]) {
+    if (ks == (KeyId)g_cfg.bind[ACT_JUMP]) {
         double now = nowSeconds();
         if (now - g_lastSpaceTap < 0.30) {
             g_player.fly = !g_player.fly;
@@ -2045,86 +1947,115 @@ void handleKey(KeySym ks, bool down) {
 }
 
 void processEvents() {
-    while (XPending(g_dpy)) {
-        XEvent ev;
-        XNextEvent(g_dpy, &ev);
+    // The platform layer turns the system events into the neutral ones
+    // (src/platform/window.h); the game reacts to those.
+    std::vector<WindowEvent> events;
+    windowPollEvents(events);
+    for (const WindowEvent& ev : events) {
         // The splash card and the title intro are click-to-skip: while they
         // run, a press jumps to the end instead of reaching the UI.
         if (g_splashActive &&
-            (ev.type == ButtonPress || ev.type == ButtonRelease ||
-             ev.type == KeyPress)) {
+            (ev.type == WindowEventType::MouseDown ||
+             ev.type == WindowEventType::MouseUp ||
+             ev.type == WindowEventType::KeyDown)) {
             g_splashSkip = true;
             continue;
         }
         if (g_app == APP_MENU && titleIntroRunning() &&
-            (ev.type == ButtonPress || ev.type == KeyPress)) {
+            (ev.type == WindowEventType::MouseDown ||
+             ev.type == WindowEventType::KeyDown)) {
             titleIntroSkip();
             continue;
         }
         switch (ev.type) {
-            case KeyPress: {
-                KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            case WindowEventType::KeyDown: {
                 // F11 toggles fullscreen before any surface claims the key:
                 // it works in game, in the menus, while the console is open
                 // and while typing a scene name.
-                if (ks == XK_F11) { setFullscreen(!g_fullscreen); break; }
-                // text fields (scene names) get shift-aware ASCII
-                char tbuf[32];
-                KeySym ks2;
-                int tlen = XLookupString(&ev.xkey, tbuf, (int)sizeof(tbuf) - 1,
-                                         &ks2, nullptr);
-                if (tlen <= 0) tbuf[0] = 0;
-                else           tbuf[tlen] = 0;
+                if (ev.key == KEY_F11) { setFullscreen(!g_fullscreen); break; }
+                const char* text = ev.text.empty() ? nullptr : ev.text.c_str();
                 // the console owns the keyboard while it is open
                 if (consoleIsOpen()) {
-                    consoleTextKey((int)ks, tlen > 0 ? tbuf : nullptr);
+                    consoleTextKey((int)ev.key, text);
                     break;
                 }
-                if (uiTextKey((int)ks, tlen > 0 ? tbuf : nullptr)) break;
-                handleKey(ks, true);
+                if (uiTextKey((int)ev.key, text)) break;
+                handleKey(ev.key, true);
                 break;
             }
-            case KeyRelease: {
-                if (XPending(g_dpy)) {
-                    XEvent next;
-                    XPeekEvent(g_dpy, &next);
-                    if (next.type == KeyPress &&
-                        next.xkey.time == ev.xkey.time &&
-                        next.xkey.keycode == ev.xkey.keycode) {
-                        XNextEvent(g_dpy, &next); // discard auto-repeat pair
-                        break;
-                    }
-                }
-                KeySym ks = XLookupKeysym(&ev.xkey, 0);
-                handleKey(ks, false);
+            case WindowEventType::KeyUp:
+                handleKey(ev.key, false);
                 break;
-            }
-            case ButtonPress: {
-                // the fullscreen map: LMB pans, the wheel zooms
+            case WindowEventType::MouseDown: {
+                // the fullscreen map: LMB pans
                 if (mapFullscreenOpen()) {
-                    if (ev.xbutton.button == Button1)
-                        mapClick(ev.xbutton.x, ev.xbutton.y);
-                    else if (ev.xbutton.button == Button4) mapWheel(1);
-                    else if (ev.xbutton.button == Button5) mapWheel(-1);
+                    if (ev.button == 0) mapClick(ev.mouseX, ev.mouseY);
                     break;
                 }
                 if (consoleIsOpen()) break;  // clicks do nothing while typing
                 // F1 hides the gameplay UI: the (invisible) hotbar must not
                 // swallow the click into a hidden slot; menus re-enable it
                 if (!g_uiHidden || uiAnyOverlayOpen())
-                    if (ev.xbutton.button == Button1)
-                        uiClick(ev.xbutton.x, ev.xbutton.y);
+                    if (ev.button == 0)
+                        uiClick(ev.mouseX, ev.mouseY);
                 bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
                                 !uiOptionsOpen() && !uiMenuMode();
-                bool zoomB = gameKeys && keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
-                bool shiftB = keyDown(XK_Shift_L) || keyDown(XK_Shift_R);
+                if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
+                if (gameKeys && uiInvPeek()) break; // the Alt column owns them
+                if (ev.button == 0) {
+                    if (gameKeys && g_app == APP_GAME) {
+                        if (g_tool == TOOL_BRUSH)  { g_paintHeld = 1; brushTick(); }
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR)
+                            selDragPress();
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                            handGrabPress();
+                        else doBreak();
+                    } else doBreak();
+                }
+                else if (ev.button == 2) {
+                    if (gameKeys && g_app == APP_GAME) {
+                        if (g_tool == TOOL_BRUSH) { g_paintHeld = 2; brushTick(); }
+                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                            handPhysicalize();
+                        else doPlace();
+                    } else doPlace();
+                }
+                break;
+            }
+            case WindowEventType::MouseUp: {
+                if (mapFullscreenOpen()) {
+                    mapRelease(ev.mouseX, ev.mouseY);
+                    break;
+                }
+                if (ev.button == 0) {
+                    uiMouseUp(ev.mouseX, ev.mouseY);
+                    g_selDragging = false;
+                    if (g_paintHeld == 1) g_paintHeld = 0;
+                    // the hand tool drops the body it holds (a press that
+                    // did not move the mouse is a tap: it shoves instead)
+                    if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
+                        handGrabRelease();
+                }
+                if (ev.button == 2 && g_paintHeld == 2) g_paintHeld = 0;
+                break;
+            }
+            case WindowEventType::Wheel: {
+                // the fullscreen map zooms with the wheel
+                if (mapFullscreenOpen()) {
+                    mapWheel(ev.wheel);
+                    break;
+                }
+                bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
+                                !uiOptionsOpen() && !uiMenuMode();
+                bool zoomB = gameKeys && keyDown((KeyId)g_cfg.bind[ACT_ZOOM]);
+                bool shiftB = keyDown(KEY_SHIFT_L) || keyDown(KEY_SHIFT_R);
                 const Item* selItem = uiSelectedItem();
                 bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
                 bool blockSel = selItem && selItem->shape != SHAPE_SPHERE;
                 // wheel priority: Shift+wheel = sphere radius (when a sphere
                 // item is selected) or block size (when a block item is
                 // selected) > zoom-wheel > hotbar cycle
-                if (ev.xbutton.button == Button4) {
+                if (ev.wheel > 0) {
                     // the Alt column owns the wheel while it is open
                     if (gameKeys && uiInvPeek()) { uiInvNav(1); break; }
                     if (gameKeys && shiftB && sphereSel)
@@ -2135,83 +2066,40 @@ void processEvents() {
                     else if (uiOptionsOpen()) uiOptionsScroll(1);
                     else if (uiMenuOpen()) uiCatalogScroll(-1);
                     else if (gameKeys) uiCycleSlot(-1);
-                    break;
-                }
-                if (ev.xbutton.button == Button5) {
-                    // the Alt column owns the wheel while it is open
+                } else {
                     if (gameKeys && uiInvPeek()) { uiInvNav(-1); break; }
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
-                    else if (uiOptionsOpen()) uiOptionsScroll(-1);
+                    else if (uiOptionsOpen()) uiOptionsScroll(1);
                     else if (uiMenuOpen()) uiCatalogScroll(1);
                     else if (gameKeys) uiCycleSlot(1);
-                    break;
-                }
-                if (uiAnyOverlayOpen()) break; // overlays swallow game clicks
-                if (gameKeys && uiInvPeek()) break; // the Alt column owns them
-                if (ev.xbutton.button == Button1) {
-                    if (gameKeys && g_app == APP_GAME) {
-                        if (g_tool == TOOL_BRUSH)  { g_paintHeld = 1; brushTick(); }
-                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_CURSOR)
-                            selDragPress();
-                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
-                            handGrabPress();
-                        else doBreak();
-                    } else doBreak();
-                }
-                else if (ev.xbutton.button == Button3) {
-                    if (gameKeys && g_app == APP_GAME) {
-                        if (g_tool == TOOL_BRUSH) { g_paintHeld = 2; brushTick(); }
-                        else if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
-                            handPhysicalize();
-                        else doPlace();
-                    } else doPlace();
                 }
                 break;
             }
-            case ButtonRelease:
-                if (mapFullscreenOpen()) {
-                    mapRelease(ev.xbutton.x, ev.xbutton.y);
-                    break;
-                }
-                if (ev.xbutton.button == Button1) {
-                    uiMouseUp(ev.xbutton.x, ev.xbutton.y);
-                    g_selDragging = false;
-                    if (g_paintHeld == 1) g_paintHeld = 0;
-                    // the hand tool drops the body it holds (a press that
-                    // did not move the mouse is a tap: it shoves instead)
-                    if (g_tool == TOOL_DEFINE && g_defineKind == DEFINE_HAND)
-                        handGrabRelease();
-                }
-                if (ev.xbutton.button == Button3 && g_paintHeld == 2) g_paintHeld = 0;
+            case WindowEventType::MouseMove:
+                uiSetMouse(ev.mouseX, ev.mouseY);
+                if (mapFullscreenOpen()) mapMotion(ev.mouseX, ev.mouseY);
                 break;
-            case MotionNotify:
-                uiSetMouse(ev.xmotion.x, ev.xmotion.y);
-                if (mapFullscreenOpen()) mapMotion(ev.xmotion.x, ev.xmotion.y);
-                break;
-            case ConfigureNotify:
-                // The window manager resized us (F11 fullscreen or a manual
+            case WindowEventType::Resize:
+                // The window was resized (F11 fullscreen or a manual
                 // resize). Follow the new client size everywhere: the UI
                 // engine reads g_winW/g_winH, and the frame loop retargets
                 // the ray tracer to the new aspect.
-                if (ev.xconfigure.window == g_win) {
-                    const int w = ev.xconfigure.width;
-                    const int h = ev.xconfigure.height;
-                    if (w > 0 && h > 0 && (w != g_winW || h != g_winH)) {
-                        g_winW = w; g_winH = h;
-                        g_windowResized = true;
-                        // the freshly allocated buffers are black: make sure
-                        // this frame renders even if the view was frozen
-                        g_frozen = false;
-                        g_forceRender = true;
-                    }
+                if (ev.width > 0 && ev.height > 0 &&
+                    (ev.width != g_winW || ev.height != g_winH)) {
+                    g_winW = ev.width; g_winH = ev.height;
+                    g_windowResized = true;
+                    // the freshly allocated buffers are black: make sure
+                    // this frame renders even if the view was frozen
+                    g_frozen = false;
+                    g_forceRender = true;
                 }
                 break;
-            case FocusOut: {
-                // The window lost the focus: X sends no key release for the
+            case WindowEventType::FocusLost: {
+                // The window lost the focus: no key release arrives for the
                 // keys that were held, so they are released by hand. Without
                 // this the Alt column would stay open (and keep swallowing
                 // every mouse click) until Alt is pressed again.
@@ -2222,12 +2110,10 @@ void processEvents() {
                 mapFocusOut();   // a hanging map drag would not get a release
                 break;
             }
-            case ClientMessage:
-                if ((Atom)ev.xclient.data.l[0] == g_wmDelete) {
-                    if (g_app == APP_GAME) save_flush(g_world, collectState());
-                    config_save();
-                    g_running = false;
-                }
+            case WindowEventType::Close:
+                if (g_app == APP_GAME) save_flush(g_world, collectState());
+                config_save();
+                g_running = false;
                 break;
             default: break;
         }
@@ -2235,17 +2121,11 @@ void processEvents() {
 }
 
 void pollMouse(float& dxOut, float& dyOut) {
-    if(std::getenv("VOXELRT_HIDDEN_WINDOW")){
-        dxOut=dyOut=0.f;return; // no phantom pointer motion in GL smoke tests
+    if (std::getenv("VOXELRT_HIDDEN_WINDOW")) {
+        dxOut = dyOut = 0.f;
+        return; // no phantom pointer motion in GL smoke tests
     }
-    Window root, child;
-    int rx, ry, wx, wy;
-    unsigned mask;
-    XQueryPointer(g_dpy, g_win, &root, &child, &rx, &ry, &wx, &wy, &mask);
-    dxOut = (float)(wx - g_winW / 2);
-    dyOut = (float)(wy - g_winH / 2);
-    if (wx != g_winW / 2 || wy != g_winH / 2)
-        XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0, g_winW / 2, g_winH / 2);
+    windowPointerDelta(dxOut, dyOut);
 }
 
 // ------------------------------------------------------------------ GL blit
@@ -4434,7 +4314,6 @@ bool gameTeleportAbs(int64_t bx, int64_t by, int64_t bz,
 
 // ------------------------------------------------------------------ main
 int main() {
-    mpf_set_default_prec(256); // GMP: 256-bit mantissa absolute coordinates
     config_load();
     rt_set_pool_slots((int)g_cfg.subdivPoolSlots); // sub-grid pool capacity
     rt_enable_light_cache(g_cfg.lightCache != 0);  // stable-light cache toggle
@@ -4461,7 +4340,8 @@ int main() {
     g_appliedGpuMode = g_cfg.gpuMode;
     g_appliedGpuSplit = g_cfg.gpuSplit;
 
-    if (!createWindowGL()) return 1;
+    if (!windowCreate("V2RT", WIN_W, WIN_H)) return 1;
+    g_winW = WIN_W; g_winH = WIN_H;
     const float startScale = g_cfg.adaptiveRes ? g_cfg.renderScale : g_cfg.resMultiplier;
     int rw = (int)(g_winW * startScale);
     int rh = (int)(g_winH * startScale);
@@ -4478,7 +4358,7 @@ int main() {
     // then shows as a bright upper half and a darker lower half, split exactly
     // through the logo. A splash is not worth a torn frame, and 60 Hz is all
     // it needs. The frame loop restores the configured interval afterwards.
-    glxSwapInterval(1);
+    windowSetSwapInterval(1);
     // The card has to be UP before the device init. rt_init blocks this thread
     // for seconds and the window keeps whatever it last swapped, so a card
     // that is still black stays black for the whole wait - which is what the
@@ -4496,7 +4376,7 @@ int main() {
         splashDraw(t, close);
         splashBusyMs += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - t0).count();
-        glXSwapBuffers(g_dpy, g_win);
+        windowPresent();
         ++splashFrames;
     };
     {
@@ -4578,7 +4458,7 @@ int main() {
     }
     // hand the display back to the configured pacing
     g_appliedVsync = g_cfg.vsync;
-    glxSwapInterval(g_cfg.vsync ? 1 : 0);
+    windowSetSwapInterval(g_cfg.vsync ? 1 : 0);
     // VOXELRT_SMOKE_UI=render|interface|hardware|controls|legal|... opens that screen right
     // after start, so smoke runs can capture the UI without input.
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
@@ -4818,9 +4698,8 @@ int main() {
             glViewport(0, 0, g_winW, g_winH);
             // keep the captured pointer on the new centre, otherwise the
             // first frame after going fullscreen sees a large phantom delta
-            if (g_grabbed && !std::getenv("VOXELRT_HIDDEN_WINDOW"))
-                XWarpPointer(g_dpy, None, g_win, 0, 0, 0, 0,
-                             g_winW / 2, g_winH / 2);
+            if (windowPointerGrabbed() && !std::getenv("VOXELRT_HIDDEN_WINDOW"))
+                windowRecenterPointer();
         }
         if (resized || fabsf(wantScale - g_appliedScale) > 1e-4f) {
             g_appliedScale = wantScale;
@@ -4857,7 +4736,7 @@ int main() {
         // VSYNC (Graphics tab): push the swap interval when it changes.
         if (g_cfg.vsync != g_appliedVsync) {
             g_appliedVsync = g_cfg.vsync;
-            glxSwapInterval(g_cfg.vsync ? 1 : 0);
+            windowSetSwapInterval(g_cfg.vsync ? 1 : 0);
         }
         // Changing only the split keeps all world buffers resident.
         if(g_cfg.gpuMode!=g_appliedGpuMode || fabsf(g_cfg.gpuSplit-g_appliedGpuSplit)>1e-4f) {
@@ -4900,7 +4779,7 @@ int main() {
                 drawLoadingScreen();
             }
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
-            glXSwapBuffers(g_dpy,g_win);
+            windowPresent();
             prevFrameStart = frameStart;
             continue;
         }
@@ -4918,7 +4797,7 @@ int main() {
             }
             uiDraw();
             if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
-            glXSwapBuffers(g_dpy,g_win);
+            windowPresent();
             prevFrameStart = frameStart;
             continue;
         }
@@ -4945,7 +4824,7 @@ int main() {
                         char t[2] = {*p, 0};
                         consoleTextKey(0, t);
                     }
-                    consoleTextKey(XK_Return, nullptr);
+                    consoleTextKey(KEY_RETURN, nullptr);
                     consoleSetOpen(false);
                     consoleDumpLogStderr();  // headless runs read the feedback
                     int64_t abx, aby, abz;
@@ -4990,7 +4869,7 @@ int main() {
         // zoom (hold the bound key, V by default): smooth telescope effect;
         // wheel while zooming adjusts zoom depth
         bool zoomHeld = !suspended && !uiAnyOverlayOpen() &&
-                        keyDown((KeySym)g_cfg.bind[ACT_ZOOM]);
+                        keyDown((KeyId)g_cfg.bind[ACT_ZOOM]);
         float zoomTarget = zoomHeld ? g_zoomLevel : 1.f;
         g_zoom += (zoomTarget - g_zoom) * fminf(dt * 12.f, 1.f);
         if (fabsf(g_zoom - zoomTarget) < 0.002f) g_zoom = zoomTarget;
@@ -5019,35 +4898,35 @@ int main() {
             g_player.waterInput = 0.f;   // the swim intent is per frame
             float3 fwd   = playerForward(g_player);
             float3 right = playerRight(g_player);
-            float speed  = keyDown((KeySym)g_cfg.bind[ACT_SPRINT]) ? 9.f : 5.f;
+            float speed  = keyDown((KeyId)g_cfg.bind[ACT_SPRINT]) ? 9.f : 5.f;
             float3 wish  = f3(0, 0, 0);
             if (g_player.fly) {
-                if (keyDown((KeySym)g_cfg.bind[ACT_FORWARD])) wish += fwd;
-                if (keyDown((KeySym)g_cfg.bind[ACT_BACK]))    wish -= fwd;
-                if (keyDown((KeySym)g_cfg.bind[ACT_RIGHT]))   wish += right;
-                if (keyDown((KeySym)g_cfg.bind[ACT_LEFT]))    wish -= right;
-                if (keyDown((KeySym)g_cfg.bind[ACT_FLYUP]))   wish += f3(0, 1, 0);
-                if (keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN])) wish -= f3(0, 1, 0);
+                if (keyDown((KeyId)g_cfg.bind[ACT_FORWARD])) wish += fwd;
+                if (keyDown((KeyId)g_cfg.bind[ACT_BACK]))    wish -= fwd;
+                if (keyDown((KeyId)g_cfg.bind[ACT_RIGHT]))   wish += right;
+                if (keyDown((KeyId)g_cfg.bind[ACT_LEFT]))    wish -= right;
+                if (keyDown((KeyId)g_cfg.bind[ACT_FLYUP]))   wish += f3(0, 1, 0);
+                if (keyDown((KeyId)g_cfg.bind[ACT_FLYDOWN])) wish -= f3(0, 1, 0);
                 g_player.vel = len3(wish) > 0.01f ? norm3(wish) * speed : f3(0, 0, 0);
             } else {
                 float3 fxz = norm3(f3(fwd.x, 0, fwd.z));
-                if (keyDown((KeySym)g_cfg.bind[ACT_FORWARD])) wish += fxz;
-                if (keyDown((KeySym)g_cfg.bind[ACT_BACK]))    wish -= fxz;
-                if (keyDown((KeySym)g_cfg.bind[ACT_RIGHT]))   wish += right;
-                if (keyDown((KeySym)g_cfg.bind[ACT_LEFT]))    wish -= right;
+                if (keyDown((KeyId)g_cfg.bind[ACT_FORWARD])) wish += fxz;
+                if (keyDown((KeyId)g_cfg.bind[ACT_BACK]))    wish -= fxz;
+                if (keyDown((KeyId)g_cfg.bind[ACT_RIGHT]))   wish += right;
+                if (keyDown((KeyId)g_cfg.bind[ACT_LEFT]))    wish -= right;
                 // The direction and the speed are handed to the physics,
                 // which applies them: on dry land that is the instant
                 // velocity the game has always used, in water it is the
                 // acceleration of a swimmer.
                 g_player.wishDir   = len3(wish) > 0.01f ? norm3(wish) : f3(0, 0, 0);
                 g_player.wishSpeed = len3(wish) > 0.01f ? speed : 0.f;
-                if (keyDown((KeySym)g_cfg.bind[ACT_JUMP])) {
+                if (keyDown((KeyId)g_cfg.bind[ACT_JUMP])) {
                     // submerged: swim up; otherwise: jump
                     if (g_player.submerged > 0.25f) g_player.waterInput = 1.f;
                     else if (g_player.onGround) g_player.vel.y = 7.6f;
                 }
                 if (g_player.inWater &&
-                    keyDown((KeySym)g_cfg.bind[ACT_FLYDOWN]))
+                    keyDown((KeyId)g_cfg.bind[ACT_FLYDOWN]))
                     g_player.waterInput = -1.f;
             }
             // the tool layer: continuous brush strokes, define-tool box
@@ -5401,7 +5280,7 @@ int main() {
         g_uiToastT = fmaxf(0.f, g_uiToastT - frameDt);
         if(gameFrameLimit && ++gameFrameCount==gameFrameLimit)captureSmokeFrame();
         else if(smokeLimit&&smokeFrames==smokeLimit)captureSmokeFrame();
-        glXSwapBuffers(g_dpy,g_win);
+        windowPresent();
         prevFrameStart = frameStart;
     }
 
@@ -5410,6 +5289,6 @@ int main() {
     consoleShutdown();
     uiShutdown();
     rt_shutdown();
-    destroyWindowGL();
+    windowDestroy();
     return 0;
 }

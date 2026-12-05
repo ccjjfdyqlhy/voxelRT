@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/license-MIT-2ea44f" alt="MIT 许可">
   <img src="https://img.shields.io/badge/%E6%B8%B2%E6%9F%93%E5%99%A8-CUDA%20%E8%B7%AF%E5%BE%84%E8%BF%BD%E8%B8%A2-76b5ea" alt="CUDA 路径追踪">
   <img src="https://img.shields.io/badge/%E5%90%8E%E7%AB%AF-OptiX%20RT%20Core-e8732a" alt="OptiX RT Core 后端">
-  <img src="https://img.shields.io/badge/%E5%9D%90%E6%A0%87-int64%20%2B%20GMP%20%E4%BB%BB%E6%84%8F%E7%B2%BE%E5%BA%A6-8a8a8a" alt="int64 + GMP 任意精度坐标">
+  <img src="https://img.shields.io/badge/%E5%9D%90%E6%A0%87-int64%20%E7%B2%BE%E7%A1%AE-8a8a8a" alt="精确 int64 坐标">
   <img src="https://img.shields.io/badge/%E7%B4%A0%E8%B4%A8-32%20%E4%B8%AA%E5%AE%9A%E4%B9%89%20%2B%2010%20%E8%87%AA%E7%84%B6%E7%B3%BB%E5%88%97-8a8a8a" alt="32 个材质定义 + 10 个自然系列材质">
 </p>
 
@@ -37,8 +37,8 @@
   ATrous 降噪器。
 - **沿三个坐标轴全部无限**的世界（int64 方块坐标）。地形在 Y ∈ [-128, 8192]
   内生成，地平线位于 Y = 1。渲染、物理与拾取均在窗口局部 float 坐标系中进行，
-  无论走多远都不会出现精度退化；**绝对坐标**通过 GMP 任意精度算术精确还原，
-  并显示在 HUD（F3 切换）中。
+  无论走多远都不会出现精度退化；**绝对坐标**由 int64 原点与局部偏移精确相加
+  （保留两位小数）还原，并显示在 HUD（F3 切换）中。
 - **窗口相对渲染**：GPU 只看到以玩家为中心（带滞回滑动）的**立方体**窗口——
   渲染距离（8–128 chunk，即 64–1024 格）同时作用于三个坐标轴，包括 Y。
   世界缓冲按当前配置运行时分配、随渲染距离增长。窗口采用环形 chunk 槽位，
@@ -144,7 +144,6 @@
 - Linux 系统，带 X11 与 GL/GLX 开发头文件
 - NVIDIA GPU 与 CUDA Toolkit（默认 sm_75）
 - CMake ≥ 3.18，C++17 / CUDA 17
-- GMP 已**内置**在 `third_party/gmp`（静态库），无需系统安装
 
 ```sh
 ./tools/build.sh
@@ -247,7 +246,7 @@ HUD（F3）显示帧耗时、FPS 与实际渲染分辨率；smoke 运行会把�
 
 `clean off` 回到原来的路径追踪 + 时间累积模式。
 
-**LEGAL** 页列出全部随包/链接的第三方许可证（GMP、LanaPixel、NVIDIA
+**LEGAL** 页列出全部随包/链接的第三方许可证（LanaPixel、NVIDIA
 OptiX/CUDA），同样内容见 `THIRD_PARTY_NOTICES.md`。
 
 设置页内容超出面板时可用滚轮平滑滚动，右侧有滚动条指示位置；滚动区域
@@ -406,7 +405,6 @@ tools/shoot.sh   用无头渲染器按机位表批量出图
 src/voxelshot.cpp     存档场景离线渲染器（`v2sl render` 的后端）
 shader/              CUDA 实现的渲染管线所对应的 GLSL 参考着色器
 tools/bake_font.py   将 LanaPixel 字体烘焙为 src/lanapixel_font.h
-third_party/gmp/     内置 GMP 静态库（任意精度）
 ```
 
 ## 架构要点
@@ -414,7 +412,7 @@ third_party/gmp/     内置 GMP 静态库（任意精度）
 - **无限坐标**：世界沿三个坐标轴以 int64 方块坐标无限延伸。`World` 维护
   以 int64 chunk 坐标为键的稀疏 chunk 缓存；玩家走远时渲染窗口按整 chunk
   重新居中。绝对位置 = 窗口原点（int64，精确）+ 局部偏移（float），
-  用 256 位精度的 GMP `mpf` 精确相加。
+  精确相加后按两位小数显示，不再需要大数库。
 - **分层 DDA**：GPU 先跳过空 chunk / 2×2×2 组，再以 3D DDA 追踪
   1 单位大方块；标记为 `MAT_SUBDIV` 的格子
   递归进入以 0.125 单位分辨率追踪的 8×8×8 小方块网格，最后与解析球体求交。
