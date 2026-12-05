@@ -390,6 +390,15 @@ target_compile_options(configtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME config_roundtrip COMMAND configtest
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
 set_tests_properties(config_roundtrip PROPERTIES TIMEOUT 60)
+# The platform layer: the key ids have to stay the X11 keysyms (the config
+# file stores them), and the Win32 mapping and the coordinate readout have to
+# behave.
+add_executable(platformtest src/test_platform.cpp)
+target_include_directories(platformtest PRIVATE src)
+target_compile_options(platformtest PRIVATE ${VOXELRT_CXX_O2})
+add_test(NAME platform_layer COMMAND platformtest)
+set_tests_properties(platform_layer PROPERTIES TIMEOUT 60)
+
 # Adaptive-resolution controller state machine (CPU only). The controller
 # lives in adaptive.cpp now, so the test links it directly instead of a
 # private copy of main.cpp.

@@ -293,6 +293,8 @@ inline KeyId keyFromWin32Vk(int vk) {
         case kLMenu:     return KEY_ALT_L;
         case kRMenu:     return KEY_ALT_R;
         case kDivide:    return KEY_SLASH;
+        case kAdd:       return KEY_KP_ADD;
+        case kSubtract:  return KEY_KP_SUBTRACT;
         case kOemPlus:   return KEY_EQUAL;
         case kOemMinus:  return KEY_MINUS;
         case kOem2:      return KEY_SLASH;

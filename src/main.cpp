@@ -51,6 +51,7 @@
 #include "platform/gl.h"  // the OpenGL headers (windows.h first on Windows)
 #include "platform/window.h"  // the window / GL / input layer
 #include "platform/keycodes.h"
+#include "platform/coords.h"
 #include "renderer.h"
 #include "materials.h"
 #include "water.h"
@@ -1155,32 +1156,6 @@ const char* blockSizeName(int s) {
         case BSIZE_MEDIUM: return "MEDIUM 0.5";
         default:           return "LARGE 1.0";
     }
-}
-
-// The absolute coordinate readout: the window origin (an exact int64) plus
-// the local offset (a double), printed with two decimals.
-//
-// The integer part stays exact at any distance - it is an int64, not a
-// double - so the readout does not need a bignum library (GMP was LGPL and
-// had no Windows build; the port brought its own small helper instead).
-static void formatAbsCoord(char* out, size_t n, int64_t block, double frac) {
-    // the fraction into [0,1), carrying into the integer part
-    if (frac >= 1.0 || frac < 0.0) {
-        const double carry = std::floor(frac);
-        block += (int64_t)carry;
-        frac -= carry;
-    }
-    bool negative = false;
-    int64_t ipart = block;
-    double fpart = frac;
-    if (ipart < 0) {                       // the magnitude of a negative value
-        negative = true;
-        if (fpart > 0.0) { ipart = -ipart - 1; fpart = 1.0 - fpart; }
-        else             { ipart = -ipart;     fpart = -fpart; }
-    }
-    long centi = (long)(fpart * 100.0 + 0.5);
-    if (centi >= 100) { centi -= 100; ipart += 1; }
-    snprintf(out, n, "%s%lld.%02ld", negative ? "-" : "", (long long)ipart, centi);
 }
 
 // Top-left overlay (F3): absolute coordinates plus all the info that used
