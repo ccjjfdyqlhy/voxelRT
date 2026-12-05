@@ -33,6 +33,7 @@
 #endif
 
 #include <cerrno>
+#include <cstdlib>  // setenv (POSIX) / _putenv_s (Win32)
 #include <cstring>   // _stricmp (Win32) / strcasecmp's C declarations
 #include <ctime>
 #include <string>
@@ -103,6 +104,44 @@ inline bool platMkdir(const char* path) {
 #else
     return mkdir(path, 0755) == 0 || errno == EEXIST;
 #endif
+}
+
+// Set an environment variable for this process (setenv semantics: the value
+// replaces an existing one).
+inline bool platSetEnv(const char* name, const char* value) {
+#if defined(VOXELRT_OS_WINDOWS)
+    return _putenv_s(name, value ? value : "") == 0;
+#else
+    return setenv(name, value ? value : "", 1) == 0;
+#endif
+}
+
+// The directory for temporary files ("/tmp" on POSIX, %TEMP% on Windows).
+inline std::string platTempDir() {
+#if defined(VOXELRT_OS_WINDOWS)
+    char buf[MAX_PATH + 1] = {};
+    const DWORD n = GetTempPathA((DWORD)sizeof(buf) - 1, buf);
+    if (n == 0 || n >= sizeof(buf)) return std::string("C:\\Windows\\Temp");
+    std::string dir(buf, (size_t)n);
+    while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
+    return dir;
+#else
+    return std::string("/tmp");
+#endif
+}
+
+// Create a fresh temporary directory and return its path (empty when it
+// could not be created). The name carries the process id and a counter, so
+// two processes never pick the same one.
+inline std::string platMakeTempDir(const char* prefix) {
+    static int counter = 0;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+        const std::string dir = platTempDir() + "/" + prefix + "-" +
+                                std::to_string(platPid()) + "-" +
+                                std::to_string(counter++);
+        if (platMkdir(dir.c_str())) return dir;
+    }
+    return std::string();
 }
 
 inline void platSleepMs(int ms) {

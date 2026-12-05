@@ -19,10 +19,8 @@
 #include <cmath>
 #include <string>
 #include <vector>
-#include <unistd.h>
 #include <limits.h>
-#include <dirent.h>
-#include <sys/stat.h>
+#include <filesystem>
 
 #include "renderer.h"
 #include "world.h"
@@ -70,17 +68,17 @@ std::string basenameOf(const std::string& p) {
 
 // does this saves directory hold at least one scene?
 bool dirHasScene(const std::string& dir) {
-    DIR* d = opendir(dir.c_str());
-    if (!d) return false;
-    bool found = false;
-    while (dirent* e = readdir(d)) {
-        if (e->d_name[0] == '.') continue;
-        std::string meta = dir + "/" + e->d_name + "/meta.bin";
-        struct stat st;
-        if (stat(meta.c_str(), &st) == 0) { found = true; break; }
+    std::error_code ec;
+    std::filesystem::directory_iterator it(dir, ec);
+    if (ec) return false;
+    for (const std::filesystem::directory_entry& e : it) {
+        const std::string name = e.path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
+        std::string meta = dir + "/" + name + "/meta.bin";
+        std::error_code metaEc;
+        if (std::filesystem::exists(meta, metaEc) && !metaEc) return true;
     }
-    closedir(d);
-    return found;
+    return false;
 }
 
 } // namespace
@@ -200,8 +198,8 @@ int main(int argc, char** argv) {
         const char* candidates[] = {"saves", "build/saves"};
         std::string emptyDir;
         for (const char* candidate : candidates) {
-            struct stat st;
-            if (stat(candidate, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            std::error_code ec;
+            if (!std::filesystem::is_directory(candidate, ec) || ec) continue;
             if (dirHasScene(candidate)) { savesDir = candidate; break; }
             if (emptyDir.empty()) emptyDir = candidate;
         }
@@ -218,9 +216,13 @@ int main(int argc, char** argv) {
         size_t slash = dir.find_last_of('/');
         std::string parent = slash == std::string::npos ? std::string()
                                                         : dir.substr(0, slash);
-        if (!parent.empty() && chdir(parent.c_str()) != 0) {
-            fprintf(stderr, "cannot chdir to %s\n", parent.c_str());
-            return 2;
+        if (!parent.empty()) {
+            std::error_code ec;
+            std::filesystem::current_path(parent, ec);
+            if (ec) {
+                fprintf(stderr, "cannot chdir to %s\n", parent.c_str());
+                return 2;
+            }
         }
     }
 

@@ -2,7 +2,7 @@
 #include "ui_engine.h"
 #include "materials.h"
 #include "textures.h"
-#include <GL/gl.h>
+#include "platform/gl.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdint>

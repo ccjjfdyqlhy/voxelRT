@@ -1,19 +1,33 @@
 // Hardware monitoring for the Options > Infra tab.
 //
-// NVML is loaded with dlopen so the binary never hard-depends on the NVIDIA
-// driver stack; when the library is missing we simply report nvmlOk=false
-// (RAM info still works). NVML device order follows PCI bus order and can
-// differ from CUDA's runtime order; on identical-GPU machines the per-card
-// numbers are interchangeable for display purposes.
+// NVML is loaded at runtime (dlopen on Linux, LoadLibrary on Windows) so the
+// binary never hard-depends on the NVIDIA driver stack; when the library is
+// missing we simply report nvmlOk=false (RAM info still works). NVML device
+// order follows PCI bus order and can differ from CUDA's runtime order; on
+// identical-GPU machines the per-card numbers are interchangeable for display
+// purposes.
+//
+// Windows notes:
+//   * nvml.dll ships with the display driver (System32); the symbols have the
+//     same names as on Linux, only the loader differs.
+//   * RAM comes from GlobalMemoryStatusEx, the process' own resident set from
+//     GetProcessMemoryInfo (psapi).
 
 #include "hwinfo.h"
+#include "platform.h"   // platPid, VOXELRT_OS_WINDOWS
 
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
-#include <unistd.h>
+
+#if defined(VOXELRT_OS_WINDOWS)
+    #include <windows.h>   // platform.h already pulls it in (NOMINMAX etc.)
+    #include <psapi.h>
+#else
+    #include <dlfcn.h>
+    #include <unistd.h>
+#endif
 
 namespace {
 
@@ -57,31 +71,47 @@ bool g_tried = false;
 HwInfo g_info;
 std::chrono::steady_clock::time_point g_last{};
 
-void* sym(const char* a, const char* b = nullptr, const char* c = nullptr) {
+// Resolve a symbol from the NVML library. The first name that exists wins,
+// so a driver with only the older entry point still works.
+template <class Fn>
+Fn loadSym(const char* a, const char* b = nullptr, const char* c = nullptr) {
+#if defined(VOXELRT_OS_WINDOWS)
+    HMODULE mod = (HMODULE)g_nvml.lib;
+    FARPROC p = GetProcAddress(mod, a);
+    if (!p && b) p = GetProcAddress(mod, b);
+    if (!p && c) p = GetProcAddress(mod, c);
+    return reinterpret_cast<Fn>(p);
+#else
     void* p = dlsym(g_nvml.lib, a);
     if (!p && b) p = dlsym(g_nvml.lib, b);
     if (!p && c) p = dlsym(g_nvml.lib, c);
-    return p;
+    return reinterpret_cast<Fn>(p);
+#endif
 }
 
 void nvmlTryInit() {
     if (g_tried) return;
     g_tried = true;
+#if defined(VOXELRT_OS_WINDOWS)
+    // the display driver installs nvml.dll into System32
+    g_nvml.lib = (void*)LoadLibraryA("nvml.dll");
+#else
     g_nvml.lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
     if (!g_nvml.lib) g_nvml.lib = dlopen("libnvidia-ml.so", RTLD_LAZY);
+#endif
     if (!g_nvml.lib) return;
-    g_nvml.init      = (nvmlInit_t)sym("nvmlInit_v2", "nvmlInit");
-    g_nvml.shutdown  = (nvmlShutdown_t)sym("nvmlShutdown");
-    g_nvml.getCount  = (nvmlDeviceGetCount_t)sym("nvmlDeviceGetCount_v2",
-                                                 "nvmlDeviceGetCount");
-    g_nvml.getHandle = (nvmlDeviceGetHandleByIndex_t)sym(
+    g_nvml.init      = loadSym<nvmlInit_t>("nvmlInit_v2", "nvmlInit");
+    g_nvml.shutdown  = loadSym<nvmlShutdown_t>("nvmlShutdown");
+    g_nvml.getCount  = loadSym<nvmlDeviceGetCount_t>("nvmlDeviceGetCount_v2",
+                                                    "nvmlDeviceGetCount");
+    g_nvml.getHandle = loadSym<nvmlDeviceGetHandleByIndex_t>(
         "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex");
-    g_nvml.getName   = (nvmlDeviceGetName_t)sym("nvmlDeviceGetName");
-    g_nvml.getMem    = (nvmlDeviceGetMemoryInfo_t)sym("nvmlDeviceGetMemoryInfo");
-    g_nvml.getUtil   = (nvmlDeviceGetUtilizationRates_t)sym(
+    g_nvml.getName   = loadSym<nvmlDeviceGetName_t>("nvmlDeviceGetName");
+    g_nvml.getMem    = loadSym<nvmlDeviceGetMemoryInfo_t>("nvmlDeviceGetMemoryInfo");
+    g_nvml.getUtil   = loadSym<nvmlDeviceGetUtilizationRates_t>(
         "nvmlDeviceGetUtilizationRates");
     // only the versioned symbols: they guarantee the 24-byte struct layout
-    g_nvml.getProcs  = (nvmlDeviceGetComputeRunningProcesses_t)sym(
+    g_nvml.getProcs  = loadSym<nvmlDeviceGetComputeRunningProcesses_t>(
         "nvmlDeviceGetComputeRunningProcesses_v3",
         "nvmlDeviceGetComputeRunningProcesses_v2");
     if (!g_nvml.init || !g_nvml.getCount || !g_nvml.getHandle ||
@@ -90,6 +120,7 @@ void nvmlTryInit() {
     g_nvml.ok = g_nvml.init() == 0;
 }
 
+#if !defined(VOXELRT_OS_WINDOWS)
 // kB value parser for /proc files ("MemTotal:  16384000 kB")
 unsigned long long procKb(const char* path, const char* key) {
     FILE* f = fopen(path, "r");
@@ -106,13 +137,26 @@ unsigned long long procKb(const char* path, const char* key) {
     fclose(f);
     return kb * 1024ull;
 }
+#endif
 
 void pollNow() {
     g_info = HwInfo{};
-    // system RAM (always available on Linux)
+    // system RAM (always available)
+#if defined(VOXELRT_OS_WINDOWS)
+    MEMORYSTATUSEX memStat;
+    memStat.dwLength = sizeof(memStat);
+    if (GlobalMemoryStatusEx(&memStat)) {
+        g_info.ramTotal = memStat.ullTotalPhys;
+        g_info.ramAvail = memStat.ullAvailPhys;
+    }
+    PROCESS_MEMORY_COUNTERS pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+        g_info.ramSelf = (unsigned long long)pmc.WorkingSetSize;
+#else
     g_info.ramTotal = procKb("/proc/meminfo", "MemTotal:");
     g_info.ramAvail = procKb("/proc/meminfo", "MemAvailable:");
     g_info.ramSelf  = procKb("/proc/self/status", "VmRSS:");
+#endif
 
     nvmlTryInit();
     if (!g_nvml.ok) return;
@@ -121,7 +165,7 @@ void pollNow() {
     if (g_nvml.getCount(&n) != 0) return;
     if (n > 4) n = 4;
     g_info.gpuCount = (int)n;
-    unsigned selfPid = (unsigned)getpid();
+    unsigned selfPid = (unsigned)platPid();
     for (unsigned i = 0; i < n; ++i) {
         HwGpu& g = g_info.gpu[i];
         nvmlDevice_t dev = nullptr;

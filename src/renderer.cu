@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <chrono>
+#include "platform/gl.h"    // the GL types the CUDA interop header needs
 #include <cuda_gl_interop.h>
 
 // ------------------------------------------------------------------ device
