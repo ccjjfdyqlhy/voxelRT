@@ -496,6 +496,41 @@ bool finalizeCompactions() {
 
 } // namespace
 
+// Loads the OptiX runtime and fills the function table.
+//
+// The vendored stubs (third_party/optix/include/optix_stubs.h) look for
+// "nvoptix.dll"; the drivers of the last years ship the OptiX 7 runtime as
+// "nvoptix_7.dll" (the old name is only kept as a copy in some installs).
+// On Windows the DLL is therefore loaded here, and the table is filled the
+// same way the stub does it.
+#if defined(VOXELRT_OS_WINDOWS)
+static OptixResult optixInitRuntime() {
+    HMODULE mod = LoadLibraryA("nvoptix_7.dll");
+    if (!mod) mod = LoadLibraryA("nvoptix.dll");
+    if (!mod) {
+        fprintf(stderr, "rt_optix: nvoptix_7.dll not found "
+                        "(the NVIDIA driver has to be installed)\n");
+        return OPTIX_ERROR_LIBRARY_NOT_FOUND;
+    }
+    auto query = (OptixQueryFunctionTable_t*)
+        GetProcAddress(mod, "optixQueryFunctionTable");
+    if (!query) {
+        FreeLibrary(mod);
+        return OPTIX_ERROR_ENTRY_SYMBOL_NOT_FOUND;
+    }
+    const OptixResult res = query(OPTIX_ABI_VERSION, 0, 0, 0,
+                                  &OPTIX_FUNCTION_TABLE_SYMBOL,
+                                  sizeof(OPTIX_FUNCTION_TABLE_SYMBOL));
+    if (res != OPTIX_SUCCESS) {
+        FreeLibrary(mod);
+        return res;
+    }
+    return OPTIX_SUCCESS;
+}
+#else
+static OptixResult optixInitRuntime() { return optixInit(); }
+#endif
+
 // ------------------------------------------------------------------ public
 bool rt_optix_init(int w, int h) {
     if (g_ok) return true;
@@ -504,7 +539,7 @@ bool rt_optix_init(int w, int h) {
     CUDA_CHECK(cudaEventCreateWithFlags(&g_buildReady, cudaEventDisableTiming));
     CUDA_CHECK(cudaMalloc((void**)&d_params,sizeof(RtParams)));
 
-    if (optixInit() != OPTIX_SUCCESS) {
+    if (optixInitRuntime() != OPTIX_SUCCESS) {
         fprintf(stderr, "rt_optix: optixInit failed (driver too old?)\n");
         return false;
     }
