@@ -22,7 +22,7 @@
 #include <map>
 #include <tuple>
 #include <algorithm>
-#include <dirent.h>
+#include <filesystem>
 
 namespace {
 
@@ -255,16 +255,23 @@ int main(int argc, char** argv) {
     }
     std::string dir = argv[1];
     // load every set file
-    DIR* d = opendir(dir.c_str());
-    if (!d) { std::fprintf(stderr, "cannot open %s\n", dir.c_str()); return 2; }
+    //
+    // std::filesystem instead of dirent: this tool is compiled with MSVC on
+    // Windows as well, and dirent.h does not exist there.
+    std::error_code ec;
+    std::filesystem::path dirPath(dir);
+    if (!std::filesystem::is_directory(dirPath, ec)) {
+        std::fprintf(stderr, "cannot open %s\n", dir.c_str());
+        return 2;
+    }
     std::vector<std::tuple<int64_t,int64_t,int64_t>> sets;
-    while (dirent* e = readdir(d)) {
+    for (const auto& entry : std::filesystem::directory_iterator(dirPath, ec)) {
         long long sx, sy, sz; char suffix;
-        if (std::sscanf(e->d_name, "set_%lld_%lld_%lld.bin%c", &sx, &sy, &sz, &suffix) != 3)
+        if (std::sscanf(entry.path().filename().string().c_str(),
+                        "set_%lld_%lld_%lld.bin%c", &sx, &sy, &sz, &suffix) != 3)
             continue;
         sets.push_back({sx, sy, sz});
     }
-    closedir(d);
     for (auto& k : sets) {
         char path[512];
         std::snprintf(path, sizeof(path), "%s/set_%lld_%lld_%lld.bin", dir.c_str(),

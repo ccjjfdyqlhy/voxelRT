@@ -105,7 +105,7 @@ What landed:
 * The CUDA runtime DLL is copied next to the executables, otherwise the
   loader does not find `cudart64_*.dll` and the programs do not start.
 
-### M1.5 - the platform layer (window, GL, input) (done, needs a Windows box)
+### M1.5 - the platform layer (window, GL, input) (done, verified on Windows)
 
 The X11 code moved out of `src/main.cpp` into the platform layer, so the
 game loop talks to one interface on both platforms:
@@ -119,12 +119,11 @@ game loop talks to one interface on both platforms:
                                    through wglGetProcAddress)
 
 The key ids keep the X11 keysym values, so `config.cfg` needs no migration.
-The Win32 backend is not verified on real hardware yet - it was written
-against the Win32 documentation and compiles cleanly for the Windows target,
-but it has never run.
+The Win32 backend now runs on real hardware: the window opens, the game
+renders into it and the HUD, the minimap and the hotbar all come up. What
+the first run on a Windows box showed is in M3 below.
 
-### M2 - window, input, GL (playable) - the platform layer is in, the
-### Win32 backend still has to be run on a real machine
+### M2 - window, input, GL (playable) - done on a real Windows machine
 
 * `platform/window.h` + Win32/WGL backend:
   * register window class, `WS_OVERLAPPEDWINDOW`, OpenGL pixel format,
@@ -141,13 +140,52 @@ but it has never run.
 * Replace `XKeysymToString` and XK constants in UI/console/map/config.
 * Port the screenshot path (`glReadPixels` + file writing is portable).
 
-### M3 - OptiX/CUDA verification
+### M2.5 - the v2sl save library on Windows (done)
+
+`python3 -m v2sl.selftest` runs on Windows. Two things were needed:
+
+* `verify_format.cpp` used `dirent.h`, which MSVC does not have. It now
+  walks the scene directory with `std::filesystem`, the same way
+  `src/savegame.cpp` does.
+* The self-test copies a scene into a temp directory and deletes it again.
+  On Windows an open file cannot be deleted, so the `Scene` has to release
+  its set-file handles first - that is what `Scene.close()` is for.
+  `reload()` closes them too, because the game replaces the set files.
+
+The save format itself is platform independent. A save written by the
+Windows build reads back identically under the Linux Python reader and the
+Linux C++ verifier (thousands of voxels compared, no mismatch), and an
+edit appended on Linux is seen by the game's own reader on Windows.
+
+### M3 - OptiX/CUDA verification (the DDA path is verified)
 
 * Build the OptiX PTX with nvcc on Windows; confirm `optix_stubs.h` loads
   `nvoptix_7.dll` from the driver (no link-time dependency).
 * Validate DDA/OptiX backends, GPU split mode, interop (`cudaGraphicsGLRegisterBuffer`)
   with WGL.
 * Re-tune `-march`/`/arch` and CUDA arch list; add `86`/`89` as needed.
+
+What a real Windows box showed (MSVC 14.44, CUDA 13.0, RTX 5070 Laptop):
+
+* The whole tree builds: `voxelrt`, `voxelshot` and every test binary.
+* The game starts and renders. The startup log reports
+  `renderer: backend CUDA DDA, 1 GPU(s)`,
+  `display: GL renderer NVIDIA GeForce RTX 5070 Laptop GPU/PCIe/SSE2` and
+  `display: CUDA/GL interop enabled` - so the WGL context and the CUDA/GL
+  interop both work on the Win32 backend.
+* No link-time dependency on the driver: neither `voxelrt.exe` nor
+  `voxelshot.exe` imports `nvoptix_7.dll` or `cudart`; both are resolved
+  at run time. `rt_optix_kernels.ptx` is built by the `voxelrt_optix_ptx`
+  target and lands next to the executables.
+* The CUDA arch list was `89` for this machine. The RTX 5070 is `sm_120`,
+  so the shipped `89` runs the kernels through the PTX JIT - it works, but
+  the native arch should be added for release builds.
+
+Still to verify on real hardware:
+
+* The OptiX backend itself (the DDA path is the one that ran).
+* Fullscreen (F11) on the real monitor, and the multi-monitor behaviour.
+* Pointer capture while an overlay is open.
 
 ### M4 - polish / packaging
 
@@ -214,7 +252,8 @@ report "driver too old" on every current driver.
 * **Tests**: `rt3_*_test.cpp` use `fork`/`waitpid`; they are skipped on
   Windows until ported (the CMake guards them). The headless
   render/water/entity tests run there.
-* **The Win32 window backend is unverified**: no Windows machine was
-  available when it was written. It was checked with a cross compiler
-  (`zig c++ -target x86_64-windows-gnu`), which caught the API mistakes,
-  but it has to be run on the real thing.
+* **The Win32 window backend has run on real hardware**: it was written
+  against a cross compiler (`zig c++ -target x86_64-windows-gnu`), which
+  caught the API mistakes, and it has since been built with MSVC and run on
+  a Windows box (see M3). The parts that still need a real monitor are the
+  fullscreen switch and the pointer capture with an overlay open.

@@ -38,10 +38,12 @@ def check(name, ok, detail=""):
 
 
 def build_verifier(workdir):
-    src = os.path.join(HERE, "verify_format.cpp")
+    src = os.path.abspath(os.path.join(HERE, "verify_format.cpp"))
     exe = os.path.join(workdir, "verify_format")
     cmds = [[c, "-O2", "-std=c++17", "-o", exe, src] for c in ("g++", "clang++")]
-    # MSVC: needs a dev shell (vcvars) on PATH; cl writes its .obj to cwd
+    # MSVC: needs a dev shell (vcvars) on PATH; cl writes its .obj to cwd.
+    # The source path has to be absolute: cl resolves it against the cwd,
+    # which is the temp workdir, not the source root.
     cmds.append(["cl", "/nologo", "/O2", "/std:c++17", "/EHsc",
                  "/Fo" + workdir + os.sep, "/Fe" + exe + ".exe", src])
     for cmd in cmds:
