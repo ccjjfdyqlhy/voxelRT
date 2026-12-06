@@ -115,6 +115,26 @@ class Scene:
         self._water_sources = None
         self.reload()
 
+    # -- lifetime ------------------------------------------------------
+    def close(self):
+        # Release the open set-file handles.
+        #
+        # The set files are kept open for the lifetime of the scene, because
+        # a scene can hold tens of thousands of chunks and re-opening per
+        # chunk dominates the runtime.  On Windows an open file cannot be
+        # deleted, so a caller that wants to remove the scene directory (a
+        # temp copy in the self-test, for example) has to close it first.
+        for setf in self._sets.values():
+            setf.close()
+        self._sets = {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False
+
     # -- paths ---------------------------------------------------------
     def path(self, name):
         return os.path.join(self.dir, name)
@@ -137,7 +157,7 @@ class Scene:
     # -- loading -------------------------------------------------------
     def reload(self):
         # Re-read everything from disk (the game may have saved meanwhile).
-        self._sets = {}
+        self.close()          # the old set files are replaced, drop the handles
         self._chunks = {}
         self._set_coords = None
         self._chunk_coords = None

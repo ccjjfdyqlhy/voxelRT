@@ -447,6 +447,10 @@ It compares thousands of random large and small voxels between the two
 implementations, round-trips the codecs, and verifies that an edit written
 by this tool is visible to the game's own reader.
 
+The C++ side is built with whatever compiler is found: `g++`, `clang++` or
+MSVC's `cl` (which needs a developer shell on `PATH`). `verify_format.cpp`
+uses `std::filesystem`, so it builds on Linux and Windows alike.
+
 ---
 
 ## Files
