@@ -5,9 +5,8 @@
 #include "slideshow.h"
 #include "hwinfo.h"
 #include "third_party_notices.h" // generated from THIRD_PARTY_NOTICES.md
-#include <GL/gl.h>
-#include <X11/Xlib.h>
-#include <X11/keysym.h>
+#include "platform/gl.h"
+#include "platform/keycodes.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1125,8 +1124,10 @@ void optScrollbarDraw() {
     rect(x, ty, 6.f, th, 0.62f, 0.68f, 0.78f, 0.95f);
 }
 
-void keyName(int ks, char* out, int outSize) {
-    const char* s = XKeysymToString((KeySym)ks);
+// The label of a bound key. The names come from the neutral key table
+// (the X11 ones), so they read the same as before the port.
+void keyLabel(int ks, char* out, int outSize) {
+    const char* s = keyName((KeyId)ks);
     if (!s) s = "?";
     int i = 0;
     for (; s[i] && i < outSize - 1; ++i) out[i] = s[i]; // keep case now
@@ -1224,7 +1225,7 @@ void uiOptionsDraw() {
             setCol(0.9f, 0.9f, 0.92f, 1.f);
             drawText((float)rx, ry + (rh - LP_EM) * 0.5f, 1.0f, actionName(i));
             if (g_bindWait == i) snprintf(btnLabel, sizeof(btnLabel), "...");
-            else keyName(g_cfg.bind[i], btnLabel, sizeof(btnLabel));
+            else keyLabel(g_cfg.bind[i], btnLabel, sizeof(btnLabel));
             float bx = rx + rw - KB_BTN_W;
             float by = ry + (rh - KB_BTN_H) * 0.5f;
             const bool hover = inRect(g_mx, g_my, (int)bx, (int)by, KB_BTN_W, KB_BTN_H);
@@ -1382,7 +1383,7 @@ bool uiOptionsWaitingForKey() { return g_bindWait >= 0; }
 
 void uiOptionsBindKeySym(int ks) {
 if (g_bindWait < 0) return;
-if (ks != XK_Escape) {
+if (ks != KEY_ESCAPE) {
     g_cfg.bind[g_bindWait] = ks;
     config_save();               // dynamic save on change
 }

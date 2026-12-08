@@ -7,11 +7,10 @@
 #include <string>
 #include <cstring>
 #include <ctime>
-#include <dirent.h>
-#include <unistd.h>
 #include <unordered_map>
 #include <vector>
-#include <sys/stat.h>
+
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -70,8 +69,10 @@ void sceneDirPath(char* out, size_t n, const char* name) {
 }
 
 long fileSize(const char* path) {
-    struct stat st;
-    return stat(path, &st) == 0 ? (long)st.st_size : -1L;
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    if (ec) return -1L;
+    return (long)size;
 }
 
 inline int64_t floorDivS(int64_t v, int64_t d) {
@@ -289,8 +290,8 @@ bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
     fwrite(proxies, 1, 512, f);
     bool complete=ferror(f)==0 && fflush(f)==0;
     if(fclose(f)!=0)complete=false;
-    if(complete)complete=rename(temporary,path)==0;
-    if(!complete)unlink(temporary);
+    if(complete){ std::error_code ec; fs::rename(temporary, path, ec); complete = !ec; }
+    if(!complete){ std::error_code ec; fs::remove(temporary, ec); }
     return complete;
 }
 
@@ -313,8 +314,8 @@ bool truncateJournal() {
     if(!f)return false;
     bool complete=fwrite(&JRN_MAGIC,4,1,f)==1 && fflush(f)==0;
     if(fclose(f)!=0)complete=false;
-    if(complete)complete=rename(temporary,path)==0;
-    if(!complete)unlink(temporary);
+    if(complete){ std::error_code ec; fs::rename(temporary, path, ec); complete = !ec; }
+    if(!complete){ std::error_code ec; fs::remove(temporary, ec); }
     return complete;
 }
 
@@ -420,8 +421,8 @@ size_t save_journal_step(World& w, JournalReader& r, size_t maxRecords,
 void save_set_scene(const char* name) {
     snprintf(g_sceneName, sizeof(g_sceneName), "%s", name ? name : "");
     sceneDirPath(g_sceneDir, sizeof(g_sceneDir), g_sceneName);
-    mkdir(SAVE_ROOT, 0755);
-    mkdir(g_sceneDir, 0755);
+    { std::error_code ec; fs::create_directory(SAVE_ROOT, ec); }
+    { std::error_code ec; fs::create_directory(g_sceneDir, ec); }
     g_journal.clear();
     // refresh lastOpened in the meta
     SceneMeta m;
@@ -453,16 +454,17 @@ bool save_scene_exists(const char* name) {
 
 bool save_scene_list(std::vector<SceneMeta>& out) {
     out.clear();
-    DIR* d = opendir(SAVE_ROOT);
-    if (!d) return false;
-    while (dirent* e = readdir(d)) {
-        if (e->d_name[0] == '.') continue;
+    std::error_code ec;
+    fs::directory_iterator it(SAVE_ROOT, ec);
+    if (ec) return false;
+    for (const fs::directory_entry& e : it) {
+        const std::string name = e.path().filename().string();
+        if (name.empty() || name[0] == '.') continue;
         char dir[320];
-        sceneDirPath(dir, sizeof(dir), e->d_name);
+        sceneDirPath(dir, sizeof(dir), name.c_str());
         SceneMeta m;
         if (readMetaFile(dir, m)) out.push_back(m);
     }
-    closedir(d);
     std::sort(out.begin(), out.end(), [](const SceneMeta& a, const SceneMeta& b) {
         return a.lastOpened > b.lastOpened;
     });
@@ -473,8 +475,8 @@ bool save_scene_create(const char* name) {
     if (!save_scene_name_valid(name) || save_scene_exists(name)) return false;
     char dir[320];
     sceneDirPath(dir, sizeof(dir), name);
-    mkdir(SAVE_ROOT, 0755);
-    if (mkdir(dir, 0755) != 0) return false;
+    { std::error_code ec; fs::create_directory(SAVE_ROOT, ec); }
+    { std::error_code ec; if (!fs::create_directory(dir, ec)) return false; }
     SceneMeta m;
     snprintf(m.name, sizeof(m.name), "%s", name);
     m.created = m.lastOpened = (int64_t)time(nullptr);
@@ -485,15 +487,18 @@ bool save_scene_create(const char* name) {
 bool save_scene_delete(const char* name) {
     char dir[320];
     sceneDirPath(dir, sizeof(dir), name);
-    DIR* d = opendir(dir);
-    if (!d) return false;
-    while (dirent* e = readdir(d)) {
-        if (e->d_name[0] == '.') continue;
-        const std::string path = std::string(dir) + "/" + e->d_name;
-        remove(path.c_str());
+    std::error_code ec;
+    fs::directory_iterator it(dir, ec);
+    if (ec) return false;
+    for (const fs::directory_entry& e : it) {
+        const std::string entry = e.path().filename().string();
+        if (entry.empty() || entry[0] == '.') continue;
+        std::error_code rmEc;
+        fs::remove(e.path(), rmEc);
     }
-    closedir(d);
-    return rmdir(dir) == 0;
+    std::error_code rmEc;
+    fs::remove(dir, rmEc);
+    return !rmEc;
 }
 
 bool save_scene_rename(const char* oldName, const char* newName) {
@@ -503,7 +508,7 @@ bool save_scene_rename(const char* oldName, const char* newName) {
     sceneDirPath(newDir, sizeof(newDir), newName);
     SceneMeta m;
     if (!readMetaFile(oldDir, m)) return false;
-    if (rename(oldDir, newDir) != 0) return false;
+    { std::error_code ec; fs::rename(oldDir, newDir, ec); if (ec) return false; }
     snprintf(m.name, sizeof(m.name), "%s", newName);
     return writeMetaFile(newDir, m);
 }
@@ -523,7 +528,7 @@ bool save_last_scene(char* out, size_t n) {
 }
 
 void save_set_last_scene(const char* name) {
-    mkdir(SAVE_ROOT, 0755);
+    { std::error_code ec; fs::create_directory(SAVE_ROOT, ec); }
     char path[320];
     snprintf(path, sizeof(path), "%s/last.txt", SAVE_ROOT);
     FILE* f = fopen(path, "w");
@@ -668,16 +673,18 @@ std::string save_scene_directory(){return std::filesystem::absolute(g_sceneDir).
 // chunk: every visited chunk keeps the material its far LOD would show.
 void save_read_far_lod(FarBand& band,const std::string& directory) {
     if(band.size<=0||band.rows<=0)return;
-    DIR* dir=opendir(directory.c_str());if(!dir)return;
+    std::error_code dirEc;
+    fs::directory_iterator dirIt(directory, dirEc); if(dirEc)return;
     const int64_t cc=std::max<int64_t>(1,band.cellBlocks/CHUNK);
     const int64_t x1=band.ox+(int64_t)band.size*cc;
     // the Y axis is a slab: the kept rows start at row0
     const int64_t y0=band.oy+(int64_t)band.row0*cc;
     const int64_t y1=band.oy+(int64_t)(band.row0+band.rows)*cc;
     const int64_t z1=band.oz+(int64_t)band.size*cc;
-    while(dirent* entry=readdir(dir)) {
+    for(const fs::directory_entry& entry : dirIt) {
+        const std::string entryName = entry.path().filename().string();
         long long sx,sy,sz;char suffix;
-        if(sscanf(entry->d_name,"set_%lld_%lld_%lld.bin%c",&sx,&sy,&sz,&suffix)!=3)continue;
+        if(sscanf(entryName.c_str(),"set_%lld_%lld_%lld.bin%c",&sx,&sy,&sz,&suffix)!=3)continue;
         if(sx*SET_CHUNKS>=x1||(sx+1)*SET_CHUNKS<=band.ox ||
            sy*SET_CHUNKS>=y1||(sy+1)*SET_CHUNKS<=y0 ||
            sz*SET_CHUNKS>=z1||(sz+1)*SET_CHUNKS<=band.oz)continue;
@@ -697,5 +704,4 @@ void save_read_far_lod(FarBand& band,const std::string& directory) {
             if(best){band.minY=std::min(band.minY,row);band.maxY=std::max(band.maxY,row);}
         }
     }
-    closedir(dir);
 }

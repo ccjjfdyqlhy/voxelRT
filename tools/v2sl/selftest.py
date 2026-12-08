@@ -38,17 +38,23 @@ def check(name, ok, detail=""):
 
 
 def build_verifier(workdir):
-    src = os.path.join(HERE, "verify_format.cpp")
+    src = os.path.abspath(os.path.join(HERE, "verify_format.cpp"))
     exe = os.path.join(workdir, "verify_format")
-    for compiler in ("g++", "clang++"):
+    cmds = [[c, "-O2", "-std=c++17", "-o", exe, src] for c in ("g++", "clang++")]
+    # MSVC: needs a dev shell (vcvars) on PATH; cl writes its .obj to cwd.
+    # The source path has to be absolute: cl resolves it against the cwd,
+    # which is the temp workdir, not the source root.
+    cmds.append(["cl", "/nologo", "/O2", "/std:c++17", "/EHsc",
+                 "/Fo" + workdir + os.sep, "/Fe" + exe + ".exe", src])
+    for cmd in cmds:
         try:
-            res = subprocess.run([compiler, "-O2", "-std=c++17", "-o", exe, src],
-                                 capture_output=True, text=True)
+            res = subprocess.run(cmd, capture_output=True, text=True, cwd=workdir,
+                                 encoding="utf-8", errors="replace")
         except OSError:
             continue
         if res.returncode == 0:
-            return exe
-        print(res.stderr)
+            return exe + ".exe" if cmd[0] == "cl" else exe
+        print(res.stderr or res.stdout)
     return None
 
 
@@ -110,6 +116,31 @@ def test_codec_roundtrip():
     check("codec: journal with and without magic header",
           len(raw[0]) == 1 and len(withmagic[0]) == 1
           and raw[0][0].mat == 5 and withmagic[0][0].mat == 5)
+
+
+_open_scenes = []
+
+
+def _scene(copy):
+    s = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+    _open_scenes.append(s)
+    return s
+
+
+import contextlib
+
+
+@contextlib.contextmanager
+def _scene_copy(root, scene_name):
+    # copy the scene to a temp dir; close every reader before it is removed
+    with tempfile.TemporaryDirectory() as tmp:
+        copy = os.path.join(tmp, "scene")
+        shutil.copytree(os.path.join(root, scene_name), copy)
+        try:
+            yield copy
+        finally:
+            while _open_scenes:
+                _open_scenes.pop().close()
 
 
 def test_state_roundtrip():
@@ -223,18 +254,18 @@ def test_edit_roundtrip(root, scene_name, exe):
         # never played (only meta.bin) gives it nothing to work with
         print("[SKIP] edit round-trip (scene %r has no stored chunks)" % scene_name)
         return
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, "scene")
-        shutil.copytree(os.path.join(root, scene_name), copy)
-        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+    with _scene_copy(root, scene_name) as copy:
+        scene = _scene(copy)
 
-        target = (7, 7, 7)
-        chunk = vs.chunk_of_large(*target)
-        saved = chunk in set(map(tuple, scene.saved_chunk_coords()))
+        # the C++ verifier only answers for chunks stored in a set file (the
+        # game would terrain-generate the rest), so edit inside a stored one
+        cx, cy, cz = sorted(map(tuple, scene.saved_chunk_coords()))[0]
+        bx, by, bz = cx * C.CHUNK, cy * C.CHUNK, cz * C.CHUNK
+        target = (bx + 7, by + 7, bz + 7)
         records, applied, skipped = scene.plan_set_large(target[0], target[1], target[2],
                                                          C.MAT_LIGHT)
         scene.append_records(records, force=True)
-        reloaded = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        reloaded = _scene(copy)
         mine = reloaded.voxel_large(*target)
         check("edit: large block written and read back",
               mine["material"] == C.MAT_LIGHT and mine["source"] == "journal",
@@ -245,10 +276,14 @@ def test_edit_roundtrip(root, scene_name, exe):
               cpp == C.MAT_LIGHT, "cpp=%s expected %s" % (cpp, C.MAT_LIGHT))
 
         # a small voxel edit
-        small_target = (56, 8, 56)
+        # a small voxel needs an empty (or subdivided) cell: clear one first
+        cell = (bx + 6, by + 7, bz + 7)
+        records, applied, skipped = scene.plan_set_large(*cell, C.MAT_EMPTY)
+        scene.append_records(records, force=True)
+        small_target = (cell[0] * C.SUB_SCALE, cell[1] * C.SUB_SCALE, cell[2] * C.SUB_SCALE)
         records, applied, skipped = scene.plan_set_small(*small_target, C.MAT_GOLD)
         scene.append_records(records, force=True)
-        reloaded = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        reloaded = _scene(copy)
         mine = reloaded.voxel_small(*small_target)
         cpp = query_cpp(exe, copy, "small", [small_target]).get(small_target)
         check("edit: small voxel written and read back",
@@ -262,10 +297,8 @@ def test_edit_roundtrip(root, scene_name, exe):
 def test_bake(root, scene_name, exe):
     # Compacting the journal into the set files must not change what the
     # game sees: the merged view has to stay identical.
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, "scene")
-        shutil.copytree(os.path.join(root, scene_name), copy)
-        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+    with _scene_copy(root, scene_name) as copy:
+        scene = _scene(copy)
 
         random.seed(777)
         chunks = scene.saved_chunk_coords()
@@ -283,7 +316,7 @@ def test_bake(root, scene_name, exe):
         journal_before = len(scene._records)
 
         scene.bake()
-        after_scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        after_scene = _scene(copy)
         after = {c: after_scene.voxel_large(*c)["material"] for c in sample}
         changed = [c for c in sample if before[c] != after[c]]
         check("bake: the merged view is unchanged by compaction", not changed,
@@ -311,10 +344,8 @@ def test_transform(root, scene_name):
     from v2sl import edit
     from v2sl import constants as C
 
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, "scene")
-        shutil.copytree(os.path.join(root, scene_name), copy)
-        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+    with _scene_copy(root, scene_name) as copy:
+        scene = _scene(copy)
 
         def put(x, y, z, m):
             recs, _, _ = scene.plan_set_large(x, y, z, m)
@@ -436,10 +467,8 @@ def test_measure(root, scene_name):
 def test_safety(root, scene_name):
     # A corrupt journal tail would make the game stop replaying before our
     # appended records, so appending must be refused.
-    with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, "scene")
-        shutil.copytree(os.path.join(root, scene_name), copy)
-        scene = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+    with _scene_copy(root, scene_name) as copy:
+        scene = _scene(copy)
         ok = True
         if os.path.exists(scene.journal_path):
             with open(scene.journal_path, "ab") as f:
@@ -458,7 +487,7 @@ def test_safety(root, scene_name):
         check("safety: a corrupt journal tail is detected and blocks edits", ok)
 
         # and a healthy journal must allow an edit
-        scene2 = vs.Scene(os.path.dirname(copy), os.path.basename(copy))
+        scene2 = _scene(copy)
         try:
             result = scene2.append_records(
                 [codec.encode_record(C.REC_LARGE, x=3, y=3, z=3, mat=C.MAT_GOLD)],
@@ -497,7 +526,7 @@ def main():
         if not args.no_cpp:
             exe = build_verifier(workdir)
         if exe is None:
-            print("[SKIP] C++ cross-check (no compiler)")
+            print("[SKIP] C++ cross-check (no compiler found, or the verifier did not build; see output above)")
 
         test_merged_view(root, name, exe)
         test_edit_roundtrip(root, name, exe)

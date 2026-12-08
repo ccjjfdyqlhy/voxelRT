@@ -3,7 +3,7 @@
 #include "savegame.h"
 #include "materials.h"   // matIconColor (drawIcon)
 #include "textures.h"    // texture materials (drawIcon)
-#include <GL/gl.h>
+#include "platform/gl.h"
 #include <chrono>
 #include <cmath>
 #include <cstdio>

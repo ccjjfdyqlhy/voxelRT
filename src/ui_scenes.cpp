@@ -1,7 +1,7 @@
 #include "ui.h"
 #include "ui_engine.h"
 #include "savegame.h"
-#include <X11/keysym.h>
+#include "platform/keycodes.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -210,15 +210,15 @@ void uiScenesRefresh() { refreshScenes(); }
 
 bool uiScenesTextKey(int keysym, const char* text) {
 if (g_screen != SCR_SCENES || g_editField == 0) return false;
-if (keysym == XK_Escape) { g_editField = 0; g_renameIdx = -1; return true; }
-if (keysym == XK_Return || keysym == XK_KP_Enter) {
+if (keysym == KEY_ESCAPE) { g_editField = 0; g_renameIdx = -1; return true; }
+if (keysym == KEY_RETURN || keysym == KEY_KP_ENTER) {
     confirmTextField();
     return true;
 }
 char* buf = (g_editField == 1) ? g_newName : g_renameBuf;
 size_t cap = 40;
 size_t len = strlen(buf);
-if (keysym == XK_BackSpace) {
+if (keysym == KEY_BACKSPACE) {
     if (len > 0) buf[len - 1] = 0;
     return true;
 }
