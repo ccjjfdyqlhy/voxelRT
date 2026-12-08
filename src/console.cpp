@@ -7,8 +7,8 @@
 #include "ui_engine.h"        // g_winW/g_winH, g_uiTick/g_dt, rect/drawText/setCol
 #include "renderer.h"         // CHUNK / SET_CHUNKS (the `pos` output)
 
-#include <X11/keysym.h>
-#include <GL/gl.h>
+#include "platform/keycodes.h"
+#include "platform/gl.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -425,10 +425,10 @@ void consoleWheel(int dir) {
 bool consoleTextKey(int keysym, const char* text) {
     if (!g_open) return false;
     switch (keysym) {
-        case XK_Escape:
+        case KEY_ESCAPE:
             consoleSetOpen(false);
             return true;
-        case XK_Return: case XK_KP_Enter: {
+        case KEY_RETURN: case KEY_KP_ENTER: {
             char line[IN_CAP + 1];
             memcpy(line, g_in, (size_t)g_len + 1);
             historyPush(line);
@@ -438,40 +438,40 @@ bool consoleTextKey(int keysym, const char* text) {
             if (line[0]) execute(line);
             return true;
         }
-        case XK_BackSpace:
+        case KEY_BACKSPACE:
             if (g_caret > 0) {
                 memmove(g_in + g_caret - 1, g_in + g_caret, (size_t)(g_len - g_caret) + 1);
                 --g_len; --g_caret;
             }
             return true;
-        case XK_Delete:
+        case KEY_DELETE:
             if (g_caret < g_len) {
                 memmove(g_in + g_caret, g_in + g_caret + 1, (size_t)(g_len - g_caret - 1) + 1);
                 --g_len;
             }
             return true;
-        case XK_Left:
+        case KEY_LEFT:
             if (g_caret > 0) --g_caret;
             return true;
-        case XK_Right:
+        case KEY_RIGHT:
             if (g_caret < g_len) ++g_caret;
             return true;
-        case XK_Home:
+        case KEY_HOME:
             g_caret = 0;
             return true;
-        case XK_End:
+        case KEY_END:
             g_caret = g_len;
             return true;
-        case XK_Tab:
+        case KEY_TAB:
             tabComplete();
             return true;
-        case XK_Page_Up:
+        case KEY_PAGE_UP:
             consoleWheel(6);
             return true;
-        case XK_Page_Down:
+        case KEY_PAGE_DOWN:
             consoleWheel(-6);
             return true;
-        case XK_Up: {
+        case KEY_UP: {
             if (g_histCount == 0) return true;
             if (g_histView < 0) {           // stash the draft
                 memcpy(g_draft, g_in, (size_t)g_len + 1);
@@ -485,7 +485,7 @@ bool consoleTextKey(int keysym, const char* text) {
             }
             return true;
         }
-        case XK_Down: {
+        case KEY_DOWN: {
             if (g_histView < 0) return true;
             ++g_histView;
             if (g_histView >= g_histCount) {    // back to the draft

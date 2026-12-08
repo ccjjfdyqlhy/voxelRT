@@ -7,8 +7,8 @@
 #include "materials.h"       // matIconColor
 #include "ui_engine.h"       // rect/drawText/setCol, g_winW/g_winH
 
-#include <X11/keysym.h>
-#include <GL/gl.h>
+#include "platform/keycodes.h"
+#include "platform/gl.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -529,19 +529,19 @@ void mapTick(World& w, double absX, double absY, double absZ, float yaw, float d
 
 void mapKey(int keysym) {
     switch (keysym) {
-        case XK_Escape:
-        case XK_Return: case XK_KP_Enter:
+        case KEY_ESCAPE:
+        case KEY_RETURN: case KEY_KP_ENTER:
             mapSetFullscreen(false);
             return;
-        case XK_r: case XK_R:
+        case KEY_r: case KEY_R:
             g_fullCx = g_pX;
             g_fullCz = g_pZ;
             fullRefresh();
             return;
-        case XK_plus: case XK_equal: case XK_KP_Add:
+        case KEY_PLUS: case KEY_EQUAL: case KEY_KP_ADD:
             if (g_fullBppIdx > 0) { --g_fullBppIdx; fullRefresh(); }
             return;
-        case XK_minus: case XK_underscore: case XK_KP_Subtract:
+        case KEY_MINUS: case KEY_UNDERSCORE: case KEY_KP_SUBTRACT:
             if (g_fullBppIdx < FULL_BPP_N - 1) { ++g_fullBppIdx; fullRefresh(); }
             return;
         default: break;
@@ -550,10 +550,10 @@ void mapKey(int keysym) {
     const double step = FULL_PX * fullBpp() * 0.25;
     double dx = 0, dz = 0;
     switch (keysym) {
-        case XK_w: case XK_W: case XK_Up:    dz = -step; break;
-        case XK_s: case XK_S: case XK_Down:  dz = +step; break;
-        case XK_a: case XK_A: case XK_Left:  dx = -step; break;
-        case XK_d: case XK_D: case XK_Right: dx = +step; break;
+        case KEY_w: case KEY_W: case KEY_UP:    dz = -step; break;
+        case KEY_s: case KEY_S: case KEY_DOWN:  dz = +step; break;
+        case KEY_a: case KEY_A: case KEY_LEFT:  dx = -step; break;
+        case KEY_d: case KEY_D: case KEY_RIGHT: dx = +step; break;
         default: return;
     }
     g_fullCx += dx;

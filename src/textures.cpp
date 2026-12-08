@@ -5,7 +5,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
-#include <dirent.h>
+#include <filesystem>
 
 namespace {
 
@@ -88,18 +88,17 @@ bool readPpm(const std::string& path, VoxelTexture& out) {
 void tex_load_all() {
     g_tex.clear();
     std::vector<std::string> names;
-    DIR* d = opendir("textures");
-    if (!d) return;
-    struct dirent* e;
-    while ((e = readdir(d)) != nullptr) {
-        const char* n = e->d_name;
-        size_t len = strlen(n);
+    std::error_code ec;
+    std::filesystem::directory_iterator it("textures", ec);
+    if (ec) return;
+    for (const std::filesystem::directory_entry& e : it) {
+        const std::string n = e.path().filename().string();
+        size_t len = n.size();
         if (len < 5) continue;
-        const char* ext = n + len - 4;
+        const char* ext = n.c_str() + len - 4;
         if (!platCaseInsensitiveEqual(ext, ".ppm")) continue;
         names.emplace_back(n);
     }
-    closedir(d);
     std::sort(names.begin(), names.end());
 
     for (const std::string& fn : names) {

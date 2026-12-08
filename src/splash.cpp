@@ -6,7 +6,7 @@
 // tracer exist. The logo is baked into the binary - see studio_logo.h.
 #include "splash.h"
 #include "studio_logo.h"
-#include <GL/gl.h>
+#include "platform/gl.h"
 #include <cmath>
 #include <cstdint>
 #include <vector>
