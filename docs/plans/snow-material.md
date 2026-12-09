@@ -798,7 +798,7 @@ journal 增长 < 10 KB / 1000 步。
      `materials.cfg` 里的用户材质能占用扩展区的 id，将来内建材质上线就撞车
      （注意方向：改完 `MAT_TEX_MAX = 219` 之后 220..229 **不再**被当成纹理区，
      是"放行"而不是"拒掉"，所以要**显式**加一段保留判定）；
-     顺带把 `applySection()` 的报错文案（`materials.cpp:311`）从
+     顺带把 `applySection()` 的报错文案（`materials.cpp:312`）从
      "textures 16..%d" 改成同时提到内建扩展区；
    * `ui_game.cpp:152` 的 `catTabOf()` 要给 220..229 一个归属（现在它们会落到
      `CT_BLOCKS`）；`ui_game.cpp:55` 的过滤按 lead 的决定**删掉**；
