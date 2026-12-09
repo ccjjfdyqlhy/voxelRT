@@ -154,7 +154,20 @@ add_custom_command(
         ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu -o ${OPTIX_PTX}
-    DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu ${CMAKE_SOURCE_DIR}/src/render_device.cuh ${CMAKE_SOURCE_DIR}/src/renderer.h
+    # The PTX embeds sizeof(RtParams) (and the CamParams layout inside it),
+    # so ANY header that changes those layouts has to rebuild it: a stale PTX
+    # launches with a launch-parameter size the device does not expect and
+    # OptiX fails with 7001 (Invalid value). rt_api.h defines RtParams,
+    # core_types.h defines the float3/vector types it embeds, atmo.h and
+    # water.h define the parameter structs CamParams carries.
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu
+            ${CMAKE_SOURCE_DIR}/src/render_device.cuh
+            ${CMAKE_SOURCE_DIR}/src/renderer.h
+            ${CMAKE_SOURCE_DIR}/src/rt_api.h
+            ${CMAKE_SOURCE_DIR}/src/core_types.h
+            ${CMAKE_SOURCE_DIR}/src/atmo.h
+            ${CMAKE_SOURCE_DIR}/src/water.h
+            ${CMAKE_SOURCE_DIR}/src/backend.h
     COMMENT "Compiling OptiX device kernels to PTX"
     VERBATIM)
 add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
@@ -440,6 +453,7 @@ target_link_libraries(voxelbench PRIVATE voxel_core)
 target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelbench voxelrt_optix_ptx)
+
 target_compile_options(voxelbench PRIVATE
     ${VOXELRT_CXX_O3}
     ${VOXELRT_CUDA_OPT})
@@ -457,7 +471,15 @@ add_custom_command(
         ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu -o ${RT3_PTX}
+    # Same rule as the OptiX kernels: the PTX embeds the parameter layout,
+    # so every header that defines it has to be a dependency.
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu
+            ${CMAKE_SOURCE_DIR}/src/rt_api.h
+            ${CMAKE_SOURCE_DIR}/src/core_types.h
+            ${CMAKE_SOURCE_DIR}/src/atmo.h
+            ${CMAKE_SOURCE_DIR}/src/water.h
+            ${CMAKE_SOURCE_DIR}/src/renderer.h
+            ${CMAKE_SOURCE_DIR}/src/backend.h
     COMMENT "Compiling RT3 spike kernels to PTX"
     VERBATIM)
 add_custom_target(rt3_optix_ptx ALL DEPENDS ${RT3_PTX})
