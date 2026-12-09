@@ -45,32 +45,41 @@
 返回标量；`MAT_SNOW` 目前 `friction = 0.45`、`drag = 0.30`。
 `MAT_NAT_BASE + 8`（Ice，254）是"最滑"的那个（`friction = 0.04`）。
 
-材质 id 空间（`core_types.h:109-113`）：
+材质 id 空间（`core_types.h:109-113`，**已按 lead 的决定更新，见 §5 风险 7**）：
 
 ```
-1..14   内建（Quartz..Water），永不移动
-15      空着（MAT_COUNT = 15 就是"内建共有 15 个 id"的计数）
-16..229 纹理材质（textures/*.ppm 按文件名排序占用，目前 brick=16 checker=17 rainbow=18 stripe=19）
+1..14    内建（Quartz..Water），永不移动
+15       SnowLayer —— 薄雪层（雪）
+16..219  纹理材质（textures/*.ppm 按文件名排序占用；上限 204 张）
+220..229 内建扩展区 v2（共享池：雪 / 洞穴系 / 以后的新自然材质）
 230..238 树系（Wood 230 .. Cactus 238，共 9 个）
-239..245 空段（树系与自然系之间的缝；ui_game.cpp:55 会把它们整段从目录里过滤掉）
-246..255 自然系（Gravel..Permafrost）——  10 个全满
+239      WetSnow —— 湿雪（雪）
+240..245 洞穴系 v1（Calcite..CaveOre，共 6 个）
+246..255 自然系 v1（Gravel..Permafrost）——  10 个全满
 ```
 
-→ **空闲 id 共 8 个：15 与 239..245**（`idReserved()`（`materials.cpp:300`）只拒绝
-纹理区间 16..229，所以 239..245 完全可用；纹理区不能占用，因为纹理由文件名排序
-动态分配，用户多放几张 `.ppm` 就会撞车）。
+**为什么 246..255 扩不了**：存档里材质 id 是**单字节**
+（`savegame.cpp` 的 journal 记录 `jput(mat)`，`mat` 是 `uint8_t`），
+**255 就是天花板**，没有更高的 id 可分。
 
-**本分支的 id 分配（与洞穴系对齐，见 §5 风险 7）**：
+**为什么 220..229 划出来是安全的**：纹理 id 是 `textures.cpp` **按文件名排序从
+`MAT_TEX_BASE`(16) 往上**分配的（`tex_load_all()`），仓库里默认只有 4 张纹理。
+保留顶端 10 个**不改变任何 ≤204 张纹理的用户已有的 id**（他们的 brick 还是 16、
+checker 还是 17…）。唯一受影响的是"目录里有 >204 张 .ppm"的用户，实际不存在。
+代价：用户纹理上限从 214 降到 **204**（`MAX_TEX` 214 → 204）。
+
+**本分支的 id 分配（与洞穴系对齐）**：
 
 | id | 归属 | 用途 |
 |---|---|---|
 | 15 | 雪 | `SnowLayer`（薄雪层 / 松雪，depth 0.5） |
 | 239 | 雪 | `WetSnow`（湿雪 / 脏雪，P4 用） |
-| 240..245 | 洞穴系 | Calcite / Flowstone / CaveMoss / GlowFungus / CaveLichen / CaveOre |
+| 240..245 | 洞穴系 v1 | Calcite / Flowstone / CaveMoss / GlowFungus / CaveLichen / CaveOre |
+| **220..229** | **共享池** | 内建扩展区 v2：10 个位置，雪与洞穴系**要申请**，优先给已经进存档的分支 |
 
 > `materials.h:15-18` 现在写的是"16..245 is reserved for texture materials"，
-> 这与 `core_types.h:110` 的 `MAT_TEX_MAX = 229` **自相矛盾**（240..245 其实没人用）。
-> 无论谁先动，都应该顺手把这句改对（见附表）。
+> 这与 `core_types.h:110` 的 `MAT_TEX_MAX = 229` **自相矛盾**。
+> 改成新布局时，这句话要一起改（见附表与 §2.3.6）。
 
 GPU 打包（`core_types.h:158`）：`MaterialGPU` = 4 个 `float4` = **64 字节**：
 
@@ -317,6 +326,42 @@ m.media = make_float4(d.sigma, d.depth, d.sheen, d.sparkle);          // ← 新
 （`materials.cpp:368`）的表头注释 + 每材质的输出加同样的 5 行（仅在非 0 时输出，
 和 `frost`/`emission` 的写法一致）。
 
+#### 2.3.6 `materials.cfg` 的表头与"老文件"问题
+
+生成的表头里有 id 区间说明，而**用户磁盘上已有的 `materials.cfg` 不会被更新**：
+`materials_load()`（`materials.cpp:439`）只在文件**缺失**时调 `writeDefaultFile()`。
+所以老用户的 cfg 里那段区间注释会一直是旧的（"16..245 保留给纹理"之类）。
+
+**决策：只提示，不重写。**
+
+* 生成的头部加一个**版本标记行**（`# id-map: v2`），以及**最终版**区间表：
+
+```
+# id-map: v2
+#   1..14    built-ins (never move - existing saves reference them)
+#   10       SUBDIV marker, not a material
+#   15       SnowLayer - the thin snow layer (a free slot next to the built-ins)
+#   16..219  reserved for texture materials (textures/*.ppm, up to 204 of them)
+#   220..229 built-in extension zone v2 (shared pool; ask before taking one)
+#   230..238 the tree series (trunks + per-species foliage)
+#   239      WetSnow - the snow series' second entry
+#   240..245 the cave series v1 (Calcite, Flowstone, CaveMoss, GlowFungus, CaveLichen, CaveOre)
+#   246..255 the natural series v1 shipped with the game
+```
+
+  （`materials.h:14-18` 的头注释用同一张表；两边措辞必须一致。）
+* `materials_load()` 读到文件但**没看到** `# id-map: v2` 时，往 stderr 打**一行**提示：
+  `materials.cfg 的 id 区间注释已过期（15=SnowLayer, 239=WetSnow, 240..245=洞穴系）；
+   删除该文件可重新生成`；
+* **绝不自动重写文件** —— 用户的 `materials.cfg` 里有他们的自定义材质，
+  重写会把它们抹掉。解析器本来就忽略注释，所以老文件**功能上完全正常**，
+  只是注释过时。
+
+同一份区间表在**三处**必须一致：`src/materials.h:15-18` 的头注释、
+`src/materials.cpp:368` 的生成模板、以及仓库根目录里现存的 `materials.cfg`。
+（本分支上 `materials.h` / `materials.cpp` / `materials.cfg` 的这三处由我统一改，
+洞穴系那一侧不要动，避免两边改同一段文本。）
+
 ### 2.4 参数表
 
 | 键 | `Snow`（13，厚雪/压实雪） | `SnowLayer`（15，**新**，薄雪层/松雪） | 为什么 |
@@ -410,10 +455,11 @@ else {
 
 ### 2.7 雪能用纹理材质 / 程序化噪声吗？
 
-**不能把雪做成纹理材质。** `textures/*.ppm` 对应的 id（16..229）**根本不在材质表里**：
+**不能把雪做成纹理材质。** `textures/*.ppm` 对应的 id（16..219）**根本不在材质表里**：
 `tex_load_all()`（`textures.cpp:88`）只加载像素，`materials.cpp` 没有为这些 id 建 `MaterialDef`
 （GPU 表里它们走"未定义 → quartz 兜底"），而 `materials.cfg` 的解析器
-`idReserved()`（`materials.cpp:300`）**明确拒绝纹理区间的 id**。
+`idReserved()`（`materials.cpp:300`）**明确拒绝纹理区间的 id**（现在 16..219，
+外加内建扩展区 220..229）。
 → 纹理材质拿不到 `sigma/depth/sheen/sparkle/wrap`，也就无法是颗粒介质。
 
 **而且纹理是错的工具**：雪的关键细节（晶体闪烁）是**亚像素**的（真实的雪晶 ~1 mm，
@@ -622,6 +668,15 @@ else {
 4. `MAT_SNOW` 的参数换成 §2.4 的值；新增 `MAT_SNOW_LAYER = 15`（`depth 0.5` 等）；
    `WetSnow = 239` 留给 P4（湿雪：`depth` 同 15、`sparkle` 降到 0.15、`sheen` 提高到 0.60、
    `sigma` 降到 1.5 —— 湿雪更亮、更少闪、透光更多）。
+5. **id 区间重排 + 文本三处对齐**（§2.3.6）：`MAT_TEX_MAX` 229 → **219**
+   （`MAX_TEX` 214 → 204）、新增 `MAT_EXT_BASE/MAX`（220..229 内建扩展区 v2）、
+   `idReserved()` 额外拒绝 220..229、`catTabOf()` 给 220..229 一个归属；
+   `materials.h:15-18`、`materials.cpp:368` 的生成模板、仓库根的 `materials.cfg`
+   三处用**同一张区间表**；生成的头部加 `# id-map: v2` 标记行，
+   `materials_load()` 见到老文件打一行 stderr 提示（**不重写用户的文件**）。
+6. **v2sl 侧同步**（`tools/v2sl/`）：`constants.py` 的 `MAT_COUNT = 16` + 新 id 的名字 +
+   `mat_name()` 的纹理回退加 `MAT_TEX_MAX` 上界；`scene.py` 的 `info()` 统计改用 `Counter`
+   （现在的 `range(1, MAT_COUNT)` 连**树系和自然系**都统计不到）。
 
 **不做什么**：不动地形（雪还是整块）、不动物理、不动存档格式。
 
@@ -634,6 +689,9 @@ else {
   背光边缘微微透亮"，而不是"一块白板"。
 * **其它材质的像素必须逐字节不变**（`cmpppm.py` 对比改造前后的 demo 场景：
   0 个像素差异，因为颗粒分支被 `MF_GRANULAR` 标志关掉了）。
+* `python3 -m v2sl.selftest` 通过（改了 `constants.py`）；
+  `v2sl info` 的材质统计现在要**能数到树系/自然系/洞穴系**
+  （改之前只数 1..14）。
 
 **性能**：只加 GGX 与哈希，估 **+3~6%**（用 `voxelbench --scene demo` 背靠背测，
   取 61 帧中位数；雪场景另测）。
@@ -714,17 +772,39 @@ journal 增长 < 10 KB / 1000 步。
    * `materials.cfg` 的默认输出会多出 `[SnowLayer]` 段；**用户的旧 `materials.cfg`
      没有这一段** → 内建默认值必须存活（`applySection` 覆盖的是"存在的 section"，
      缺失的 section 保持内建值 ✔ 这条已经满足）。
+   * 老用户的 `materials.cfg` 里那段 id 区间注释**不会自动更新**
+     （`writeDefaultFile` 只在文件缺失时写一次）→ 只打一行 stderr 提示，
+     **绝不重写用户的文件**（§2.3.6）。
    * `Chunk::sub` 的序列化不变（中块雪的存档零成本）✔。
-7. **材质 id 空间**：空闲 id 只有 **8 个：15 与 239..245**（纹理区 16..229 不能占，
-   246..255 已满）。本分支的切分：15 = 雪（薄雪层）、239 = 雪（湿雪）、
-   240..245 = 洞穴系（6 个）。
-   → **雪只剩 2 个 id 的预算**；再要"风蚀雪""雪壳"之类的变体就没有位置了。
-   两个可选的扩容方向（都要**现在**决定，因为 id 一旦进存档就不能改）：
-   * 把自然系从 246..255 扩到 246..255 + 某个新段（`terrain.cpp` 的 `natMats()`
-     靠 `matOr(name, fallback)` 按**名字**取 id，改 id 区间不影响它）；
-   * 占用纹理区里"已加载纹理数之上"的空位——**不可行**：那个位置取决于用户
-     `textures/` 目录里的文件数，用户加一张 `.ppm` 就会撞车。
-   → 短期结论：**雪的两个 id 够用**（薄/厚 + 湿），别再规划第三种状态。
+7. **材质 id 空间 —— 已决（lead 拍板）**，本条从"风险"降级为"已执行的决策 + 遗留动作"：
+
+   **决定**：**不扩 246..255**，改为从纹理区高位划出 **220..229 = 内建扩展区 v2**
+   （10 个位置），用户纹理上限 214 → **204**（`MAT_TEX_MAX` 229 → **219**，
+   `MAX_TEX` 214 → **204**）。
+
+   * **246..255 物理上扩不了**：存档里材质 id 是单字节（`uint8_t`），255 是天花板。
+   * **220..229 安全**：纹理 id 从 16 按文件名排序往上分配，默认只有 4 张；
+     保留顶端 10 个**不改变任何 ≤204 张纹理的用户已有的 id**。
+   * **绝不用"用户纹理数之上"的空位放内建材质**：那个位置取决于用户 `textures/`
+     目录的文件数，用户多放几张 `.ppm` 就撞车。
+   * **归属**：15 = 雪（`SnowLayer`）、239 = 雪（`WetSnow`）、240..245 = 洞穴系 v1；
+     **220..229 是共享池**，雪与洞穴系要用得先协调，优先给**已经进存档的分支**。
+   * **雪的预算**：2 个专属（15 / 239）+ 10 个共享（220..229）→ 够用
+     （薄/厚 + 湿 + 将来可能的"风蚀雪""雪壳"）。
+
+   **遗留动作（P0 必须一起做，漏了会出事）**：
+   * `MAT_TEX_MAX` 229 → **219**（`core_types.h:110`；`MAX_TEX` 是推导出来的，自动变 204）；
+   * `idReserved()`（`materials.cpp:300`）**必须同时拒绝 220..229** —— 否则
+     `materials.cfg` 里的用户材质能占用扩展区的 id，将来内建材质上线就撞车
+     （注意方向：改完 `MAT_TEX_MAX = 219` 之后 220..229 **不再**被当成纹理区，
+     是"放行"而不是"拒掉"，所以要**显式**加一段保留判定）；
+     顺带把 `applySection()` 的报错文案（`materials.cpp:311`）从
+     "textures 16..%d" 改成同时提到内建扩展区；
+   * `ui_game.cpp:152` 的 `catTabOf()` 要给 220..229 一个归属（现在它们会落到
+     `CT_BLOCKS`）；`ui_game.cpp:55` 的过滤按 lead 的决定**删掉**；
+   * `tools/v2sl/constants.py` 的 `MAT_TEX_MAX` 同步改成 219，
+     否则 `mat_name()` 的收边（§5 风险 6）与游戏侧不一致；
+   * `materials.h` / `materials.cfg` 的 id 区间文本三处对齐（§2.3.6）。
 8. **地形改动的连锁**：P2 的 `refineSnowCell()` 会让极地群系的每个地表穿越大块
    都变成 `MAT_SUBDIV` → 每格多 512 字节的 sub-grid（存档 + 内存）。
    同时 `buildMeta()`（`world.cpp:628`）的 `lodSubMaterial()` 会把 sub-grid 的
@@ -742,19 +822,20 @@ journal 增长 < 10 KB / 1000 步。
 
 | 文件 | 改动 | 阶段 |
 |---|---|---|
-| `src/core_types.h` | `MaterialGPU` 加 `float4 media`；`albedo.w` 改为 wrap；`MatFlags` 加 `MF_GRANULAR`；`MAT_SNOW_LAYER = 15`；`MAT_COUNT` 15→16 | P0 |
+| `src/core_types.h` | `MaterialGPU` 加 `float4 media`；`albedo.w` 改为 wrap；`MatFlags` 加 `MF_GRANULAR`；`MAT_SNOW_LAYER = 15`；`MAT_COUNT` 15→16；**`MAT_TEX_MAX` 229 → 219**（`MAX_TEX` 自动 214 → 204）；新增 `MAT_EXT_BASE = 220` / `MAT_EXT_MAX = 229`（内建扩展区 v2）；纹理区注释改成新布局 | P0 |
 | `src/materials.h` | `MaterialDef` 加 5 个 float；`matIsGranular()` / `matSinkDepth()` 声明 | P0/P1 |
-| `src/materials.cpp` | 默认值（`Snow`/`SnowLayer`）；`rebuildFlagTable` 加 granular 表；`applySection` 加 5 个键；`writeDefaultFile` 输出新键；`materials_gpu_table` 打包 `media` + `albedo.w` + 兜底项 | P0 |
+| `src/materials.cpp` | 默认值（`Snow`/`SnowLayer`）；`rebuildFlagTable` 加 granular 表；`applySection` 加 5 个键；`writeDefaultFile` 输出新键；`materials_gpu_table` 打包 `media` + `albedo.w` + 兜底项；**`idReserved()` 额外拒绝 220..229**（改完 `MAT_TEX_MAX = 219` 后它们是"放行"，要显式保留）+ 报错文案提到扩展区 | P0 |
 | `src/render_device.cuh` | `legacyMaterial()` 的 `albedo.w` 归零；漫反射分支加颗粒分支（wrap/GGX/闪烁/透射）；闪烁哈希量化 | P0 |
 | `src/renderer.cu` | **无需改**（`256 * sizeof(MaterialGPU)` 自动跟随） | — |
 | `src/physics/physics.h` | `Player` 增加软地面状态（或在 `player.cpp` 里用局部量） | P1 |
 | `src/physics/player.cpp` | 软材质碰撞、下陷深度、水平阻力、移速惩罚 | P1 |
 | `src/physics/solver.h` | `MaterialPhysics` 加 `sink` / `density` 的颗粒分支 | P1/P4 |
 | `src/terrain.cpp` | `columnBlock()` 的极地分支返回地面材质；新增 `refineSnowCell()`；打开极地的地表细化；`terrainLODColumn()` 的表面材质 | P2 |
-| `src/ui_game.cpp` | `CATALOG_BUILTIN` 加 `MAT_SNOW_LAYER`（id 15）和 `WetSnow`（id 239）——**两者都落在"自然系那个循环会跳过"的区间里**（id < 230 或 239..245 的过滤段），必须手写 | P1/P4 |
+| `src/ui_game.cpp` | ①**删掉** `buildCatalog()` 里的 `d->id < 246 && d->id >= MAT_TREE_BASE + 9` 过滤行：`materialAt(i)` 只返回已定义的材质，空段 239..245 根本进不了循环，那行是多余的；②`CATALOG_BUILTIN` 加 `MAT_SNOW_LAYER`（id 15）——删掉过滤后 239 以后的材质只要 `natural = 1` 就会自动进目录；③`catTabOf()`（`:152`）给 220..229 一个归属（现在会落到 `CT_BLOCKS`） | P1/P4 |
 | `src/rt3/rt3_material_test.cpp` | `kBuiltin[]` 加雪的两个 id | P0 |
 | `src/test_render.cpp` | 新增 snow 场景 | P0 |
-| `tools/v2sl/constants.py` | `MAT_COUNT = 16`，加 `MAT_SNOW_LAYER = 15` | P0 |
+| `tools/v2sl/constants.py` | `MAT_COUNT = 16`；加 `MAT_SNOW_LAYER = 15` / `MAT_WET_SNOW = 239` / 洞穴系 6 条（240..245）；**`MAT_TEX_MAX` 229 → 219**（与游戏侧同步）；**`mat_name()` 的纹理回退加上 `MAT_TEX_MAX` 上界**（现在 `mat_name(240)` 返回 "Texture224"） | P0 |
+| `tools/v2sl/scene.py` | `info()` 的材质统计不要用 `range(1, C.MAT_COUNT)`（只覆盖 1..14，**树系 230..238 和自然系 246..255 同样被漏掉**）——改成对 `cells` / `sub` 做一次 `Counter`，O(n) 且覆盖全部 id | P0 |
 | `src/materials.h` | 修正头部注释里的 id 区间（"16..245 is reserved for texture materials" 与 `MAT_TEX_MAX = 229` 矛盾；240..245 其实没人用） | P0 |
 | `materials.cfg` | 生成的表头注释 + 新段（同一处区间描述也要一起改） | P0 |
 | `AGENTS.md` / `docs/` | id 区间的描述 | P0 |

@@ -52,6 +52,8 @@
 大块后，细节层必须重新长回去的部分正好是「被挖掉的那一格」，这要求细节层是普通 chunk
 的**纯函数**而不是「第一次生成时的快照」。这个性质一旦破坏（细节被缓存下来、编辑后
 不重算），就会出现「挖掉的洞自己长回来」的鬼故事，而且**不会被任何现有测试抓到**。
+→ 已按 lead 要求把它变成**三条可执行验收**（`cave_probe --edit-recheck` /
+「入口 × 断言」表 / `--plain-materials` 恒为 0），见 §3 的 M1 小节。
 
 ---
 
@@ -256,39 +258,89 @@ i32 sphereCount; sphereCount * (f64,f64,f64,f32,i32)
 
 `core_types.h:106-113` + `materials.h:14-20`：
 
+**最终分配（lead 已拍板）：**
+
 | 区间 | 用途 | 状态 |
 |---|---|---|
-| 1..14 | 内建 | **满**（`MAT_COUNT = 15`，即 15 是第一个空位） |
-| 16..229 | 纹理材质 | 保留了，但只有 4 个 `.ppm`（brick/checker/rainbow/stripe → 16..19） |
+| 1..14 | 内建 | **满**（`MAT_COUNT = 15`） |
+| **15** | 雪 `SnowLayer` | 已分配（雪方案） |
+| 16..219 | 用户纹理材质 | 保留（`textures/*.ppm` 按文件名排序从 16 往上分配） |
+| **220..229** | **内建扩展区 v2（10 个，共享池）** | **空**（要用先和雪系协调） |
 | 230..238 | 树系 | **满**（Wood..Cactus） |
-| **239..245** | — | **空（7 个）** |
-| 246..255 | 自然系 | **满**（Gravel/Clay/Mud/Sandstone/Limestone/Granite/Basalt/Moss/Ice/Permafrost） |
+| **239** | 雪 `WetSnow` | 已分配（雪方案） |
+| **240..245** | **洞穴系（本文，6 个）** | **空 → 本文占用** |
+| 246..255 | 自然系 v1 | **满员**（Gravel..Permafrost），**物理上无法扩容** |
 
-**可用：id 15 + 239..245 = 8 个非纹理 id。**
+> **材质 id 是单字节，255 是 uint8 天花板** → 「再多加几个 id」不是可选项。
+> 唯一的扩容路径是从纹理区里切一块出来（见下面的 220..229）。
 
-> ⚠️ **与雪材质方案（[`docs/plans/snow-material.md`](snow-material.md)）的 id 分配必须
-> 协调。** 那份文档要的是 **15（薄雪层）+ 239（脏雪）**，并认为「能给雪用的新 id
-> 只有 15 和 239」——它漏算了 **240..245**（树系到 238 就结束了，239..245 整段没人用，
-> `ui_game.cpp:55` 甚至专门把这一段过滤掉）。
-> **建议的切分（两边不重叠）：**
+**为什么是 220..229 而不是别的段**：用户纹理按**文件名排序**从 16 往上分配
+（`textures.cpp:102` 的 `std::sort`，`tex_mat(i) = MAT_TEX_BASE + i`，
+`textures.h:35`）→ **保留纹理区顶端 10 个不改变任何 ≤204 个纹理的用户已有的 id**，
+用户纹理上限从 214 降到 204（`MAX_TEX = MAT_TEX_MAX - MAT_TEX_BASE + 1`，
+`core_types.h:111`）。
+→ **内建材质绝不能放进 16..219**（那个区间的边界取决于用户 `textures/` 目录里
+有多少个文件，会撞车）。
+→ **连带后果**：`materials.cpp:300` 的 `idReserved()` 目前拒绝 `16..229`，
+**如果把 `MAT_TEX_MAX` 从 229 降到 219，它的纹理区间判定也要跟着改**，
+否则 220..229 会被当成纹理区拒掉。**这条由雪方案改 `materials.h` 时一并处理。**
 
-> | id | 归属 |
-> |---:|---|
-> | 15 | 雪（薄雪层）——`MAT_SNOW_LAYER` |
-> | 239 | 雪（脏雪 / 湿雪） |
-> | **240..245** | **洞穴系（本文）——6 个** |
+> ✅ **与雪材质方案（[`docs/plans/snow-material.md`](snow-material.md)）的 id 分配已
+> 对齐确认**（两边不重叠）：
 
-> 如果雪那边确实需要第 3 个状态，只能往 246..255 里挤（那会动到自然系）或走纹理
-> （有 id 位移风险，见下）。**这件事需要 lead 拍板**，不要两边各自改
-> `core_types.h` / `materials.cfg` 造成冲突。
+> | id | 归属 | 用途 |
+> |---:|---|---|
+> | 15 | 雪 | 薄雪层 `SnowLayer`（depth 0.5） |
+> | 239 | 雪 | 湿雪 `WetSnow` |
+> | **240..245** | **洞穴系（本文）** | `Calcite` / `Flowstone` / `CaveMoss` / `GlowFungus` / `CaveLichen` / `CaveOre` |
 
-两个坑：
+> `materials.cpp:300` 的 `idReserved()` 只拒绝 `id <= 0`、`MAT_SUBDIV` 和纹理区
+> `16..229` → **240..245 可以直接从 `materials.cfg` 用起来，不需要改任何 C++**。
+> `materials.h:15-18` 和 `materials.cpp:368`（生成的 cfg 头注释）里那句
+> 「16..245 is reserved for texture materials」是错的（`MAT_TEX_MAX = 229`），
+> 由**雪方案 P0 统一改**（两处措辞必须一致），最终版：
+>
+> ```
+> # id-map: v2
+> #   1..14    built-ins (never move - existing saves reference them)
+> #   10       SUBDIV marker, not a material
+> #   15       SnowLayer - the thin snow layer (a free slot next to the built-ins)
+> #   16..229  reserved for texture materials (textures/*.ppm)
+> #   230..238 the tree series (trunks + per-species foliage)
+> #   239      WetSnow - the snow series' second entry
+> #   240..245 the cave series (Calcite, Flowstone, CaveMoss, GlowFungus, CaveLichen, CaveOre)
+> #   246..255 the natural series shipped with the game
+> ```
+>
+> **老用户的 `materials.cfg` 不会被自动重写**（用户可能有自己的自定义材质）。
+> 做法：生成的头部带 `# id-map: v2` 标记行；`materials_load()` 读到文件但没看到这行时，
+> **只往 stderr 打一行提示**（不重写）。解析器本来就忽略注释 → 老文件功能上完全正常，
+> 只是注释过时。
+
+三个坑：
 
 - `ui_game.cpp:55` 的过滤 `if (d->id < 246 && d->id >= MAT_TREE_BASE + 9) continue;`
-  正好把 239..245 排除在物品栏之外 → 用新 id 就必须改这一行。
+  正好把 239..245 排除在物品目录之外。**但这个过滤其实可以去掉**：
+  `buildCatalog` 遍历的是 `materialAt(i)`（`materials.cpp:201`），它**只返回已定义的
+  材质** → 没人定义的空段根本不会出现在循环里。→ 删掉这一行即可，
+  或者改成只挡 `d->id == 239`（树系原本预留的第 10 个位置）。
+  另外洞穴材质要进目录还得满足 `d->natural` → **`natural = 1`**。
+  （这一行由雪方案 P0 一起改，因为对方也在动 `ui_game.cpp`。）
 - **纹理 id 是按文件名排序分配的**（`textures.h`）。加一个 `calcite.ppm` 会把
   checker/rainbow/stripe 的 id 全部后移 → **旧存档里引用纹理材质的方块会变成别的
   材质**。所以「用纹理做洞穴材质」这条路有存档兼容性陷阱，不能随便用。
+  （顺带：`materials.cpp:300` 的 `idReserved()` 直接拒绝纹理区 → **纹理材质的光学
+  参数根本不能在 `materials.cfg` 里改** → 「给洞穴配一张程序化纹理」这条路走不通，
+  只能走材质表字段或纯色 id。）
+- **`tools/v2sl/constants.py` 的 `mat_name()` 有个现成的坑**：它的纹理回退
+  `if m >= MAT_TEX_BASE: return "Texture%d"` **没有用 `MAT_TEX_MAX` 收边**。
+  实测 `mat_name(240)` 现在返回 **"Texture224"** → 洞穴系必须加进
+  `constants.py` 的 `MATERIAL_NAMES`（加了就好，`MATERIAL_NAMES` 的查询在前），
+  顺手把那个回退改成 `MAT_TEX_BASE <= m <= MAT_TEX_MAX` 更干净。
+  另外 `v2sl/scene.py:527` 的 `range(1, C.MAT_COUNT)` **只覆盖 1..14**
+  → 不只是洞穴系，**树系 230..238 和自然系 246..255 现在也没被 `v2sl info` 统计**
+  （旧场景里放过树的方块数是看不见的）。→ 改成对 `cells`/`sub` 做一次 `Counter`
+  （O(n)，覆盖全部 id），一并修好。
 
 ### 1.7 流体的硬约束
 
@@ -467,8 +519,8 @@ for t in 1..len:
 
 #### 2.2.1 需要哪些新材质
 
-自然系 246..255 已满；`15` 和 `239` 让给雪材质方案（见 §1.6 的协调说明），
-所以本文用 **240..245（6 个）**：
+自然系 246..255 已满；`15` 和 `239` 已让给雪材质方案（双方已确认，见 §1.6 的
+协调表），所以本文用 **240..245（6 个）**：
 
 | id | 名字 | kind | 用途 | 备注 |
 |---:|---|---|---|---|
@@ -482,17 +534,39 @@ for t in 1..len:
 **岩浆（lava）不在第一版里**：它既是发光体又可能是流体，动流体系统是另一个工程。
 第一版用 `CaveOre` 的暖色 + `GlowFungus` 的冷色对比来表达「地下有热源」。
 
-**要改的地方**：`materials.cfg` + `materials.cpp:buildDefaults()` +
-`ui_game.cpp:55` 的过滤（`d->id < 246 && d->id >= MAT_TREE_BASE + 9` 会把 239..245
-全滤掉 → 要放开）+ `tools/v2sl/constants.py`（AGENTS.md 明确要求两边同步，
-self-test 会抓）。
+**要改的地方**：
+
+| 文件 | 改什么 | 谁改 |
+|---|---|---|
+| `materials.cfg` | 6 个 `[Cave*]` 段（`id = 240..245`，`natural = 1`） | **洞穴 M3** |
+| `materials.cpp:buildDefaults()` | 6 个默认定义（没有 cfg 时也能用） | **洞穴 M3** |
+| `materials.cpp:300` `idReserved()` | **不用改**（240..245 不在拒绝区） | — |
+| `materials.h:15-18` + `materials.cpp:368` | id 区间注释改对（加 `# id-map: v2`）+ 老 cfg 只提示不重写；**`MAT_TEX_MAX` 229 → 219 时 `idReserved()` 的纹理区间判定要跟着改** | 雪方案 P0 |
+| `ui_game.cpp:55` 的过滤 | **删掉**（`materialAt()` 只返回已定义材质，空段进不了循环）→ 洞穴系只要 `natural = 1` 就自动进目录 | 雪方案 P0 |
+| `tools/v2sl/constants.py` | `MATERIAL_NAMES` 加 6 条（240..245）+ `mat_name()` 的纹理回退加 `MAT_TEX_MAX` 上界 | 雪方案 P0 |
+| `tools/v2sl/scene.py:527` | `range(1, MAT_COUNT)` → 对 `cells`/`sub` 做 `Counter`（顺带修好树系/自然系也不统计的老问题） | 雪方案 P0 |
+
+**归属说明（lead 拍板）**：`ui_game.cpp` / `constants.py` / `scene.py` / `materials.h`
+这四处**全部由雪方案 P0 一次改完**（它本来就在动这几个文件），洞穴系只提供
+6 个 id↔名字的对应。**洞穴 M3 不碰 `ui_game.cpp`。**
+
+**id ↔ 名字的对应（双方已确认，snow-material 代改 `constants.py` 时按这个顺序写）：**
+
+| id | 名字 | id | 名字 |
+|---:|---|---:|---|
+| 240 | `Calcite` | 243 | `GlowFungus` |
+| 241 | `Flowstone` | 244 | `CaveLichen` |
+| 242 | `CaveMoss` | 245 | `CaveOre` |
+
+AGENTS.md 明确要求 `src/materials.h` 与 `tools/v2sl/constants.py` 两边同步，
+self-test 会抓不一致。
 
 > **`materials.h:17-18` 有一句自相矛盾的话**：「16..245 is reserved for texture
 > materials」，但 `core_types.h:110` 的 `MAT_TEX_MAX = 229`、`materials.cfg` 的头注释
 > 和 `ui_game.cpp:55` 都把 240..245 当成空段。**用 240..245 之前先把这句文档改对**
 > （否则下一个人会以为那里能放纹理）。
 
-**结论：cave series 用 240..245，6 个材质，够第一版**（15 和 239 让给雪）。
+**结论：cave series 用 240..245，6 个材质，够第一版**（15 和 239 已确认归雪）。
 长期解法见 §4 风险 R4。
 
 #### 2.2.2 分布：深度 + 湿度 + 离水距离
@@ -830,11 +904,20 @@ DEFAULT_SUBDIV = 1 << 18   // 262144 槽 = 128 MB / 份（host + 每 device）
 ### M0 — 基线与工具（本文档 + 一个离线探针）
 
 - 产出：`docs/plans/cave-detail-generation.md`（本文档）。
-- 工具：`tools/cave_probe.cpp`（新建，可执行），输入一个坐标范围，输出
-  洞穴体积 / 洞壁格数 / 洞顶洞底格数 / subdiv 使用率 / 生成耗时 / 序列化后的大小。
+- 工具：`tools/cave_probe.cpp`（新建，可执行）+ CMake 目标 `cave_probe`。
+  **四个模式**（后面每个里程碑的验收都靠它）：
+
+  | 模式 | 做什么 | 谁用 |
+  |---|---|---|
+  | `--stats` | 洞穴体积 / 洞壁格数 / 洞顶洞底格数 / subdiv 使用率 / 生成耗时 / 序列化后的大小 | M0 基线 |
+  | `--hash` | 对一个坐标范围算出 detail 并打印**逐 chunk 的哈希**（不打印内容） | 确定性验收（M1/M2） |
+  | `--edit-recheck` | 在洞里挖掉一个格 → 重算 detail → 报告该格是否被"长回来" | 防线 ① 的验收 |
+  | `--plain-materials` | 扫描普通 chunk（大块 + sub-grid）里出现的材质 id 直方图 | 防线 ③ 的验收 |
+
 - **验收**：
-  - 能复现本文 §1.3 的全部数字（表格逐项对上）。
-  - 同一坐标范围跑两次，输出逐字节相同（确定性的第一道防线）。
+  - `--stats` 能复现本文 §1.3 的全部数字（表格逐项对上）。
+  - 同一坐标范围跑两次，`--stats` 和 `--hash` 的输出逐字节相同
+    （确定性的第一道防线）。
 
 ### M1 — 洞穴连续场 + 中块级洞壁细化（派生层骨架）
 
@@ -857,6 +940,21 @@ DEFAULT_SUBDIV = 1 << 18   // 262144 槽 = 128 MB / 份（host + 每 device）
   5. DDA 基准（40 万光线）相对基线 < +3%。
   6. **水密性**：随机取 100 个洞壁格，检查其 6 邻域的 detail sub-grid 在共享面上
      不出现「两侧都空但场说是实心」的贯穿洞（新写一个断言）。
+
+#### M1 的硬约束：三条防线的**可执行**验收（D3 拍板的前提）
+
+§4 R3 的三条防线不是"注意事项"，是**必须由测试证明的语义**。现有测试全都抓不到
+"洞自己长回来"，所以每条防线配一个可跑的断言：
+
+| 防线 | 可执行验收 | 放在哪 |
+|---|---|---|
+| **① detail 是普通 chunk 的纯函数**（不是生成快照） | `cave_probe --edit-recheck`：在洞里挑一个洞壁大块 → 记下普通 chunk 的 id → 改成 `MAT_EMPTY` → 重算 detail → **断言该格在 detail 里仍然是空气**；再挖一个相邻格 → 重算 → **断言第一个格仍然没有被填回去**。反向再验一次：**从零重建**普通 chunk（不走编辑路径）→ 重算 detail → 与「编辑后重算」的结果**逐字节相同** → 证明 detail 不依赖历史。 | `cave_probe` 的 `--edit-recheck` 模式 + 一个 `cave_detail_test` 单测 |
+| **② 所有改普通 chunk 的路径都标脏** | detail 记录带一个 `epoch`（每次重算 +1）和一个 `stale` 标志。对**每一条**改普通 chunk 的入口各做一次：① `World::setLargeAbs` ② `World::setSmallAbs` ③ `Chunk::setLargeCell`（被 ① 调用，但单测要直接打）④ journal 回放（`save_journal_step` 走 ①②，**要单独确认回放路径也标脏**）⑤ `ensureChunk` 从 set 文件载入（**载入的 chunk 必须重新算 detail，不能沿用缓存的**）⑥ `src/tools.cpp` 的游戏内编辑层。**每条之后断言 `stale == true` 且旧 detail 被丢弃**。 | `cave_detail_test` 里一张「入口 × 断言」的表，**漏一条就红** |
+| **③ detail 不得放进 `terrainGenerateChunk`** | 两道检查：**(a) 静态**——`src/terrain.cpp` 里不得出现 detail 的 API（`caveField` / `detailBuild` / cave 系的材质 id）；**(b) 行为**——`cave_probe --plain-materials`：跑遍一片洞穴区，**普通 chunk（大块 + sub-grid）里 cave 系材质（240..245）的出现次数必须恒为 0**。这条同时保证了「存档里不会出现洞穴系材质」（与"detail 不落盘"一致）。 | (a) 一条 grep 断言；(b) `cave_probe --plain-materials` |
+
+> **(b) 是这三条里最值钱的一条**：它把"生成器不许碰 detail"这条架构约定变成了
+> 一个数字（恒为 0），而不是一句注释。将来谁在 `generateChunk` 里加一行洞穴装饰，
+> 这个断言立刻红。
 
 ### M2 — 钟乳石 / 石笋
 
@@ -881,9 +979,15 @@ DEFAULT_SUBDIV = 1 << 18   // 262144 槽 = 128 MB / 份（host + 每 device）
   1. 浅湿洞有苔藓、深干洞有发光菌、深洞有矿囊/矿石。
   2. 发光菌**真的照亮洞壁**（截图里能看到洞壁被染上青绿色）。
   3. 新材质出现在物品栏（`buildCatalog` 的过滤已放开）。
-  4. `v2sl find --material CaveMoss --scene <s>` 能找到苔藓。
+  4. `v2sl find --material CaveMoss --scene <s>` 能找到苔藓，
+     `v2sl info` 的统计里能看到 CaveMoss（→ `constants.py` 的 `MATERIAL_NAMES`
+     和 `scene.py:527` 的遍历都要改，见 §2.2.1 的表）。
   5. `python3 -m v2sl.selftest` 通过（常量两边同步）。
   6. 存档体积仍然不变。
+  7. `mat_name(240)` 不再返回 "Texture224"（`constants.py` 的纹理回退要收边）。
+  8. **在纹理 id 的清单机制落地前，不往 `textures/` 里加任何 `.ppm`**
+     （`tex_load_all()` 按文件名排序分配 id → 新文件会移动已有纹理的 id，
+     旧存档里的纹理方块会变成别的材质，见 §4 R4）。
 
 ### M4 — 渐进式与性能
 
@@ -957,19 +1061,52 @@ detail 不落盘 → 存档格式零改动。旧存档加载后**看起来变了
 > 如果 detail 在 `generateChunk` 之后算，就不会和树打架 ✓。但如果将来有人把洞里的
 > 装饰也放进 `generateChunk`，就会踩这个坑 → **在代码注释里写死这条规则**。
 
-### R4 材质 id 空间 —— 中
+**这三条防线已按 lead 的要求落成可执行验收**（不是"注意事项"）→ 见
+§3「M1 的硬约束：三条防线的可执行验收」：防线 ① = `cave_probe --edit-recheck`
+（挖掉的格子不许长回来 + 从零重建与编辑后重算逐字节相同）；防线 ② = 一张
+「入口 × 断言」的表（6 条改普通 chunk 的路径各打一次）；防线 ③ = 一条 grep 断言
++ `cave_probe --plain-materials`（普通 chunk 里 cave 系材质恒为 0）。
+**D3 的前提就是这三条验收全绿。**
 
-只有 8 个空位（§1.6），其中 15 和 239 让给雪（§1.6 的协调说明），
-剩下的 240..245 六个给洞穴系，第一版就用完了。长期解法：
+### R4 材质 id 空间 —— 中（**已缓解**）
 
-- **不能改已有 id**（存档格式）。
-- **不能随便加纹理**：`textures/*.ppm` 按文件名排序分配 id（`textures.h`），
-  新增文件会把后面的纹理 id 全部后移 → 旧存档里的纹理方块变成别的材质。
-  → 如果要用纹理做洞穴材质，必须**改 id 分配规则**（比如给纹理 id 段也留空洞，
-  或按固定清单而不是排序分配），这是一个独立的、有存档影响的任务。
-- 现实的长期方案：**在下一个存档格式大版本里重新规划 id 段**（比如把自然系扩到
-  240..255，把树系挪到 230..239 的剩余空间），或者**给用户材质留一个可配置段**。
-  本文按 7 个材质设计，够第一版。
+**lead 已拍板**（§1.6 的最终分配）：
+
+- `15` / `239` → 雪；`240..245` → 洞穴系（本文）；**`220..229` → 内建扩展区 v2**
+  （10 个，**共享池**：雪系和洞穴系要用得先协调）。
+- 自然系 246..255 **满员且无法扩容**（id 是单字节，255 是 uint8 天花板）。
+- 扩容手段：从纹理区顶端切 10 个出来（`MAT_TEX_MAX` 229 → 219），
+  **不改变任何 ≤204 个纹理的用户已有的 id**。
+
+**剩下的约束（仍然有效）：**
+
+- **不能改已有 id**（id 存在存档和 journal 里）。
+- **内建材质绝不能放进 16..219**：用户纹理按文件名排序从 16 往上分配
+  （`textures.cpp:102`），那个区间的边界取决于用户的 `textures/` 目录有多少文件。
+- **不能随便加纹理**：`tex_load_all()` **按文件名排序**分配 id
+  （`tex_mat(i) = MAT_TEX_BASE + i`，`textures.h:35`）→ 新增一个 `.ppm` 会把后面所有
+  纹理的 id 后移 → 旧存档里引用纹理材质的方块变成别的材质。**这是个现存的地雷**：
+  现在 `textures/` 只有 4 个文件（brick/checker/rainbow/stripe → 16..19），
+  谁加一个 `cave.ppm` 就会把 checker 变成 18、rainbow 19、stripe 20。
+  → **在下面这套机制落地之前，不要往 `textures/` 里加任何文件。**
+- `materials.cpp:300` 的 `idReserved()` 的纹理区间判定必须跟着 `MAT_TEX_MAX` 走
+  （否则 220..229 会被拒）→ 雪方案 P0 改 `materials.h` 时一并处理。
+
+**下一层扩容（备选，优先级低于 220..229）**：给纹理 id 分配加一份固定清单。
+
+```
+textures/manifest.txt      # 一行一个文件名，顺序 = id 顺序（16, 17, ...）
+```
+
+- id = `MAT_TEX_BASE + 清单里的下标` → **新增纹理只追加，永远不移动已有 id**。
+- 兼容性：老存档按「排序」分配 → set 文件的 magic 区分（`'VXS2'` = 排序规则，
+  `'VXS3'` = 清单规则）→ **每个 set 文件按自己的 magic 选解码规则**，混色的场景也没问题。
+- 收益：16..219 这 204 个位置从此可以合法地当作装饰性材质用（洞里的晶体、
+  发光苔藓的纹理、岩浆表面……），而且不会破坏任何存档。
+- 代价：一次存档格式版本升级 + `v2sl` 的 codec 同步 + 一份 manifest 的维护约定。
+
+**在清单机制落地之前**：洞穴系只能用纯色 id（本文的 6 个）；
+要纹理就得先把 `tex_load_all()` 改成清单规则 + 升 set magic。
 
 ### R5 AGENTS.md 的硬约束 —— 低，但必须逐条核对
 
