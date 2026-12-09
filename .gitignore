@@ -45,3 +45,7 @@ docs/images/*
 !docs/rt-core-engine-plan.md
 !docs/water.md
 !docs/windows-port.md
+# design plans (docs/plans/) are tracked: they are the deliverables of the
+# investigation branches and must survive a checkout
+!docs/plans/
+!docs/plans/*.md
