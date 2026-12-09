@@ -198,12 +198,22 @@ __device__ inline float effectiveDenoiseStrength(const CamParams& cam) {
 // distance. All features are kept bounded so the sigma is scale-independent.
 // Zero normals (sky / unlit pixels) skip the normal term so that sky noise
 // (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
+// A colour difference that survives HDR. The plain clamp to [0,1] made
+// every radiance above 1.0 identical, so in the sunlit part of the picture
+// (where most of the HDR radiance sits) the colour gate opened completely
+// and the filter averaged there WHATEVER the strength was: the picture
+// kept a fixed blur no matter how far the accumulation had converged. The
+// relative form keeps the gate meaningful at every exposure, and its range
+// is the same [0,1) as the clamped one, so the sigmas above stay valid.
+__device__ inline float3 relColor(float3 c) {
+    const float l = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+    return c * (1.f / (1.f + (l > 0.f ? l : 0.f)));
+}
+
 __device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
                                 float3 a0, float3 a1, float strength) {
     float sc = fmaxf(0.08f * strength, 1e-3f);
-    float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
-    q0 = fmax3(q0, f3(0.f, 0.f, 0.f));
-    q1 = fmax3(q1, f3(0.f, 0.f, 0.f));
+    float3 q0 = relColor(c0), q1 = relColor(c1);
     float w = expf(-dot3(q0 - q1, q0 - q1) / (sc * sc));
     float n0l = len3(n0), n1l = len3(n1);
     if (n0l > 1e-6f && n1l > 1e-6f)
