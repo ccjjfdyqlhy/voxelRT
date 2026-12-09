@@ -49,6 +49,17 @@ struct CamParams {
     int    tonemapCurve = 0; // 0 reinhard / 1 aces / 2 agx (TM_*)
     float  denoiseStrength = 1.f; // ATrous edge sigma scale
     int    denoiseRadius = 4;     // ATrous iterations (0..4)
+    // How many paths the accumulator effectively averages. The denoiser
+    // scales its own strength with it (see effectiveDenoiseStrength in
+    // renderer.cu): a fixed filter strength puts a fixed bias on the
+    // picture, and once the sampling noise has fallen below that bias every
+    // further sample is paid for and then thrown away again.
+    float  accumSamples = 1.f;
+    // The sample count at which the filter starts to weaken, and the floor
+    // of the decaying strength (0 = the picture hands back completely to the
+    // raw accumulation).
+    float  denoiseFalloff = 16.f;
+    float  denoiseMinStrength = 0.f;
     unsigned rngSeed = 0;    // 0 = animated per-frame seed, else fixed
     unsigned frame;   // temporal accumulation index (1 = first sample)
     // ---- multi-GPU frame split (set by rt_render per device; do not touch)
@@ -68,6 +79,26 @@ struct CamParams {
     // ---- Eclipse atmosphere & climate settings
     AtmoParams atmo{};
 };
+
+// The number of paths the accumulator effectively averages, given the
+// temporal blend weight, the paths per frame and the accumulated sample
+// counter.
+//
+//   - a hard replace (blend = 1) wrote one frame: the accumulator holds the
+//     paths of that frame;
+//   - a true accumulation blends with spp/N, so the accumulator holds N
+//     paths;
+//   - an EMA blends with a constant weight and holds about spp/weight of
+//     them.
+//
+// The game and the benchmark both go through this, so the denoiser sees the
+// same sample count in both.
+inline float rt_effective_samples(float blend, float spp, float accumSamples) {
+    if (blend >= 0.999f) return spp;
+    if (blend <= 0.f) return accumSamples;
+    const float byBlend = (1.f / blend) * spp;
+    return accumSamples < byBlend ? accumSamples : byBlend;
+}
 
 // Occupancy is conservative. Coarse materials are used only for explicit LOD.
 struct SphereBVHNode { float3 lo, hi; int first, count, next; };

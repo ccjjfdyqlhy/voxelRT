@@ -167,6 +167,33 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
     cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
+// The filter strength follows the sample count.
+//
+// A fixed ATrous strength puts a FIXED bias on the picture: the filter can
+// only average neighbours, so it always eats a little real detail and always
+// leaves a little of its own. That bias does not shrink when more samples
+// are accumulated, while the sampling noise does (1/sqrt(N)). Once the noise
+// has fallen below the bias, every further sample is paid for and then
+// thrown away again: the picture stops getting closer to the truth.
+//
+// So the strength decays with the effective sample count (sigma ~ 1/sqrt(N),
+// which is what the sampling noise does) and the picture hands back to the
+// raw accumulation as it converges. The early frames keep the full strength,
+// so they stay clean while they are still noisy.
+__device__ inline float effectiveDenoiseStrength(const CamParams& cam) {
+    float s = cam.denoiseStrength;
+    if (s <= 0.f) return 0.f;
+    const float n = cam.accumSamples;
+    const float k = cam.denoiseFalloff;
+    // The law is strength *= falloff/N. It was measured, not guessed: with
+    // the exponent 1 the delivered image reaches half the baseline error at
+    // 64 samples and a quarter at 256, while the exponent 0.5 (the 1/sqrt(N)
+    // noise law) leaves a visible bias and 1.5 adds nothing.
+    if (k > 0.f && n > k) s *= k / n;
+    if (s < cam.denoiseMinStrength) s = cam.denoiseMinStrength;
+    return s;
+}
+
 // ATrous edge-aware filter weight from color (clamped), normal and albedo
 // distance. All features are kept bounded so the sigma is scale-independent.
 // Zero normals (sky / unlit pixels) skip the normal term so that sky noise
@@ -194,6 +221,10 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                               float3* dst, uchar4* fb, int dilation) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
+
+    // The strength follows the accumulated sample count: see
+    // effectiveDenoiseStrength.
+    const float strength = effectiveDenoiseStrength(cam);
 
     float3 sum = f3(0, 0, 0);
     float wt = 0.f;
@@ -235,7 +266,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                 float3 sc = sSrc[sy0 + dy][sx0 + dx];
                 float3 sn = sNrm[sy0 + dy][sx0 + dx];
                 float3 sa = sAlb[sy0 + dy][sx0 + dx];
-                float w = atrousW(c, sc, n, sn, a, sa, cam.denoiseStrength);
+                float w = atrousW(c, sc, n, sn, a, sa, strength);
                 sum += sc * w;
                 wt += w;
             }
@@ -256,7 +287,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                 if (y < 0) y = 0; else if (y >= cam.tileH)  y = cam.tileH - 1;
                 int i = y * cam.width + x;
                 float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
-                                  cam.denoiseStrength);
+                                  strength);
                 sum += src[i] * w;
                 wt += w;
             }

@@ -630,6 +630,11 @@ static void renderLoadingGameFrame() {
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.denoiseFalloff = g_cfg.denoiseFalloff;
+    cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+    // An EMA of weight 0.12 holds about 1/0.12 paths: the filter stays at
+    // its full strength here, the frame never converges.
+    cam.accumSamples = rt_effective_samples(cam.blend, 1.f, 8.f);
     cam.rngSeed = g_cfg.rngSeed;
     cam.cloudCache = g_cfg.cloudCache;
     static int frame = 0;
@@ -2855,6 +2860,11 @@ void renderMenuFrame() {
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.denoiseFalloff = g_cfg.denoiseFalloff;
+    cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+    // The menu runs an EMA (or a hard replace on the first frame): the
+    // effective sample count stays small, so the filter keeps its strength.
+    cam.accumSamples = rt_effective_samples(cam.blend, 1.f, (float)g_menuAccum);
     cam.rngSeed = g_cfg.rngSeed;
     cam.cloudCache=g_cfg.cloudCache;
     cam.frame = g_menuAccum;
@@ -5150,6 +5160,8 @@ int main() {
         cam.tonemapCurve = g_cfg.tonemapCurve;
         cam.denoiseStrength = g_cfg.denoiseStrength;
         cam.denoiseRadius = g_cfg.denoiseRadius;
+        cam.denoiseFalloff = g_cfg.denoiseFalloff;
+        cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
@@ -5180,6 +5192,13 @@ int main() {
             // neither mode shortens the budget: give the user's value back
             rt_set_trace_dist(g_cfg.traceDist);
         }
+        // How many paths the accumulator effectively averages. The denoiser
+        // scales its own strength with it, so the picture keeps getting
+        // closer to the truth instead of stopping at the filter bias. The
+        // clean-mode branch above may have replaced blend and spp, so this
+        // is computed after it.
+        cam.accumSamples = rt_effective_samples(cam.blend, (float)cam.spp,
+                                                (float)g_accumSamples);
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;
         if(rendering && !mapFullscreenOpen()){rt_render(cam);g_forceRender=false;}
