@@ -60,6 +60,12 @@ struct CamParams {
     // raw accumulation).
     float  denoiseFalloff = 16.f;
     float  denoiseMinStrength = 0.f;
+    // The filter width follows the noise of the accumulated mean when this
+    // is on: a converged pixel gets a narrow filter, an aliasing edge a wide
+    // one. The gain scales the measured noise, the maximum caps the width
+    // against the constant one.
+    float  denoiseVarianceGain = 1.f;
+    float  denoiseVarianceMax = 2.f;
     unsigned rngSeed = 0;    // 0 = animated per-frame seed, else fixed
     unsigned frame;   // temporal accumulation index (1 = first sample)
     // ---- multi-GPU frame split (set by rt_render per device; do not touch)
@@ -320,6 +326,7 @@ struct RtParams {
     CamParams cam;
     WorldGPU world;
     float3* accum = nullptr;
+    float3* accumVar = nullptr;  // the mean of the squared radiance
     float3* albedo = nullptr;
     float3* normal = nullptr;
     float3 camPos, camFwd, camRight, camUp;
@@ -350,6 +357,7 @@ void rt_optix_shutdown();
 bool rt_optix_sync(World& w);
 void rt_optix_render(const CamParams& cam);
 bool rt_optix_launch(const CamParams& cam,const WorldGPU& world,float3* accum,
-                     float3* albedo,float3* normal,float* depth,cudaStream_t stream);
+                     float3* accumVar,float3* albedo,float3* normal,float* depth,
+                     cudaStream_t stream);
 const unsigned char* rt_optix_pixels();
 const float*         rt_optix_depth();

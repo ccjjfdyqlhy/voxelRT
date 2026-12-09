@@ -73,6 +73,7 @@ int main(int argc, char** argv) {
     int denoiseRadius = -1;
     const char* outDir = nullptr;
     float denoiseFalloff = -1.f;
+    float denoiseVarianceGain = -1.f;
     const char* dumpList = nullptr;
     unsigned seed = 123;
 
@@ -102,6 +103,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(key, "--denoise-strength")) denoiseStrength = (float)atof(v);
         else if (!strcmp(key, "--denoise-radius")) denoiseRadius = atoi(v);
         else if (!strcmp(key, "--denoise-falloff")) denoiseFalloff = (float)atof(v);
+        else if (!strcmp(key, "--denoise-variance-gain")) denoiseVarianceGain = (float)atof(v);
         else if (!strcmp(key, "--bounces")) o.bounces = atoi(v);
         else if (!strcmp(key, "--gi")) o.gi = atoi(v);
         else if (!strcmp(key, "--shadows")) o.shadows = atoi(v);
@@ -133,6 +135,7 @@ int main(int argc, char** argv) {
     if (denoiseStrength >= 0.f) c.denoiseStrength = denoiseStrength;
     if (denoiseRadius >= 0) c.denoiseRadius = denoiseRadius;
     if (denoiseFalloff >= 0.f) c.denoiseFalloff = denoiseFalloff;
+    if (denoiseVarianceGain >= 0.f) c.denoiseVarianceGain = denoiseVarianceGain;
     c.denoise = denoise;
     // The harness measures the paused state: the camera never moves and the
     // clock is frozen, so the game would use the true-accumulation branch.

@@ -767,10 +767,11 @@ bool rt_optix_sync(World& w) {
 }
 
 bool rt_optix_launch(const CamParams& cam,const WorldGPU& world,float3* accum,
-                     float3* albedo,float3* normal,float* depth,cudaStream_t stream) {
+                     float3* accumVar,float3* albedo,float3* normal,float* depth,
+                     cudaStream_t stream) {
     if(!g_ok||!g_pipeline)return false;
     if (g_buildReady) CUDA_CHECK(cudaStreamWaitEvent(stream, g_buildReady, 0));
-    RtParams p{};p.cam=cam;p.world=world;p.accum=accum;p.albedo=albedo;p.normal=normal;p.depth=depth;
+    RtParams p{};p.cam=cam;p.world=world;p.accum=accum;p.accumVar=accumVar;p.albedo=albedo;p.normal=normal;p.depth=depth;
     p.handle=(uint64_t)g_tlas;p.spheres=(const SphereObj*)g_sphereData;p.numSpheres=g_sphereCount;
     p.world.spheres=p.spheres;p.world.numSpheres=(int)g_sphereCount;
     CUDA_CHECK(cudaMemcpyAsync((void*)d_params,&p,sizeof(p),cudaMemcpyHostToDevice,stream));

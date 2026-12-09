@@ -3105,8 +3105,8 @@ __device__ inline float3 tonemap(float3 c, float exposure, float contrast,
 }
 
 __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
-    float3* accum,float3* albedoAccum,float3* normalAccum,float* depthOut,
-    const SkyParams& sky) {
+    float3* accum,float3* accumVar,float3* albedoAccum,float3* normalAccum,
+    float* depthOut,const SkyParams& sky) {
     if (px >= cam.width || ly >= cam.tileH) return;
     int py = cam.tileY0 + ly; // absolute frame row (ray gen + RNG stay global)
 
@@ -3138,6 +3138,10 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
                cam.frame * 2891336453u + 277803737u;
     }
     float3 Lsum = f3(0, 0, 0), Asum = f3(0, 0, 0), Nsum = f3(0, 0, 0);
+    // The squares of the same samples: the variance of the accumulated mean
+    // is E[X^2] - E[X]^2, and the denoiser uses it to size its filter per
+    // pixel (a converged pixel needs no filtering, an aliasing edge does).
+    float3 L2sum = f3(0, 0, 0);
     float dMin = 1e30f; // nearest primary-hit view-space depth (occlusion map)
     for (int s = 0; s < spp; ++s) {
         uint32_t seed = base + s * 2246822519u;
@@ -3149,7 +3153,9 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
         Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
         float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0), pHit = f3(0, 0, 0);
         float pT = -1.f;
-        Lsum += tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT, pHit);
+        float3 L = tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT, pHit);
+        Lsum += L;
+        L2sum += L * L;
         Asum += alb;
         Nsum += nrm;
         if (pT > 0.f) {
@@ -3164,6 +3170,8 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     float blend = cam.blend;
     int idx = ly * cam.width + px; // accumulation buffers are tile-local
     accum[idx]       = accum[idx]       * (1.f - blend) + Lsum * inv * blend;
+    if (accumVar)
+        accumVar[idx] = accumVar[idx] * (1.f - blend) + L2sum * inv * blend;
     albedoAccum[idx] = albedoAccum[idx] * (1.f - blend) + Asum * inv * blend;
     normalAccum[idx] = normalAccum[idx] * (1.f - blend) + Nsum * inv * blend;
 

@@ -57,7 +57,8 @@ extern "C" __global__ void __raygen__renderFrame() {
     sky.originY=params.cam.originY;
     sky.originZ=params.cam.originZ;
     renderPixel(params.cam,params.world,(int)p.x,(int)p.y,
-                params.accum,params.albedo,params.normal,params.depth,sky);
+                params.accum,params.accumVar,params.albedo,params.normal,
+                params.depth,sky);
 }
 
 // voxel surfaces: built-in triangle intersection, closest hit writes payload
