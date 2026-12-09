@@ -454,6 +454,16 @@ target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelbench voxelrt_optix_ptx)
 
+# The convergence harness: reproduces the game's paused accumulation and
+# dumps the frame at chosen checkpoints, so the convergence curve can be
+# measured. It shares the scene setup with voxelbench (src/bench_scene.h) so
+# the two tools always look at the same world.
+add_executable(conv_bench src/conv_bench.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_link_libraries(conv_bench PRIVATE voxel_core)
+target_include_directories(conv_bench PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(conv_bench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(conv_bench voxelrt_optix_ptx)
 target_compile_options(voxelbench PRIVATE
     ${VOXELRT_CXX_O3}
     ${VOXELRT_CUDA_OPT})
