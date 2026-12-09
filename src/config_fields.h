@@ -50,6 +50,8 @@
        back to the raw accumulation instead of stopping at the filter bias. */ \
     X(denoiseFalloff,       "denoise_falloff",       16.f,   CFG_NO_F, CFG_NO_F, "%.0f") \
     X(denoiseMinStrength,   "denoise_min_strength",   0.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
+    X(denoiseVarianceGain,  "denoise_variance_gain",  1.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
+    X(denoiseVarianceMax,   "denoise_variance_max",   2.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
     X(maxAccumFrames,       "max_accum_frames",     230.f,   CFG_NO_F, CFG_NO_F, "%.0f") \
     /* Atmosphere: the Eclipse physical sky and its cloud layers */           \
     X(atmoSkyBrightness,    "atmo_sky_brightness",    1.f,   0.2f,     4.0f,    "%.2f") \

@@ -30,7 +30,8 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam);
 
 // Trace one frame with the RT3 acceleration structures.
 bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
-                float3* albedo, float3* normal, float* depth, cudaStream_t stream);
+                float3* accumVar, float3* albedo, float3* normal, float* depth,
+                cudaStream_t stream);
 
 // Release everything (context, structures, buffers).
 void rt3_shutdown();

@@ -632,6 +632,8 @@ static void renderLoadingGameFrame() {
     cam.denoiseRadius = g_cfg.denoiseRadius;
     cam.denoiseFalloff = g_cfg.denoiseFalloff;
     cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
     // An EMA of weight 0.12 holds about 1/0.12 paths: the filter stays at
     // its full strength here, the frame never converges.
     cam.accumSamples = rt_effective_samples(cam.blend, 1.f, 8.f);
@@ -2862,6 +2864,8 @@ void renderMenuFrame() {
     cam.denoiseRadius = g_cfg.denoiseRadius;
     cam.denoiseFalloff = g_cfg.denoiseFalloff;
     cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
     // The menu runs an EMA (or a hard replace on the first frame): the
     // effective sample count stays small, so the filter keeps its strength.
     cam.accumSamples = rt_effective_samples(cam.blend, 1.f, (float)g_menuAccum);
@@ -5162,6 +5166,8 @@ int main() {
         cam.denoiseRadius = g_cfg.denoiseRadius;
         cam.denoiseFalloff = g_cfg.denoiseFalloff;
         cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;

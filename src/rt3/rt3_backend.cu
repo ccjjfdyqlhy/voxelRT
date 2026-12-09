@@ -1113,7 +1113,8 @@ bool rt3_sync_device(const WorldGPU& gpu, const CamParams& cam) {
 }
 
 bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
-                float3* albedo, float3* normal, float* depth, cudaStream_t stream) {
+                float3* accumVar, float3* albedo, float3* normal, float* depth,
+                cudaStream_t stream) {
     if (!g.ok || !g.pipeline) return false;
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
