@@ -209,6 +209,8 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=86
 与实时硬件监控）、**CONTROLS**（按键绑定）和 **LEGAL**。
 
 **INTERFACE** 还负责主页背景：**HOME BACKGROUND** 可选光线追踪沙盒或幻灯片。
+沙盒背景在场景加载完成后立刻释放——它自己的窗口镜像、chunk 缓存和探针缓存
+和主游戏世界一样大，不能跟主游戏抢内存；回到主页时再重新建好。
 幻灯片会扫描可执行文件旁边的 `config/slideshow` 目录里的 PNG，把图片放进去后
 按 **RESCAN** 即可识别。**SLIDE SECONDS** 是每张停留的秒数，**SLIDE ORDER**
 可选顺序或随机，切换时用 0.5 秒的渐黑再渐亮。
