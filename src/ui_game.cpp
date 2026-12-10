@@ -100,7 +100,6 @@ struct DragItem {
     bool active = false;
     int  src = 0;
     int  idx = -1;
-    int  pressX = 0, pressY = 0;   // press point (click vs drag decision)
     Item it{};
 };
 DragItem g_drag;
@@ -262,13 +261,12 @@ const char* uiSelectedLabel() { return itemLabel(g_slots[g_sel]); }
 // ------------------------------------------------------------ drag & drop
 // A press on a catalog entry or a filled slot picks the item up; the release
 // decides: a slot cell receives it (the catalog is an endless source,
-// slot-to-slot swaps), a press+release on the same catalog cell keeps the
-// classic assign-to-selected-slot, anywhere else cancels.
-static void dragStart(int src, int idx, const Item& it, int x, int y) {
+// slot-to-slot swaps), anywhere else cancels. A click on a catalog entry
+// therefore does NOTHING - the item only lands where it is dropped.
+static void dragStart(int src, int idx, const Item& it) {
     g_drag.active = true;
     g_drag.src = src;              // 0 catalog entry, 1 inventory cell, 2 hotbar
     g_drag.idx = idx;
-    g_drag.pressX = x; g_drag.pressY = y;
     g_drag.it = it;
 }
 // which slot is under the point: kind 0 = hotbar index, 1 = inventory index
@@ -287,12 +285,6 @@ static int dropTarget(int x, int y, int& kind) {
 static void dragResolve(int x, int y) {
     DragItem d = g_drag;
     g_drag = DragItem{};
-    // a click on the very same catalog cell keeps the classic behaviour
-    if (d.src == 0 && x - d.pressX > -6 && x - d.pressX < 6 &&
-        y - d.pressY > -6 && y - d.pressY < 6) {
-        g_slots[g_sel] = d.it;
-        return;
-    }
     int kind = 0;
     int idx = dropTarget(x, y, kind);
     if (idx < 0) return;              // dropped outside every slot: cancel
@@ -370,7 +362,7 @@ void uiGameClick(int x, int y) {
         if (inRect(x, y, sx, sy, slotPx(), slotPx())) {
             g_sel = i;
             if (g_catalog && g_slots[i].mat != MAT_EMPTY)
-                dragStart(2, i, g_slots[i], x, y);
+                dragStart(2, i, g_slots[i]);
             return;
         }
     }
@@ -391,7 +383,7 @@ void uiGameClick(int x, int y) {
         if (!cellRect(i, cx, cy)) continue;
         if (inRect(x, y, cx, cy, CELL_W, CELL_H)) {
             const CatEntry& e = g_catEntries[g_catFiltered[i]];
-            dragStart(0, g_catFiltered[i], Item{ e.mat, e.shape }, x, y);
+            dragStart(0, g_catFiltered[i], Item{ e.mat, e.shape });
             return;
         }
     }
@@ -401,7 +393,7 @@ void uiGameClick(int x, int y) {
             int cx, cy; invCellRect(r, c, cx, cy);
             if (!inRect(x, y, cx, cy, BSLOT, BSLOT)) continue;
             if (g_inv[r * 9 + c].mat != MAT_EMPTY)
-                dragStart(1, r * 9 + c, g_inv[r * 9 + c], x, y);
+                dragStart(1, r * 9 + c, g_inv[r * 9 + c]);
             return;
         }
 }
@@ -592,9 +584,10 @@ void uiGameDraw() {
         }
     }
 
-    const char* foot = "E/Esc close   X clear slot   drag to a slot (click = hotbar)";
+    // the hint line, in the panel's bottom band
+    const char* foot = "E/Esc close   X clear slot   drag into a slot";
     if (catMaxScroll() > 0)
-        foot = "wheel scroll   E/Esc close   drag to a slot (click = hotbar)";
+        foot = "wheel scroll   E/Esc close   drag into a slot";
     if (hoverName) foot = hoverName;
     setCol(0.85f, 0.85f, 0.60f, 1.f);
     drawText(panelX() + PAD + 0.f, panelY() + PAD + 4.f, 1.0f, foot);

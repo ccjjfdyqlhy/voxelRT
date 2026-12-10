@@ -471,10 +471,14 @@ void uiSetMouse(int x, int yTop) {
     if (g_lmbDown) uiOptionsMouseDrag();  // slider drags follow the mouse
 }
 
-void uiMouseUp(int x, int y) {
+void uiMouseUp(int x, int yTop) {
     g_lmbDown = false;
     uiOptionsMouseUp();
-    uiGameMouseUp(x, y);   // resolves an item drag, if one is held
+    // The screens work in bottom-origin coordinates (the mouse y is flipped
+    // once, in uiSetMouse and in uiClick). The release arrives in top-origin,
+    // so it has to be flipped here as well: an unflipped y made every item
+    // drop land on an empty spot and the target slot stayed empty.
+    uiGameMouseUp(x, yTop >= 0 ? g_winH - yTop : yTop);
 }
 
 void uiClick(int x, int yTop) {
