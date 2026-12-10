@@ -36,6 +36,16 @@ struct FluidParticle {
     bool asleep = false;
 };
 
+// The state of the fluid.
+//
+//   Flowing  the fluid is physical: its particles move, the sand falls and
+//            the water spreads.
+//   Settled  the fluid has come to rest. It is baked: the simulation stops
+//            and the fluid waits for the world around it to change. A block
+//            broken or placed next to it wakes it up again - it flows until
+//            it reaches a new steady state and then bakes once more.
+enum class FluidState { Idle, Flowing, Settled };
+
 class FluidSim {
 public:
     // Maximum number of small particles. The tick rate is fixed, so a big
@@ -70,6 +80,9 @@ public:
     bool     active() const {
         return !m_particles.empty() || !m_sources.empty() || !m_owned.empty();
     }
+    // the fluid's state (see FluidState)
+    FluidState state() const { return m_state; }
+    bool settled() const { return m_state == FluidState::Settled; }
     size_t   cellCount() const { return m_owned.size(); }
     size_t   particleCount() const { return m_particles.size(); }
     size_t   sourceCount() const { return m_sources.size(); }
@@ -97,6 +110,16 @@ private:
     uint8_t worldMat(World& w, int64_t x, int64_t y, int64_t z) const;
     uint8_t smallMat(World& w, int64_t sx, int64_t sy, int64_t sz) const;
 
+    // ---- the wake-up: the world changed next to the fluid
+    // The world's edit log is drained every tick; an edit that touches the
+    // fluid wakes the particles next to it, and the fluid becomes physical
+    // again until it settles.
+    bool wakeFromEdits(World& w);
+    bool editTouchesFluid(const WorldEdit& e) const;
+    bool wakeNear(const WorldEdit& e);
+    // the bounding box of the cells the fluid owns (absolute small cells)
+    void updateBounds();
+
     void refreshSources(World& w);
     void convertSources(World& w, float3 viewPos);
     void stepParticles(World& w, float dt, float3 viewPos);
@@ -114,4 +137,7 @@ private:
     uint64_t m_ticks = 0;
     bool    m_clear = false;
     float   m_waterLifetime = WATER_LIFETIME;
+    FluidState m_state = FluidState::Idle;
+    int64_t m_boxX0 = 0, m_boxY0 = 0, m_boxZ0 = 0;
+    int64_t m_boxX1 = -1, m_boxY1 = -1, m_boxZ1 = -1;
 };
