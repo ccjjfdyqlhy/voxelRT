@@ -35,17 +35,6 @@ dist/
 .zcode/
 tempate_shader/
 
-# docs/ is local-only by default; keep only what the README front page links to
-docs/*
-!docs/images/
-docs/images/*
-!docs/images/*.png
-!docs/particle-physics.md
-!docs/render-optimization.md
-!docs/rt-core-engine-plan.md
-!docs/water.md
-!docs/windows-port.md
-# design plans (docs/plans/) are tracked: they are the deliverables of the
-# investigation branches and must survive a checkout
-!docs/plans/
-!docs/plans/*.md
+# docs/ is local only: the folder is kept on this machine and is not in
+# the repository
+docs/
