@@ -142,7 +142,10 @@ procedurally generated world and arbitrary-precision coordinates.
   A placed water or sand block breaks into 8^3 small particles. The particles
   are the authoritative state and are voxelized back for rendering and saving;
   water spreads into a layer and evaporates in clear weather, sand keeps a
-  pile with an angle of repose. The sea and the lakes are scenery:
+  pile with an angle of repose. A fluid that comes to rest is *baked*: it
+  stops simulating and waits for the world. A block broken or placed next to
+  it wakes it up again: the pool flows into the hole, the sand falls, and it
+  bakes once more when it has settled. The sea and the lakes are scenery:
   they are not sources and never drain. Sources are journalled with the save,
   the flow
   they produce is derived (and carried by the chunk snapshots), so a reload
@@ -172,15 +175,21 @@ procedurally generated world and arbitrary-precision coordinates.
   collapses it and **swaps** the cell under the cursor with the hotbar slot
   (the cursor starts on the hotbar itself — no scroll, no swap). With the
   catalog open (`E`) the whole backpack shows above the hotbar and items
-  **drag** from the catalog into any slot (or move between slots); a plain
-  click on a catalog entry still assigns it to the selected hotbar slot.
+  **drag** from the catalog into any slot (or move between slots); a click
+  on a catalog entry does nothing on its own. The item only lands where it
+  is dropped. The catalog is a scrollable grid with category tabs (the
+  wheel scrolls it), and the window is laid out in bands (title, tabs, grid,
+  backpack, hint line) so nothing ever overlaps.
   The backpack persists with the scene (`state.bin`, `VWS5`).
 - **Voxel rigid bodies**: a physicalized region becomes one body — mass
   from the voxel count, centre of mass and box inertia from the voxel
   distribution, quaternion orientation. Collisions resolve with impulses
   applied at the contact point (a corner hit spins the body), body-to-body
   impulse exchange conserves momentum exactly, and bodies sleep and bake
-  back into the save when they settle. The player is a physical entity of
+  back into the save when they settle. A body the player created (the
+  DEFINE tool's HAND, the console's `bodies spawn`) is never baked: it stays
+  a physical entity, keeps its cells in the world and can be grabbed and
+  shoved again at any time. The player is a physical entity of
   mass 2.0: shoving a light crate barely slows you, a falling body carries
   real momentum.
 - **Per-material ground physics**: every material carries a friction
@@ -317,7 +326,11 @@ preview), **HARDWARE** (GPU strategy and the live hardware monitor),
 **CONTROLS** (key bindings) and **LEGAL**.
 
 **INTERFACE** also chooses the main-menu background: **HOME BACKGROUND** is
-the ray-traced sandbox or a slideshow. The slideshow scans
+the ray-traced sandbox or a slideshow. The sandbox backdrop is released as
+soon as a scene is loaded - it holds a window mirror, a chunk cache and a
+probe cache as big as the game's, and it must not compete with the game
+world for that memory; the menu builds it again when it is shown. The
+slideshow scans
 `config/slideshow` next to the executable for PNG files, so you can drop your
 own images there and press **RESCAN** to pick them up. **SLIDE SECONDS** sets
 the dwell time, **SLIDE ORDER** chooses sequential or random playback, and

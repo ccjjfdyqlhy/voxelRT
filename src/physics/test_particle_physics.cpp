@@ -420,6 +420,136 @@ static void testFluidParticles() {
     check(fluid.momentum().y < 0.f, "the fluid momentum ledger records it");
 }
 
+
+// A settled pool is baked: the simulation stops and the fluid waits for the
+// world around it to change. A block broken under it wakes it up again: the
+// water falls into the hole, and once it comes to rest it bakes once more.
+static void testFluidWakesOnWorldChange() {
+    printf("fluid wakes up on a world change\n");
+    World w;
+    w.init();
+    w.setWindowChunks(8);
+    w.winCX = 0; w.winCY = 0; w.winCZ = 0;
+    for (int x = -6; x <= 6; ++x)
+        for (int z = -6; z <= 6; ++z) {
+            w.setLargeAbs(x, 0, z, MAT_STONE);          // the floor
+            for (int y = 1; y <= 10; ++y) w.setLargeAbs(x, y, z, MAT_EMPTY);
+        }
+    // a pocket walled in on four sides
+    for (int x = -3; x <= 3; ++x)
+        for (int z = -3; z <= 3; ++z) {
+            if (x > -2 && x < 2 && z > -2 && z < 2) continue;
+            w.setLargeAbs(x, 1, z, MAT_STONE);
+        }
+    w.windowDirty = true;
+    // the water in the pocket
+    w.setLargeAbs(0, 1, 0, MAT_WATER);
+    w.addWaterSourceAbs(0, 1, 0);
+    FluidSim fluid;
+    fluid.invalidateSources();
+    for (int i = 0; i < 600; ++i)   // 10 s: the pool comes to rest
+        fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    printf("  state after settling: %d  particles=%zu\n",
+           (int)fluid.state(), fluid.particleCount());
+    check(fluid.settled(), "the pool settles and is baked (it stops simulating)");
+    float lowest = 1e30f;
+    for (const FluidParticle& p : fluid.particles())
+        lowest = fminf(lowest, (float)p.py);
+    printf("  lowest particle y=%.3f (the floor's top is 1.0)\n", lowest);
+    check(lowest > 0.8f, "the water rests on the floor");
+
+    // break the floor under the pool: the water must fall into the hole
+    w.setLargeAbs(0, 0, 0, MAT_EMPTY);
+    fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    printf("  state after the change: %d\n", (int)fluid.state());
+    check(!fluid.settled(),
+          "the baked pool wakes up when the world below it changes");
+    for (int i = 0; i < 300; ++i)
+        fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    lowest = 1e30f;
+    for (const FluidParticle& p : fluid.particles())
+        lowest = fminf(lowest, (float)p.py);
+    printf("  lowest particle y=%.3f after the collapse\n", lowest);
+    check(lowest < 0.5f, "the water falls into the hole");
+    for (int i = 0; i < 600; ++i)
+        fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    printf("  state after settling again: %d\n", (int)fluid.state());
+    check(fluid.settled(), "the pool bakes again once it is at rest");
+}
+
+
+// The sand is a cellular automaton: a settled pile is baked as well, and it
+// falls again when the block under it is broken.
+static void testSandWakesOnWorldChange() {
+    printf("sand wakes up on a world change\n");
+    World w;
+    initFloorWorld(w);              // the floor is one layer at y=0
+    w.setLargeAbs(0, 1, 0, MAT_SAND);
+    w.addWaterSourceAbs(0, 1, 0);
+    FluidSim fluid;
+    fluid.invalidateSources();
+    for (int i = 0; i < 600; ++i)   // 10 s: the pile comes to rest
+        fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    printf("  state after settling: %d  particles=%zu\n",
+           (int)fluid.state(), fluid.particleCount());
+    check(fluid.settled(), "the sand pile settles and is baked");
+    float lowest = 1e30f;
+    for (const FluidParticle& p : fluid.particles())
+        lowest = fminf(lowest, (float)p.py);
+    printf("  lowest grain y=%.3f (the floor's top is 1.0)\n", lowest);
+    check(lowest > 0.8f, "the sand rests on the floor");
+    // break the floor under the pile: the sand has to fall into the hole
+    w.setLargeAbs(0, 0, 0, MAT_EMPTY);
+    fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    printf("  state after the change: %d\n", (int)fluid.state());
+    check(!fluid.settled(),
+          "the baked sand wakes up when the world below it changes");
+    for (int i = 0; i < 300; ++i)
+        fluid.tick(w, 1.f / 60.f, f3(0.5f, 1.5f, 0.5f));
+    lowest = 1e30f;
+    for (const FluidParticle& p : fluid.particles())
+        lowest = fminf(lowest, (float)p.py);
+    printf("  lowest grain y=%.3f after the collapse\n", lowest);
+    check(lowest < 0.5f, "the sand falls into the hole");
+}
+
+// A body the player created (the DEFINE tool's HAND, `bodies spawn`) stays
+// a physical entity: it is never baked into static terrain, it keeps its
+// cells in the mirror and it can be shoved again.
+static void testKeepPhysicalBodyIsNotBaked() {
+    printf("a player body is never baked\n");
+    World w;
+    initFloorWorld(w);
+    BoxSel sel;
+    sel.set(1, 2, 1, 2, 3, 2);
+    for (int z = 1; z <= 2; ++z)
+        for (int x = 1; x <= 2; ++x)
+            for (int y = 2; y <= 3; ++y) w.setLargeAbs(x, y, z, MAT_GOLD);
+    int idx = entityPhysicalize(w, sel, true);
+    check(idx >= 0, "the body spawns");
+    Player p; p.pos = f3(-50.f, 1.f, -50.f);
+    ParticleSystem ps; FluidSim fluid; phys::PhysicsWorld world;
+    world.setFixedStep(120.f);
+    for (int i = 0; i < 600; ++i)   // 10 s: it falls, lands and rests
+        world.step(w, p, ps, fluid, 1.f / 60.f, f3(0, -100.f, 0), f3(0, 1, 0));
+    VoxelBody* b = entityGet((size_t)idx);
+    printf("  body alive=%d asleep=%d keepPhysical=%d\n", b ? 1 : 0,
+           b ? (int)b->asleep : -1, b ? (int)b->keepPhysical : -1);
+    check(b != nullptr, "the resting body is not baked into the terrain");
+    if (!b) { entitiesClear(); return; }
+    check(b->keepPhysical, "the body is marked as a permanent physical body");
+    check(b->asleep, "the body rests (it is asleep, not dead)");
+    // it still occupies its cells in the world mirror
+    int stamped = 0;
+    for (int64_t key : b->stamped) { (void)key; ++stamped; }
+    printf("  stamped cells=%d\n", stamped);
+    check(stamped > 0, "the body keeps its cells in the mirror");
+    // and it can be shoved again
+    entityImpulse(idx, b->px, b->py, b->pz, f3(4.f, 0.f, 0.f));
+    check(!entityGet((size_t)idx)->asleep, "the body wakes up when it is shoved");
+    entitiesClear();
+}
+
 int main() {
     materials_load();
     testContactMomentum();
@@ -433,6 +563,9 @@ int main() {
     testWaterVsSand();
     testEvaporation();
     testFluidBudget();
+    testFluidWakesOnWorldChange();
+    testSandWakesOnWorldChange();
+    testKeepPhysicalBodyIsNotBaked();
     putchar('\n');
     printf(g_fail ? "PARTICLE TEST FAILED (%d)\n" : "PARTICLE TEST PASSED\n",
            g_fail);

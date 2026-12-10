@@ -22,6 +22,7 @@
 #include "core_types.h"
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <future>
 #include <atomic>
@@ -79,6 +80,14 @@ struct I64Key {
         return x == o.x && y == o.y && z == o.z;
     }
 };
+// One permanent edit of the world: the player broke or placed something.
+// The coordinates are absolute SMALL cells; a large block edit covers the
+// SUB_SCALE cells that start at (x, y, z).
+struct WorldEdit {
+    int64_t x = 0, y = 0, z = 0;
+    int     span = 1;   // 1 = one small cell, SUB_SCALE = a whole block
+};
+
 struct I64Hash {
     size_t operator()(const I64Key& k) const {
         uint64_t h = (uint64_t)k.x * 0x9E3779B97F4A7C15ULL;
@@ -179,6 +188,13 @@ public:
 
     void init();
 
+    // Release the world's memory: the chunk cache, the window mirrors, the
+    // probe cache and the far-LOD data. The world stays usable - init()
+    // brings it back - but it holds nothing while it is not needed. The
+    // menu's sandbox world uses this: it is only a backdrop and it must not
+    // compete with the game world for memory.
+    void unload();
+
     // render distance: set the cubic window size in chunks (clamped to
     // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
     void setWindowChunks(int c);
@@ -219,6 +235,15 @@ public:
     // periodic save cannot freeze transient geometry into the set snapshot.
     void setTransientWrites(bool on) { m_transientWrites = on; }
     bool transientWrites() const { return m_transientWrites; }
+
+    // ---- the recent edits
+    // Every permanent edit is logged here. The fluid simulation watches the
+    // log: a change next to a settled pool starts it flowing again (see
+    // physics/fluid.h). The transient writes - the fluid's own cells and a
+    // rigid body's stamps - are derived state and are NOT logged: they
+    // would wake the fluid all the time.
+    const std::deque<WorldEdit>& recentEdits() const { return m_edits; }
+    void clearRecentEdits() { m_edits.clear(); }
 
     // ---- water sources for the fluid simulation
     // The water the player places is a source: it feeds the simulation
@@ -403,6 +428,8 @@ private:
     // world.cpp); oversized windows run the GI fully fresh instead
     bool              m_probesEnabled = true;
     bool              m_transientWrites = false;
+    std::deque<WorldEdit> m_edits;   // the recent permanent edits
+    void recordEdit(int64_t x, int64_t y, int64_t z, int span);
 
     // one-entry read cache: physics queries cluster in a few chunks
     const Chunk* m_lastChunk = nullptr;

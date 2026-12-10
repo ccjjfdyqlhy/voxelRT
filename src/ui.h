@@ -93,10 +93,10 @@ bool uiWaitingForKey();    // options screen is capturing the next key press
 void uiBindKeySym(int ks); // assign (KEY_ESCAPE cancels)
 
 // ------------------------------------------------------------- input (X11 coords)
-void uiSetMouse(int x, int y);
-void uiClick(int x, int y);  // left button pressed
-void uiMouseUp(int x = -1, int y = -1); // left button released (ends drags);
-                                        // pass the X11 point to resolve item drops
+void uiSetMouse(int x, int yTop);
+void uiClick(int x, int yTop);  // left button pressed
+void uiMouseUp(int x = -1, int yTop = -1); // left button released (ends drags);
+                                           // pass the X11 point to resolve item drops
 
 // ------------------------------------------------------------- draw
 void uiDraw();               // after frame blit, before swap

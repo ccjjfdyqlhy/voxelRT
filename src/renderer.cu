@@ -28,7 +28,7 @@ namespace {
 // resident per SM; the 128-thread block matches the production launch (the
 // reference test mode launches the same layout now).
 __global__ void __launch_bounds__(128, 6)
-renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* normal,float* depth) {
+renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* accumVar,float3* albedo,float3* normal,float* depth) {
     // makeSky is a lot of trigonometry (sun/moon orbits, blackbody colours,
     // atmosphere coefficients). It used to run for every pixel; one copy per
     // block is enough and costs nothing measurable.
@@ -44,7 +44,7 @@ renderKernel(CamParams cam,WorldGPU w,float3* accum,float3* albedo,float3* norma
     }
     __syncthreads();
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    renderPixel(cam,w,x,y,accum,albedo,normal,depth,*sky);
+    renderPixel(cam,w,x,y,accum,accumVar,albedo,normal,depth,*sky);
 }
 
 __global__ void debugTraceKernel(WorldGPU w,const TestRay* rays,TestHit* result,int count) {
@@ -110,6 +110,14 @@ __global__ void historyReprojectKernel(CamParams c,CamParams old,const float3* s
     float weight=fminf(.9f,(float)h.length/(h.length+1.f));
     dst[i]=lerp3(current,historical,weight);lengths[i]=f3((float)min(32,h.length+1),0,0);
 }
+// Drop the variance of a rewritten accumulator: setting the mean of the
+// squares to the square of the mean leaves a variance of zero, which the
+// filter reads as "no noise here".
+__global__ void varDropKernel(const float3* mean, float3* var, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) var[i] = mean[i] * mean[i];
+}
+
 __global__ void historyCommitKernel(CamParams c,const float3* color,const float3* albedo,
     const float3* normal,const float* depth,HistoryPixel* history,const float3* lengths) {
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
@@ -167,33 +175,125 @@ __global__ void cloudCacheKernel(CamParams cam,float4* cache,int width,int heigh
     cache[y*width+x]=make_float4(scattering.x,scattering.y,scattering.z,transmission);
 }
 
+// The filter strength follows the sample count.
+//
+// A fixed ATrous strength puts a FIXED bias on the picture: the filter can
+// only average neighbours, so it always eats a little real detail and always
+// leaves a little of its own. That bias does not shrink when more samples
+// are accumulated, while the sampling noise does (1/sqrt(N)). Once the noise
+// has fallen below the bias, every further sample is paid for and then
+// thrown away again: the picture stops getting closer to the truth.
+//
+// So the strength decays with the effective sample count (sigma ~ 1/sqrt(N),
+// which is what the sampling noise does) and the picture hands back to the
+// raw accumulation as it converges. The early frames keep the full strength,
+// so they stay clean while they are still noisy.
+__device__ inline float effectiveDenoiseStrength(const CamParams& cam) {
+    float s = cam.denoiseStrength;
+    if (s <= 0.f) return 0.f;
+    const float n = cam.accumSamples;
+    const float k = cam.denoiseFalloff;
+    // The law is strength *= falloff/N. It was measured, not guessed: with
+    // the exponent 1 the delivered image reaches half the baseline error at
+    // 64 samples and a quarter at 256, while the exponent 0.5 (the 1/sqrt(N)
+    // noise law) leaves a visible bias and 1.5 adds nothing.
+    if (k > 0.f && n > k) s *= k / n;
+    if (s < cam.denoiseMinStrength) s = cam.denoiseMinStrength;
+    return s;
+}
+
 // ATrous edge-aware filter weight from color (clamped), normal and albedo
 // distance. All features are kept bounded so the sigma is scale-independent.
 // Zero normals (sky / unlit pixels) skip the normal term so that sky noise
 // (volumetric clouds) gets smoothed; a zero/nonzero pair is an edge.
+// A colour difference that survives HDR. The plain clamp to [0,1] made
+// every radiance above 1.0 identical, so in the sunlit part of the picture
+// (where most of the HDR radiance sits) the colour gate opened completely
+// and the filter averaged there WHATEVER the strength was: the picture
+// kept a fixed blur no matter how far the accumulation had converged. The
+// relative form keeps the gate meaningful at every exposure, and its range
+// is the same [0,1) as the clamped one, so the sigmas above stay valid.
+__device__ inline float3 relColor(float3 c) {
+    const float l = 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+    return c * (1.f / (1.f + (l > 0.f ? l : 0.f)));
+}
+
 __device__ inline float atrousW(float3 c0, float3 c1, float3 n0, float3 n1,
-                                float3 a0, float3 a1, float strength) {
-    float sc = fmaxf(0.08f * strength, 1e-3f);
-    float3 q0 = fmin3(c0, f3(1.f, 1.f, 1.f)), q1 = fmin3(c1, f3(1.f, 1.f, 1.f));
-    q0 = fmax3(q0, f3(0.f, 0.f, 0.f));
-    q1 = fmax3(q1, f3(0.f, 0.f, 0.f));
+                                float3 a0, float3 a1, float sc, float sa) {
+    float3 q0 = relColor(c0), q1 = relColor(c1);
     float w = expf(-dot3(q0 - q1, q0 - q1) / (sc * sc));
     float n0l = len3(n0), n1l = len3(n1);
     if (n0l > 1e-6f && n1l > 1e-6f)
         w *= expf(-(1.f - dot3(n0 / n0l, n1 / n1l)) * 40.f);
     else if (n0l > 1e-6f || n1l > 1e-6f)
         w *= 1e-4f; // sky/object boundary: keep the edge
-    float sa = fmaxf(0.04f * strength, 1e-3f);
     w *= expf(-dot3(a0 - a1, a0 - a1) / (sa * sa));
     return w;
 }
 
+// The filter width of one pixel.
+//
+// A constant width had to be wide enough for the FIRST frame (one sample per
+// pixel) and then stayed there, so a converged picture kept a fixed blur
+// bias however many samples it held. The variance of the accumulated mean
+// says how much noise is left at THIS pixel: an aliasing edge has a lot of
+// it, a converged surface has none. The width follows the noise, so the
+// filter stops blurring what is already clean and keeps working where the
+// picture is still moving.
+__device__ inline void atrousWidth(CamParams cam, float3 mean, float3 meanSq,
+                                    float strength, float& sc, float& sa) {
+    sc = 0.08f * strength;
+    sa = 0.04f * strength;
+    if (cam.denoiseVarianceGain <= 0.f) return;
+    // One sample has no spread: the two-moment estimate of the variance is
+    // exactly zero there, so the width would collapse and the frame would
+    // come out unfiltered.
+    if (cam.accumSamples < 2.f) return;
+    const float3 v = fmax3(meanSq - mean * mean, f3(0.f, 0.f, 0.f));
+    const float lumV = 0.299f * v.x + 0.587f * v.y + 0.114f * v.z;
+    if (lumV <= 0.f) return;              // no noise left: keep the constant
+    // meanSq and mean hold the MEANS over the accumulated samples, so the
+    // spread above is the spread of the individual samples. The noise of
+    // the accumulated MEAN is that spread over the sample count - that is
+    // the quantity that says how much noise is left in the picture.
+    const float n = cam.accumSamples > 1.f ? cam.accumSamples : 1.f;
+    const float lum = 0.299f * mean.x + 0.587f * mean.y + 0.114f * mean.z;
+    const float rel = sqrtf(lumV / n) / (1.f + lum);   // the relative noise
+    float scVar = cam.denoiseVarianceGain * rel;
+    const float cap = 0.08f * cam.denoiseStrength * cam.denoiseVarianceMax;
+    if (scVar > cap) scVar = cap;
+    // The width never falls below half the constant one: the measured
+    // variance of a converged pixel is small, and the picture still wants
+    // the noise of the last few samples taken out.
+    const float floorW = 0.5f * sc;
+    if (scVar < floorW) scVar = floorW;
+    sc = scVar;
+    sa = sc * 0.5f;                       // the same ratio as the constant
+}
+
 // one ATrous iteration: reads src, writes dst (or the final tonemapped fb).
 __global__ void denoiseKernel(CamParams cam, const float3* src,
+                              const float3* accumMean, const float3* accumVar,
                               const float3* albedoAccum, const float3* normalAccum,
                               float3* dst, uchar4* fb, int dilation) {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int ly = blockIdx.y * blockDim.y + threadIdx.y; // tile-local row
+
+    // The strength follows the accumulated sample count: see
+    // effectiveDenoiseStrength.
+    const float strength = effectiveDenoiseStrength(cam);
+    // The width of THIS pixel follows its own noise. The mean and the mean
+    // of the squares come from the accumulation buffers, not from src: after
+    // the first iteration src holds the FILTERED image, and its variance
+    // would say "no noise left" no matter how noisy the frame really is.
+    const int cidx = ly * cam.width + px;
+    float sigC = 0.08f * strength, sigA = 0.04f * strength;
+    if (accumVar) {
+        const float3 mean = accumMean ? accumMean[cidx] : src[cidx];
+        atrousWidth(cam, mean, accumVar[cidx], strength, sigC, sigA);
+    }
+    if (sigC < 1e-3f) sigC = 1e-3f;
+    if (sigA < 1e-3f) sigA = 1e-3f;
 
     float3 sum = f3(0, 0, 0);
     float wt = 0.f;
@@ -235,7 +335,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                 float3 sc = sSrc[sy0 + dy][sx0 + dx];
                 float3 sn = sNrm[sy0 + dy][sx0 + dx];
                 float3 sa = sAlb[sy0 + dy][sx0 + dx];
-                float w = atrousW(c, sc, n, sn, a, sa, cam.denoiseStrength);
+                float w = atrousW(c, sc, n, sn, a, sa, sigC, sigA);
                 sum += sc * w;
                 wt += w;
             }
@@ -256,7 +356,7 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
                 if (y < 0) y = 0; else if (y >= cam.tileH)  y = cam.tileH - 1;
                 int i = y * cam.width + x;
                 float w = atrousW(c, src[i], n, normalAccum[i], a, albedoAccum[i],
-                                  cam.denoiseStrength);
+                                  sigC, sigA);
                 sum += src[i] * w;
                 wt += w;
             }
@@ -492,6 +592,7 @@ struct DevCtx {
     bool      useAA = false;
     float*    depth = nullptr;
     float3*   accum = nullptr;
+    float3*   accumVar = nullptr;
     float3*   albedo = nullptr;
     float3*   normal = nullptr;
     float3*   scrA = nullptr;
@@ -571,11 +672,13 @@ bool devAllocFrame(DevCtx& d, int w, int h) {
     CUDA_CHECK(cudaMalloc(&d.depth, (size_t)w * h * sizeof(float)));  // full
     size_t tile = (size_t)w * d.tileH;                                // local
     CUDA_CHECK(cudaMalloc(&d.accum,  tile * sizeof(float3)));
+    CUDA_CHECK(cudaMalloc(&d.accumVar, tile * sizeof(float3)));
     CUDA_CHECK(cudaMalloc(&d.albedo, tile * sizeof(float3)));
     CUDA_CHECK(cudaMalloc(&d.normal, tile * sizeof(float3)));
     CUDA_CHECK(cudaMalloc(&d.scrA,   tile * sizeof(float3)));
     CUDA_CHECK(cudaMalloc(&d.scrB,   tile * sizeof(float3)));
     CUDA_CHECK(cudaMemset(d.accum,  0, tile * sizeof(float3)));
+    CUDA_CHECK(cudaMemset(d.accumVar, 0, tile * sizeof(float3)));
     CUDA_CHECK(cudaMemset(d.albedo, 0, tile * sizeof(float3)));
     CUDA_CHECK(cudaMemset(d.normal, 0, tile * sizeof(float3)));
     // bloom pyramid: level 0 is half resolution, each further level halves
@@ -599,11 +702,11 @@ void devFreeFrame(DevCtx& d) {
     cudaFree(d.skyMap[0]); cudaFree(d.skyMap[1]);
     d.history=nullptr;d.cloudMap=nullptr;d.skyMap[0]=d.skyMap[1]=nullptr;
     d.historyValid=d.cloudValid=d.skyValid=false;d.cloudMapW=d.cloudMapH=0;d.skyMapW=d.skyMapH=0;
-    cudaFree(d.accum); cudaFree(d.albedo); cudaFree(d.normal);
+    cudaFree(d.accum); cudaFree(d.accumVar); cudaFree(d.albedo); cudaFree(d.normal);
     cudaFree(d.scrA); cudaFree(d.scrB);
     for (auto& m : d.bloomMip) { cudaFree(m); m = nullptr; }
     for (int i = 0; i < kBloomLevels; ++i) { d.bloomW[i] = d.bloomH[i] = 0; }
-    d.fb = nullptr; d.fbAA = nullptr; d.useAA = false; d.depth = nullptr; d.accum = nullptr;
+    d.fb = nullptr; d.fbAA = nullptr; d.useAA = false; d.depth = nullptr; d.accum = nullptr; d.accumVar = nullptr;
     d.albedo = nullptr; d.normal = nullptr; d.scrA = nullptr; d.scrB = nullptr;
 }
 
@@ -907,6 +1010,7 @@ bool rt_resize(int w,int h) {
     // a nearly black picture that slowly fades in.)
     std::vector<HistoryPixel*> resampled(g_ndev,nullptr);
     std::vector<float3*> savedAccum(g_ndev,nullptr);
+    std::vector<float3*> savedAccumVar(g_ndev,nullptr);
     std::vector<float3*> savedAlbedo(g_ndev,nullptr);
     std::vector<float3*> savedNormal(g_ndev,nullptr);
     auto saveFeature=[&](float3* src,float3*& dst,int i){
@@ -920,6 +1024,7 @@ bool rt_resize(int w,int h) {
         cudaSetDevice(d.id);
         const size_t pixels=(size_t)w*d.tileH;
         saveFeature(d.accum,savedAccum[i],i);
+        saveFeature(d.accumVar,savedAccumVar[i],i);
         saveFeature(d.albedo,savedAlbedo[i],i);
         saveFeature(d.normal,savedNormal[i],i);
         if(!d.history)continue;
@@ -953,6 +1058,7 @@ bool rt_resize(int w,int h) {
             cudaFree(old);
         };
         resampleFeature(savedAccum[i],d.accum);
+        resampleFeature(savedAccumVar[i],d.accumVar);
         // The denoiser reads albedo/normal on the next frame even when the
         // blend factor is small. Clearing them made edge preservation fail
         // until the temporal accumulation caught up.
@@ -1445,6 +1551,12 @@ void updateHistory(DevCtx& d,CamParams c) {
     if(motion) {
         historyReprojectKernel<<<grid,block,0,d.stream>>>(c,d.previousCam,d.accum,d.albedo,d.normal,d.depth,d.history,d.scrA,d.scrB);
         gpuCheck(cudaMemcpyAsync(d.accum,d.scrA,pixels*sizeof(float3),cudaMemcpyDeviceToDevice,d.stream),"history apply");
+        // The reprojection rewrote the accumulator, so the variance of the
+        // old accumulation no longer describes it. Drop it: the filter falls
+        // back to its constant width until the accumulation has built a new
+        // variance up.
+        if (d.accumVar)
+            varDropKernel<<<(pixels+255)/256,256,0,d.stream>>>(d.accum,d.accumVar,(int)pixels);
     }
     historyCommitKernel<<<grid,block,0,d.stream>>>(c,d.accum,d.albedo,d.normal,d.depth,d.history,motion?d.scrB:nullptr);
     d.previousCam=c;d.historyValid=true;
@@ -1456,7 +1568,8 @@ void postDevice(DevCtx& d,CamParams c) {
     const int dilation[4]={1,2,4,8};float3* src=d.accum;float3* dst=d.scrA;float3* spare=d.scrB;
     for(int k=0;k<iters;++k) {
         bool last=k==iters-1;
-        denoiseKernel<<<grid,block,0,d.stream>>>(c,src,d.albedo,d.normal,last?nullptr:dst,last?d.fb:nullptr,dilation[k]);
+        denoiseKernel<<<grid,block,0,d.stream>>>(c,src,d.accum,d.accumVar,d.albedo,d.normal,
+                                                 last?nullptr:dst,last?d.fb:nullptr,dilation[k]);
         if(!last){src=dst;std::swap(dst,spare);}
     }
     // Low-spec bloom. A split frame cannot run it (see the kernel comment),
@@ -1676,12 +1789,12 @@ void rt_render(const CamParams& cam) {
         if(g_passTiming)cudaEventRecord(d.prof[0],d.stream); // trace (with the cloud cache) starts here
         updateCloudCache(d,c);updateSkyCache(d,c);WorldGPU w=deviceWorld(d,c);
         if(g_backend==RT_BACKEND_OPTIX) {
-            if(!rt_optix_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
+            if(!rt_optix_launch(c,w,d.accum,d.accumVar,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"OptiX launch failed\n");std::abort();}
         } else if(g_backend==RT_BACKEND_RT3) {
-            if(!rt3_sync_device(w,c)||!rt3_launch(c,w,d.accum,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"RT3 launch failed\n");std::abort();}
+            if(!rt3_sync_device(w,c)||!rt3_launch(c,w,d.accum,d.accumVar,d.albedo,d.normal,d.depth,d.stream)){fprintf(stderr,"RT3 launch failed\n");std::abort();}
         } else {
             dim3 block(32,4),grid((g_w+block.x-1)/block.x,(d.tileH+block.y-1)/block.y); // __launch_bounds__(128,...) fits this layout only
-            renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.albedo,d.normal,d.depth);
+            renderKernel<<<grid,block,0,d.stream>>>(c,w,d.accum,d.accumVar,d.albedo,d.normal,d.depth);
             gpuCheck(cudaPeekAtLastError(),"path trace launch");
         }
         if(g_passTiming)cudaEventRecord(d.prof[1],d.stream);

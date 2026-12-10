@@ -163,6 +163,45 @@ void World::init() {
     winCX = winCY = winCZ = 0;
 }
 
+// Release the world's memory. The chunk cache (with its sub-grids), the
+// window mirrors, the probe cache and the far-LOD bands are the big ones:
+// a menu backdrop that is not on screen must not hold a second copy of
+// them next to the game world's.
+void World::unload() {
+    if (m_farFuture.valid()) m_farFuture.wait();
+    m_farFuture = {};
+    m_far = FarLODData{};
+    m_farDirty = true;
+    m_farRefreshOnSlide = false;
+    m_cache.clear();                  // the visited chunks and their sub-grids
+    m_loadedSets.clear();
+    touchedSets.clear();
+    m_dirtyChunks.clear();
+    m_pendingChunks.clear();
+    m_pendingSlots.clear();
+    m_pendingMesh.clear();
+    m_forcedMesh.clear();
+    m_streamQueue.clear();
+    m_slotPool.clear(); m_slotPool.shrink_to_fit();
+    winMeta.clear(); winMeta.shrink_to_fit();
+    winLarge.clear(); winLarge.shrink_to_fit();
+    winSubdiv.clear(); winSubdiv.shrink_to_fit();
+    winPool.clear(); winPool.shrink_to_fit();
+    winSubMask.clear(); winSubMask.shrink_to_fit();
+    winProbes.clear(); winProbes.shrink_to_fit();
+    probeCache.clear();
+    m_pendingProbeSlots.clear();
+    winSpheres.clear();
+    spheres.clear();
+    waterSources.clear();
+    m_edits.clear();
+    m_lastChunk = nullptr;
+    m_cellReadyOn = false;
+    m_probesUploaded = false;
+    windowDirty = true;
+    m_fullUpload = true;
+}
+
 void World::setWindowChunks(int c) {
     if (c < 8) c = 8;
     if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
@@ -348,6 +387,14 @@ uint8_t World::voxelAtSmall(int sx, int sy, int sz) {
 }
 
 // ------------------------------------------------------------------ edits
+// The edit log is a bounded ring: the fluid simulation drains it every
+// tick, so it only has to survive one frame of play.
+void World::recordEdit(int64_t x, int64_t y, int64_t z, int span) {
+    constexpr size_t MAX_EDITS = 4096;
+    if (m_edits.size() >= MAX_EDITS) m_edits.pop_front();
+    m_edits.push_back(WorldEdit{x, y, z, span});
+}
+
 bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     int64_t cx = floorDiv(x, CHUNK), cy = floorDiv(y, CHUNK),
             cz = floorDiv(z, CHUNK);
@@ -362,9 +409,13 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     if (m != old && (matIsEmissive(m) || matIsEmissive(old)))
         invalidateLightProbes(x, y, z);
     c->dirty = true;
-    if (!m_transientWrites)
+    if (!m_transientWrites) {
         touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                                   floorDiv(cz, SET_CHUNKS)});
+        // the edit log: the fluid simulation watches it (a change next to a
+        // settled pool starts it flowing again)
+        recordEdit(x * SUB_SCALE, y * SUB_SCALE, z * SUB_SCALE, SUB_SCALE);
+    }
     // refresh the GPU window if this chunk is currently visible
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
@@ -404,9 +455,11 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
         invalidateLightProbes(floorDiv(sx, SUB_SCALE), floorDiv(sy, SUB_SCALE),
                               floorDiv(sz, SUB_SCALE));
     c->dirty = true;
-    if (!m_transientWrites)
+    if (!m_transientWrites) {
         touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
                                   floorDiv(cz, SET_CHUNKS)});
+        recordEdit(sx, sy, sz, 1);
+    }
     int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
     if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
         wz >= 0 && wz < winChunksZ && !windowDirty)

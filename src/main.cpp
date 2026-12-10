@@ -380,6 +380,16 @@ void ensureMenuWorld() {
     g_menuAccum = 1;
 }
 
+// Release the sandbox world behind the main menu. It is only a backdrop:
+// while the game runs it would hold a second window mirror, chunk cache and
+// probe cache - as big as the game's - for nothing. The menu rebuilds it
+// on demand (ensureMenuWorld), so it only exists while the menu is up.
+void unloadMenuWorld() {
+    if (!g_menuReady) return;
+    g_menuWorld.unload();
+    g_menuReady = false;
+}
+
 // ------------------------------------------------------------------ loading
 // Scene loading runs as a state machine inside the main loop so a progress
 // bar can be shown while the journal replays and the window is uploaded:
@@ -587,6 +597,12 @@ bool stepLoading() {
             uiResume();
             g_app = APP_GAME;
             g_loading = false;
+            // The sandbox world behind the main menu is only a backdrop. In
+            // SANDBOX mode it would hold a second window mirror, chunk
+            // cache and probe cache next to the game world's - it is
+            // released here, and the menu rebuilds it when it is shown
+            // again.
+            if (g_cfg.menuMode == 0) unloadMenuWorld();
             return true;
         }
     }
@@ -630,6 +646,13 @@ static void renderLoadingGameFrame() {
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.denoiseFalloff = g_cfg.denoiseFalloff;
+    cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
+    // An EMA of weight 0.12 holds about 1/0.12 paths: the filter stays at
+    // its full strength here, the frame never converges.
+    cam.accumSamples = rt_effective_samples(cam.blend, 1.f, 8.f);
     cam.rngSeed = g_cfg.rngSeed;
     cam.cloudCache = g_cfg.cloudCache;
     static int frame = 0;
@@ -996,6 +1019,7 @@ void backToMenu() {
     g_uiToastT = 0.f;
     g_app = APP_MENU;
     uiEnterMenu();
+    ensureMenuWorld();   // it was released when the game took over
     if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
         g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     else g_menuWorld.markGpuStale();
@@ -1684,7 +1708,10 @@ void handPhysicalize() {
         entitySetGrab(g_grabBody, false);
         g_grabBody = -1;
     }
-    int idx = entityPhysicalize(g_world, g_sel);
+    // keepPhysical: the body the player lifted stays a physical entity. It
+    // is never baked into static terrain when it comes to rest, so it can
+    // be grabbed and shoved again as long as it lives.
+    int idx = entityPhysicalize(g_world, g_sel, true);
     if (idx >= 0) g_sel.active = false;
 }
 
@@ -2027,10 +2054,17 @@ void processEvents() {
                 const Item* selItem = uiSelectedItem();
                 bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
                 bool blockSel = selItem && selItem->shape != SHAPE_SPHERE;
-                // wheel priority: Shift+wheel = sphere radius (when a sphere
-                // item is selected) or block size (when a block item is
-                // selected) > zoom-wheel > hotbar cycle
+                // wheel priority: the open item window owns the wheel (it
+                // scrolls the catalog) > the Alt column > Shift+wheel =
+                // sphere radius (when a sphere item is selected) or block
+                // size (when a block item is selected) > zoom-wheel > hotbar
+                // cycle
+                // the item window is only on the game screen: the options
+                // screen keeps the wheel when the catalog is open behind it
+                const bool catalogOpen = uiMenuOpen() && g_screen == SCR_GAME;
                 if (ev.wheel > 0) {
+                    // the item window owns the wheel while it is open
+                    if (catalogOpen) { uiCatalogScroll(-1); break; }
                     // the Alt column owns the wheel while it is open
                     if (gameKeys && uiInvPeek()) { uiInvNav(1); break; }
                     if (gameKeys && shiftB && sphereSel)
@@ -2039,9 +2073,9 @@ void processEvents() {
                         g_blockSize = (g_blockSize + 1) % 3; // up = larger
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
                     else if (uiOptionsOpen()) uiOptionsScroll(1);
-                    else if (uiMenuOpen()) uiCatalogScroll(-1);
                     else if (gameKeys) uiCycleSlot(-1);
                 } else {
+                    if (catalogOpen) { uiCatalogScroll(1); break; }
                     if (gameKeys && uiInvPeek()) { uiInvNav(-1); break; }
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
@@ -2049,7 +2083,6 @@ void processEvents() {
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
                     else if (uiOptionsOpen()) uiOptionsScroll(1);
-                    else if (uiMenuOpen()) uiCatalogScroll(1);
                     else if (gameKeys) uiCycleSlot(1);
                 }
                 break;
@@ -2808,6 +2841,7 @@ void drawToolHud() {
 
 // menu background: static camera over the demo world, time flowing
 void renderMenuFrame() {
+    ensureMenuWorld();   // it was released when the game took over
     uint64_t previous=g_menuWorld.renderVersion();
     g_menuWorld.setViewPosition(f3(24,9,92));
     g_menuWorld.setLOD(false,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks); // no LOD on the title scene
@@ -2855,6 +2889,13 @@ void renderMenuFrame() {
     cam.tonemapCurve = g_cfg.tonemapCurve;
     cam.denoiseStrength = g_cfg.denoiseStrength;
     cam.denoiseRadius = g_cfg.denoiseRadius;
+    cam.denoiseFalloff = g_cfg.denoiseFalloff;
+    cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
+    // The menu runs an EMA (or a hard replace on the first frame): the
+    // effective sample count stays small, so the filter keeps its strength.
+    cam.accumSamples = rt_effective_samples(cam.blend, 1.f, (float)g_menuAccum);
     cam.rngSeed = g_cfg.rngSeed;
     cam.cloudCache=g_cfg.cloudCache;
     cam.frame = g_menuAccum;
@@ -2979,9 +3020,10 @@ void drawDebugPanels() {
         snprintf(sm[2], 160, "wind %.2fx  precip %d at %.0f/s  day %02d:%02d",
                  (double)g_weather.windMul, g_weather.precip,
                  (double)g_weather.precipRate, mins / 60, mins % 60);
-        snprintf(sm[3], 160, "fluid %d cells  %d sources  %d ticks%s",
+        snprintf(sm[3], 160, "fluid %d cells  %d sources  %d ticks%s%s",
                  (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
-                 (int)g_fluid.ticksDone(), g_fluid.active() ? "" : " (idle)");
+                 (int)g_fluid.ticksDone(), g_fluid.active() ? "" : " (idle)",
+                 g_fluid.settled() ? " (settled)" : "");
         snprintf(sm[4], 160, "particles %d/%d  bodies %d",
                  g_particles.activeCount(), ParticleSystem::MAX_PARTICLES,
                  (int)entityCount());
@@ -4077,7 +4119,9 @@ void cmdBodies(int argc, char** argv) {
             for (int x = lx; x <= lx + 1; ++x)
                 for (int y = ly; y <= ly + 1; ++y)
                     g_world.setLargeLocal(x, y, z, MAT_GOLD);
-        int idx = entityPhysicalize(g_world, sel);
+        // keepPhysical: a spawned body stays physical, it is never baked
+        // into static terrain when it settles
+        int idx = entityPhysicalize(g_world, sel, true);
         if (idx < 0) { consoleLog("bodies spawn: could not physicalize", 1); return; }
         worldEdited();
         consoleLogf(3, "spawned 2x2x2 gold body #%d at %d %d %d", idx, lx, ly, lz);
@@ -4086,10 +4130,11 @@ void cmdBodies(int argc, char** argv) {
     consoleLogf(0, "%d rigid bodies", (int)entityCount());
     for (size_t i = 0; i < entityCount() && i < 16; ++i) {
         const VoxelBody* b = entityGet(i);
-        consoleLogf(0, "  [%d] mass %.1f  at %.1f %.1f %.1f  v %.1f %.1f %.1f %s",
+        consoleLogf(0, "  [%d] mass %.1f  at %.1f %.1f %.1f  v %.1f %.1f %.1f %s%s",
                     (int)i, b->mass, b->px, b->py, b->pz,
                     b->vel.x, b->vel.y, b->vel.z,
-                    b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"));
+                    b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"),
+                    b->keepPhysical ? "  (physical: never baked)" : "");
     }
 }
 
@@ -4100,10 +4145,12 @@ void cmdFluid(int argc, char** argv) {
         consoleLog("fluid: particles and written small cells cleared", 3);
         return;
     }
-    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s",
+    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s%s",
                 (int)g_fluid.cellCount(), (int)g_fluid.particleCount(),
                 (int)g_fluid.sourceCount(), (int)g_fluid.ticksDone(),
-                g_fluid.active() ? "" : "  (idle)");
+                g_fluid.active() ? "" : "  (idle)",
+                g_fluid.settled() ? "  (settled: baked, wakes up when the "
+                                   "world next to it changes)" : "");
 }
 
 void cmdStats(int, char**) {
@@ -4504,6 +4551,111 @@ int main() {
             const char* sui = std::getenv("VOXELRT_SMOKE_GAME_UI");
             if (sui && !strcmp(sui, "catalog")) {
                 uiSetMenuOpen(true);
+            } else if (sui && !strcmp(sui, "drag")) {
+                // The item drag, end to end: a click on a catalog entry must
+                // NOT fill a slot any more, and a drag from the entry onto a
+                // hotbar slot must fill it.
+                uiSetMenuOpen(true);
+                Item slots[9];
+                uiGetSlots(slots);
+                const uint8_t before = slots[0].mat;
+                int cx = 0, cy = 0, hx = 0, hy = 0;
+                if (uiGameCatalogCellRect(0, cx, cy)) {
+                    uiClick(cx, g_winH - cy);      // press the entry
+                    uiMouseUp(cx, g_winH - cy);    // release on the same entry
+                }
+                uiGetSlots(slots);
+                fprintf(stderr, "smoke: click on a catalog entry -> hotbar 1 %s\n",
+                        slots[0].mat == before ? "unchanged (ok)"
+                                               : "CHANGED (bug)");
+                if (uiGameCatalogCellRect(0, cx, cy) &&
+                    uiGameHotbarSlotRect(0, hx, hy)) {
+                    uiClick(cx, g_winH - cy);      // press the entry
+                    uiMouseUp(hx, g_winH - hy);    // release over the slot
+                }
+                uiGetSlots(slots);
+                fprintf(stderr, "smoke: drag onto the hotbar -> hotbar 1 %s\n",
+                        slots[0].mat == MAT_EMPTY ? "EMPTY (bug)"
+                                                  : "filled (ok)");
+                // the same drag into a backpack cell
+                Item inv[36];
+                uiGetInventory(inv);
+                if (uiGameCatalogCellRect(1, cx, cy) &&
+                    uiGameBackpackCellRect(4, hx, hy)) {
+                    uiClick(cx, g_winH - cy);
+                    uiMouseUp(hx, g_winH - hy);
+                }
+                uiGetInventory(inv);
+                fprintf(stderr, "smoke: drag into the backpack -> cell 5 %s\n",
+                        inv[4].mat == MAT_EMPTY ? "EMPTY (bug)" : "filled (ok)");
+                // the catalog scrolls: the first entry leaves the view and
+                // comes back when the list is scrolled back
+                int sx = 0, sy = 0;
+                const bool firstVisible = uiGameCatalogCellRect(0, sx, sy);
+                uiCatalogScroll(1);
+                const bool afterScroll = uiGameCatalogCellRect(0, sx, sy);
+                uiCatalogScroll(-1);
+                const bool backAgain = uiGameCatalogCellRect(0, sx, sy);
+                fprintf(stderr, "smoke: catalog scroll -> first entry %s\n",
+                        (firstVisible && !afterScroll && backAgain)
+                            ? "scrolls (ok)" : "BROKEN (bug)");
+                // the window's bands must not overlap
+                fprintf(stderr, "smoke: item window layout -> %s\n",
+                        uiGameLayoutOk() ? "no overlap (ok)"
+                                         : "OVERLAP (bug)");
+            } else if (sui && !strcmp(sui, "physicalize")) {
+                // The DEFINE tool's HAND: physicalize a selection into a
+                // rigid body and check that the body is a physical entity
+                // (it is never baked into static terrain).
+                g_tool = TOOL_DEFINE;
+                g_defineKind = DEFINE_HAND;
+                float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+                float3 fwd = playerForward(g_player);
+                Pick pk;
+                int lx = 0, ly = 0, lz = 0;
+                if (worldRaycast(g_world, eye, fwd, PICK_DIST, pk)) {
+                    lx = pk.cx + (int)pk.nx;
+                    ly = pk.cy + (int)pk.ny + 1;
+                    lz = pk.cz + (int)pk.nz;
+                } else {
+                    lx = (int)floorf(g_player.pos.x + fwd.x * 3.f);
+                    ly = (int)floorf(g_player.pos.y + 1.f);
+                    lz = (int)floorf(g_player.pos.z + fwd.z * 3.f);
+                }
+                for (int z = lz; z <= lz + 1; ++z)
+                    for (int x = lx; x <= lx + 1; ++x)
+                        for (int y = ly; y <= ly + 1; ++y)
+                            g_world.setLargeLocal(x, y, z, MAT_GOLD);
+                g_sel.set(lx, ly, lz, lx + 1, ly + 1, lz + 1);
+                handPhysicalize();
+                const VoxelBody* b = entityGet(0);
+                fprintf(stderr, "smoke: define tool physicalize -> %d body(s)%s\n",
+                        (int)entityCount(),
+                        (b && b->keepPhysical) ? ", physical (never baked) (ok)"
+                                               : " (BUG)");
+            } else if (sui && !strcmp(sui, "menuworld")) {
+                // The sandbox world behind the main menu is released as
+                // soon as the scene is loaded: it must not compete with the
+                // game world for memory.
+                fprintf(stderr, "smoke: menu world after the scene load -> %s\n",
+                        g_menuReady ? "still loaded (bug)"
+                                    : "released (ok)");
+            } else if (sui && !strcmp(sui, "menureturn")) {
+                // Going back to the menu rebuilds the sandbox world: it is
+                // the menu's backdrop again.
+                backToMenu();
+                fprintf(stderr, "smoke: back to the menu -> menu world %s\n",
+                        g_menuReady ? "rebuilt (ok)" : "missing (bug)");
+            } else if (sui && !strcmp(sui, "bodyspawn")) {
+                // the console's `bodies spawn`: the body must be a physical
+                // entity too (it is never baked into static terrain)
+                char* argv[] = { (char*)"bodies", (char*)"spawn" };
+                cmdBodies(2, argv);
+                const VoxelBody* b = entityGet(0);
+                fprintf(stderr, "smoke: bodies spawn -> %d body(s)%s\n",
+                        (int)entityCount(),
+                        (b && b->keepPhysical) ? ", physical (never baked) (ok)"
+                                               : " (BUG)");
             } else if (sui && !strcmp(sui, "inventory")) {
                 Item inv[36];
                 for (int i = 0; i < 36; ++i)
@@ -5150,6 +5302,10 @@ int main() {
         cam.tonemapCurve = g_cfg.tonemapCurve;
         cam.denoiseStrength = g_cfg.denoiseStrength;
         cam.denoiseRadius = g_cfg.denoiseRadius;
+        cam.denoiseFalloff = g_cfg.denoiseFalloff;
+        cam.denoiseMinStrength = g_cfg.denoiseMinStrength;
+        cam.denoiseVarianceGain = g_cfg.denoiseVarianceGain;
+        cam.denoiseVarianceMax = g_cfg.denoiseVarianceMax;
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
@@ -5180,6 +5336,13 @@ int main() {
             // neither mode shortens the budget: give the user's value back
             rt_set_trace_dist(g_cfg.traceDist);
         }
+        // How many paths the accumulator effectively averages. The denoiser
+        // scales its own strength with it, so the picture keeps getting
+        // closer to the truth instead of stopping at the filter bias. The
+        // clean-mode branch above may have replaced blend and spp, so this
+        // is computed after it.
+        cam.accumSamples = rt_effective_samples(cam.blend, (float)cam.spp,
+                                                (float)g_accumSamples);
         // the overlay stops the renderer as well (see above)
         const bool rendering = (!g_frozen || g_forceRender) && !suspended;
         if(rendering && !mapFullscreenOpen()){rt_render(cam);g_forceRender=false;}

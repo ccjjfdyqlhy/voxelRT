@@ -121,6 +121,10 @@ struct Config {
     int   tonemapCurve;     // TonemapCurve
     float denoiseStrength;  // ATrous edge sigma scale (0.4..2)
     int   denoiseRadius;    // ATrous iterations (0..4)
+    float denoiseFalloff;   // samples at which the filter starts to weaken
+    float denoiseMinStrength; // floor of the decaying filter strength
+    float denoiseVarianceGain; // the filter width follows the measured noise
+    float denoiseVarianceMax;  // cap of that width against the constant one
     unsigned rngSeed;       // 0 = animated per-frame seed, else fixed
     float maxAccumFrames;   // caps the effective accumulated sample count
                             // (230 = optimal; noise grows past it)

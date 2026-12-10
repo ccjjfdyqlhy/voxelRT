@@ -154,7 +154,20 @@ add_custom_command(
         ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu -o ${OPTIX_PTX}
-    DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu ${CMAKE_SOURCE_DIR}/src/render_device.cuh ${CMAKE_SOURCE_DIR}/src/renderer.h
+    # The PTX embeds sizeof(RtParams) (and the CamParams layout inside it),
+    # so ANY header that changes those layouts has to rebuild it: a stale PTX
+    # launches with a launch-parameter size the device does not expect and
+    # OptiX fails with 7001 (Invalid value). rt_api.h defines RtParams,
+    # core_types.h defines the float3/vector types it embeds, atmo.h and
+    # water.h define the parameter structs CamParams carries.
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/rt_optix_kernels.cu
+            ${CMAKE_SOURCE_DIR}/src/render_device.cuh
+            ${CMAKE_SOURCE_DIR}/src/renderer.h
+            ${CMAKE_SOURCE_DIR}/src/rt_api.h
+            ${CMAKE_SOURCE_DIR}/src/core_types.h
+            ${CMAKE_SOURCE_DIR}/src/atmo.h
+            ${CMAKE_SOURCE_DIR}/src/water.h
+            ${CMAKE_SOURCE_DIR}/src/backend.h
     COMMENT "Compiling OptiX device kernels to PTX"
     VERBATIM)
 add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
@@ -414,6 +427,26 @@ target_compile_options(platformtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME platform_layer COMMAND platformtest)
 set_tests_properties(platform_layer PROPERTIES TIMEOUT 60)
 
+# The wheel counts one notch per notch. The X11 wheel buttons send a press
+# AND a release, and counting both made every wheel click move the hotbar
+# two slots. The test fakes a wheel click with XTEST, so it needs an X
+# display (Xvfb is enough); without one it skips.
+if(NOT WIN32)
+    find_library(X11_XTEST_LIBRARY Xtst)
+    if(X11_XTEST_LIBRARY)
+        add_executable(wheeltest src/test_wheel.cpp ${VOXELRT_WINDOW_BACKEND})
+        target_include_directories(wheeltest PRIVATE src ${OPTIX_INCLUDE_DIR})
+        target_link_libraries(wheeltest PRIVATE X11 GL ${X11_XTEST_LIBRARY}
+                              ${CMAKE_DL_LIBS})
+        target_compile_options(wheeltest PRIVATE ${VOXELRT_CXX_O2})
+        add_test(NAME wheel_notch COMMAND wheeltest)
+        # 77 = "no X display, skipping" (the test needs a display; Xvfb is
+        # enough)
+        set_tests_properties(wheel_notch PROPERTIES TIMEOUT 60
+                            SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 # Adaptive-resolution controller state machine (CPU only). The controller
 # lives in adaptive.cpp now, so the test links it directly instead of a
 # private copy of main.cpp.
@@ -440,6 +473,17 @@ target_link_libraries(voxelbench PRIVATE voxel_core)
 target_include_directories(voxelbench PRIVATE src ${OPTIX_INCLUDE_DIR})
 target_link_libraries(voxelbench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
 add_dependencies(voxelbench voxelrt_optix_ptx)
+
+# The convergence harness: reproduces the game's paused accumulation and
+# dumps the frame at chosen checkpoints, so the convergence curve can be
+# measured. It shares the scene setup with voxelbench (src/bench_scene.h) so
+# the two tools always look at the same world.
+add_executable(conv_bench src/conv_bench.cpp src/rt_optix.cpp src/renderer.cu
+    src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
+target_link_libraries(conv_bench PRIVATE voxel_core)
+target_include_directories(conv_bench PRIVATE src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(conv_bench PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+add_dependencies(conv_bench voxelrt_optix_ptx)
 target_compile_options(voxelbench PRIVATE
     ${VOXELRT_CXX_O3}
     ${VOXELRT_CUDA_OPT})
@@ -457,7 +501,15 @@ add_custom_command(
         ${VOXELRT_WIN32_DEFINES}
         -I${CMAKE_SOURCE_DIR}/src -I${OPTIX_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu -o ${RT3_PTX}
+    # Same rule as the OptiX kernels: the PTX embeds the parameter layout,
+    # so every header that defines it has to be a dependency.
     DEPENDS ${CMAKE_SOURCE_DIR}/src/rt3/rt3_kernels.cu
+            ${CMAKE_SOURCE_DIR}/src/rt_api.h
+            ${CMAKE_SOURCE_DIR}/src/core_types.h
+            ${CMAKE_SOURCE_DIR}/src/atmo.h
+            ${CMAKE_SOURCE_DIR}/src/water.h
+            ${CMAKE_SOURCE_DIR}/src/renderer.h
+            ${CMAKE_SOURCE_DIR}/src/backend.h
     COMMENT "Compiling RT3 spike kernels to PTX"
     VERBATIM)
 add_custom_target(rt3_optix_ptx ALL DEPENDS ${RT3_PTX})
