@@ -103,6 +103,12 @@ void uiGameDraw();
 void uiGameClick(int x, int y);
 void uiGameMouseUp(int x, int y);   // resolves an item drag
 bool uiGameCatalogOpen();        // the item catalog (E) is showing
+// the item window's cells (the smoke checks drive the item drag through
+// them: press a catalog entry, release over a hotbar slot)
+bool uiGameCatalogCellRect(int index, int& x, int& y);
+bool uiGameHotbarSlotRect(int index, int& x, int& y);
+bool uiGameBackpackCellRect(int index, int& x, int& y);
+bool uiGameLayoutOk();       // the item window's bands do not overlap
 void uiGameReset();              // leaving the game for the menu
 // ui_main.cpp - the main menu and the startup title sequence
 void uiMainDraw();

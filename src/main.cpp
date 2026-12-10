@@ -2034,10 +2034,17 @@ void processEvents() {
                 const Item* selItem = uiSelectedItem();
                 bool sphereSel = selItem && selItem->shape == SHAPE_SPHERE;
                 bool blockSel = selItem && selItem->shape != SHAPE_SPHERE;
-                // wheel priority: Shift+wheel = sphere radius (when a sphere
-                // item is selected) or block size (when a block item is
-                // selected) > zoom-wheel > hotbar cycle
+                // wheel priority: the open item window owns the wheel (it
+                // scrolls the catalog) > the Alt column > Shift+wheel =
+                // sphere radius (when a sphere item is selected) or block
+                // size (when a block item is selected) > zoom-wheel > hotbar
+                // cycle
+                // the item window is only on the game screen: the options
+                // screen keeps the wheel when the catalog is open behind it
+                const bool catalogOpen = uiMenuOpen() && g_screen == SCR_GAME;
                 if (ev.wheel > 0) {
+                    // the item window owns the wheel while it is open
+                    if (catalogOpen) { uiCatalogScroll(-1); break; }
                     // the Alt column owns the wheel while it is open
                     if (gameKeys && uiInvPeek()) { uiInvNav(1); break; }
                     if (gameKeys && shiftB && sphereSel)
@@ -2046,9 +2053,9 @@ void processEvents() {
                         g_blockSize = (g_blockSize + 1) % 3; // up = larger
                     else if (zoomB) g_zoomLevel = fmaxf(0.06f, g_zoomLevel / 1.2f);
                     else if (uiOptionsOpen()) uiOptionsScroll(1);
-                    else if (uiMenuOpen()) uiCatalogScroll(-1);
                     else if (gameKeys) uiCycleSlot(-1);
                 } else {
+                    if (catalogOpen) { uiCatalogScroll(1); break; }
                     if (gameKeys && uiInvPeek()) { uiInvNav(-1); break; }
                     if (gameKeys && shiftB && sphereSel)
                         g_sphereRadius = fmaxf(0.125f, g_sphereRadius / 1.1f);
@@ -2056,7 +2063,6 @@ void processEvents() {
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
                     else if (uiOptionsOpen()) uiOptionsScroll(1);
-                    else if (uiMenuOpen()) uiCatalogScroll(1);
                     else if (gameKeys) uiCycleSlot(1);
                 }
                 break;
