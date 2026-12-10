@@ -36,7 +36,7 @@ cd "$ROOT" || exit 1
 
 SAVES="${VOXELRT_SAVES:-/home/darkstar/V2RT/saves}"
 SCENE="${VOXELRT_SCENE:-showcase}"
-OUT="${VOXELRT_OUT:-$ROOT/docs/images}"
+OUT="${VOXELRT_OUT:-$ROOT/images}"
 LIST="${1:-}"
 W="${W:-1280}"
 H="${H:-720}"

@@ -14,14 +14,14 @@
 <p align="right"><a href="README.md">English</a></p>
 
 <p align="center">
-  <img src="docs/images/hero.png" alt="石英拱桥从沙滩伸入路径追踪的湖面，四周是草地、沙滩与远山，天空湛蓝" width="900">
+  <img src="images/hero.png" alt="石英拱桥从沙滩伸入路径追踪的湖面，四周是草地、沙滩与远山，天空湛蓝" width="900">
 </p>
 
 <p align="center">
-  <img src="docs/images/sunset.png" alt="黄昏贴水面机位：桥梁与灯柱在水面留下倒影，浅滩透过半透明水体发亮" width="230">
-  <img src="docs/images/causeway.png" alt="沿桥轴正视：拱桥与它在静水中的倒影" width="230">
-  <img src="docs/images/aerial.png" alt="高空俯视：桥横跨在草地岸边与沙洲之间，这一带地形全部是程序化生成的" width="230">
-  <img src="docs/images/optix.png" alt="与主图同一机位、改用 OptiX 硬件光线追踪后端渲染的结果" width="230">
+  <img src="images/sunset.png" alt="黄昏贴水面机位：桥梁与灯柱在水面留下倒影，浅滩透过半透明水体发亮" width="230">
+  <img src="images/causeway.png" alt="沿桥轴正视：拱桥与它在静水中的倒影" width="230">
+  <img src="images/aerial.png" alt="高空俯视：桥横跨在草地岸边与沙洲之间，这一带地形全部是程序化生成的" width="230">
+  <img src="images/optix.png" alt="与主图同一机位、改用 OptiX 硬件光线追踪后端渲染的结果" width="230">
 </p>
 
 <p align="center">

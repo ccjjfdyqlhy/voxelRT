@@ -15,14 +15,14 @@ procedurally generated world and arbitrary-precision coordinates.
 <p align="right"><a href="README_zh.md">简体中文</a></p>
 
 <p align="center">
-  <img src="docs/images/hero.png" alt="A quartz arch bridge running from a sandy bank out over a path-traced lake, with grass, dunes and distant ridges under a blue sky" width="900">
+  <img src="images/hero.png" alt="A quartz arch bridge running from a sandy bank out over a path-traced lake, with grass, dunes and distant ridges under a blue sky" width="900">
 </p>
 
 <p align="center">
-  <img src="docs/images/sunset.png" alt="Dusk, close to the water: the bridge and its lamp posts reflected in the surface, a shallow sand bar glowing through the translucent water" width="230">
-  <img src="docs/images/causeway.png" alt="Looking straight down the axis of the arch, the bridge reflected in the still lake" width="230">
-  <img src="docs/images/aerial.png" alt="Aerial view: the bridge crosses the lake between a grassy shore and the sand bars, all of it procedurally generated" width="230">
-  <img src="docs/images/optix.png" alt="The same camera position as the hero shot, rendered with the OptiX hardware ray-tracing backend" width="230">
+  <img src="images/sunset.png" alt="Dusk, close to the water: the bridge and its lamp posts reflected in the surface, a shallow sand bar glowing through the translucent water" width="230">
+  <img src="images/causeway.png" alt="Looking straight down the axis of the arch, the bridge reflected in the still lake" width="230">
+  <img src="images/aerial.png" alt="Aerial view: the bridge crosses the lake between a grassy shore and the sand bars, all of it procedurally generated" width="230">
+  <img src="images/optix.png" alt="The same camera position as the hero shot, rendered with the OptiX hardware ray-tracing backend" width="230">
 </p>
 
 <p align="center">
