@@ -163,6 +163,45 @@ void World::init() {
     winCX = winCY = winCZ = 0;
 }
 
+// Release the world's memory. The chunk cache (with its sub-grids), the
+// window mirrors, the probe cache and the far-LOD bands are the big ones:
+// a menu backdrop that is not on screen must not hold a second copy of
+// them next to the game world's.
+void World::unload() {
+    if (m_farFuture.valid()) m_farFuture.wait();
+    m_farFuture = {};
+    m_far = FarLODData{};
+    m_farDirty = true;
+    m_farRefreshOnSlide = false;
+    m_cache.clear();                  // the visited chunks and their sub-grids
+    m_loadedSets.clear();
+    touchedSets.clear();
+    m_dirtyChunks.clear();
+    m_pendingChunks.clear();
+    m_pendingSlots.clear();
+    m_pendingMesh.clear();
+    m_forcedMesh.clear();
+    m_streamQueue.clear();
+    m_slotPool.clear(); m_slotPool.shrink_to_fit();
+    winMeta.clear(); winMeta.shrink_to_fit();
+    winLarge.clear(); winLarge.shrink_to_fit();
+    winSubdiv.clear(); winSubdiv.shrink_to_fit();
+    winPool.clear(); winPool.shrink_to_fit();
+    winSubMask.clear(); winSubMask.shrink_to_fit();
+    winProbes.clear(); winProbes.shrink_to_fit();
+    probeCache.clear();
+    m_pendingProbeSlots.clear();
+    winSpheres.clear();
+    spheres.clear();
+    waterSources.clear();
+    m_edits.clear();
+    m_lastChunk = nullptr;
+    m_cellReadyOn = false;
+    m_probesUploaded = false;
+    windowDirty = true;
+    m_fullUpload = true;
+}
+
 void World::setWindowChunks(int c) {
     if (c < 8) c = 8;
     if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
