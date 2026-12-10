@@ -172,8 +172,11 @@ procedurally generated world and arbitrary-precision coordinates.
   collapses it and **swaps** the cell under the cursor with the hotbar slot
   (the cursor starts on the hotbar itself — no scroll, no swap). With the
   catalog open (`E`) the whole backpack shows above the hotbar and items
-  **drag** from the catalog into any slot (or move between slots); a plain
-  click on a catalog entry still assigns it to the selected hotbar slot.
+  **drag** from the catalog into any slot (or move between slots); a click
+  on a catalog entry does nothing on its own. The item only lands where it
+  is dropped. The catalog is a scrollable grid with category tabs (the
+  wheel scrolls it), and the window is laid out in bands (title, tabs, grid,
+  backpack, hint line) so nothing ever overlaps.
   The backpack persists with the scene (`state.bin`, `VWS5`).
 - **Voxel rigid bodies**: a physicalized region becomes one body — mass
   from the voxel count, centre of mass and box inertia from the voxel
