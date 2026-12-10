@@ -326,7 +326,11 @@ preview), **HARDWARE** (GPU strategy and the live hardware monitor),
 **CONTROLS** (key bindings) and **LEGAL**.
 
 **INTERFACE** also chooses the main-menu background: **HOME BACKGROUND** is
-the ray-traced sandbox or a slideshow. The slideshow scans
+the ray-traced sandbox or a slideshow. The sandbox backdrop is released as
+soon as a scene is loaded - it holds a window mirror, a chunk cache and a
+probe cache as big as the game's, and it must not compete with the game
+world for that memory; the menu builds it again when it is shown. The
+slideshow scans
 `config/slideshow` next to the executable for PNG files, so you can drop your
 own images there and press **RESCAN** to pick them up. **SLIDE SECONDS** sets
 the dwell time, **SLIDE ORDER** chooses sequential or random playback, and
