@@ -142,7 +142,10 @@ procedurally generated world and arbitrary-precision coordinates.
   A placed water or sand block breaks into 8^3 small particles. The particles
   are the authoritative state and are voxelized back for rendering and saving;
   water spreads into a layer and evaporates in clear weather, sand keeps a
-  pile with an angle of repose. The sea and the lakes are scenery:
+  pile with an angle of repose. A fluid that comes to rest is *baked*: it
+  stops simulating and waits for the world. A block broken or placed next to
+  it wakes it up again: the pool flows into the hole, the sand falls, and it
+  bakes once more when it has settled. The sea and the lakes are scenery:
   they are not sources and never drain. Sources are journalled with the save,
   the flow
   they produce is derived (and carried by the chunk snapshots), so a reload
@@ -183,7 +186,10 @@ procedurally generated world and arbitrary-precision coordinates.
   distribution, quaternion orientation. Collisions resolve with impulses
   applied at the contact point (a corner hit spins the body), body-to-body
   impulse exchange conserves momentum exactly, and bodies sleep and bake
-  back into the save when they settle. The player is a physical entity of
+  back into the save when they settle. A body the player created (the
+  DEFINE tool's HAND, the console's `bodies spawn`) is never baked: it stays
+  a physical entity, keeps its cells in the world and can be grabbed and
+  shoved again at any time. The player is a physical entity of
   mass 2.0: shoving a light crate barely slows you, a falling body carries
   real momentum.
 - **Per-material ground physics**: every material carries a friction
