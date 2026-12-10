@@ -18,6 +18,7 @@
 
 #include <vector>
 #include <unordered_set>
+#include <climits>
 
 inline float4 f4q(float x, float y, float z, float w) {
     float4 q; q.x = x; q.y = y; q.z = z; q.w = w; return q;
@@ -43,6 +44,11 @@ struct VoxelBody {
     uint8_t surfaceMat = MAT_STONE; // dominant material: friction/drag source
 
     bool asleep = false;
+    // A body the player created (the DEFINE tool's HAND, the console's
+    // `bodies spawn`) stays physical: it is never baked back into static
+    // terrain, it keeps its cells in the world mirror and it can be grabbed
+    // and shoved again at any time.
+    bool keepPhysical = false;
     double restX = 1e30, restY = 1e30, restZ = 1e30; // last-frame COM (rest check)
     float warmup = 0.f;   // counts down; the rest check is off while > 0
     float sleepTimer = 0.f;
@@ -52,6 +58,9 @@ struct VoxelBody {
     // the mirror cells this body stamped last frame (absolute small coords)
     std::vector<int64_t> stamped;
     std::unordered_set<int64_t> stampedSet;
+    // the window origin the stamps belong to: when the window slides the
+    // mirror is rebuilt and the stamps have to be written again
+    int64_t stampOX = INT64_MIN, stampOY = INT64_MIN, stampOZ = INT64_MIN;
 };
 
 void entitiesClear();
@@ -63,7 +72,10 @@ VoxelBody* entityGet(size_t i);
 // physicalize the selection: capture voxels, clear them from the mirror
 // (journal untouched - the save keeps the originals until bake), spawn the
 // body with its real mass/COM. Returns the body index or -1.
-int entityPhysicalize(World& w, const BoxSel& sel);
+//
+// keepPhysical = true keeps the body a physical entity forever: it is
+// never baked into static terrain when it comes to rest.
+int entityPhysicalize(World& w, const BoxSel& sel, bool keepPhysical = false);
 
 // per-frame simulation + mirror stamping. eye/fwd drive the grab target.
 void entitiesTick(World& w, const Player& p, float dt, float3 eye, float3 fwd);

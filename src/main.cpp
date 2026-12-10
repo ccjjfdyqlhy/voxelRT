@@ -1691,7 +1691,10 @@ void handPhysicalize() {
         entitySetGrab(g_grabBody, false);
         g_grabBody = -1;
     }
-    int idx = entityPhysicalize(g_world, g_sel);
+    // keepPhysical: the body the player lifted stays a physical entity. It
+    // is never baked into static terrain when it comes to rest, so it can
+    // be grabbed and shoved again as long as it lives.
+    int idx = entityPhysicalize(g_world, g_sel, true);
     if (idx >= 0) g_sel.active = false;
 }
 
@@ -4098,7 +4101,9 @@ void cmdBodies(int argc, char** argv) {
             for (int x = lx; x <= lx + 1; ++x)
                 for (int y = ly; y <= ly + 1; ++y)
                     g_world.setLargeLocal(x, y, z, MAT_GOLD);
-        int idx = entityPhysicalize(g_world, sel);
+        // keepPhysical: a spawned body stays physical, it is never baked
+        // into static terrain when it settles
+        int idx = entityPhysicalize(g_world, sel, true);
         if (idx < 0) { consoleLog("bodies spawn: could not physicalize", 1); return; }
         worldEdited();
         consoleLogf(3, "spawned 2x2x2 gold body #%d at %d %d %d", idx, lx, ly, lz);
@@ -4107,10 +4112,11 @@ void cmdBodies(int argc, char** argv) {
     consoleLogf(0, "%d rigid bodies", (int)entityCount());
     for (size_t i = 0; i < entityCount() && i < 16; ++i) {
         const VoxelBody* b = entityGet(i);
-        consoleLogf(0, "  [%d] mass %.1f  at %.1f %.1f %.1f  v %.1f %.1f %.1f %s",
+        consoleLogf(0, "  [%d] mass %.1f  at %.1f %.1f %.1f  v %.1f %.1f %.1f %s%s",
                     (int)i, b->mass, b->px, b->py, b->pz,
                     b->vel.x, b->vel.y, b->vel.z,
-                    b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"));
+                    b->grabbed ? "GRABBED" : (b->asleep ? "asleep" : "awake"),
+                    b->keepPhysical ? "  (physical: never baked)" : "");
     }
 }
 
