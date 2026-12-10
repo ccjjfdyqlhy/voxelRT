@@ -380,6 +380,16 @@ void ensureMenuWorld() {
     g_menuAccum = 1;
 }
 
+// Release the sandbox world behind the main menu. It is only a backdrop:
+// while the game runs it would hold a second window mirror, chunk cache and
+// probe cache - as big as the game's - for nothing. The menu rebuilds it
+// on demand (ensureMenuWorld), so it only exists while the menu is up.
+void unloadMenuWorld() {
+    if (!g_menuReady) return;
+    g_menuWorld.unload();
+    g_menuReady = false;
+}
+
 // ------------------------------------------------------------------ loading
 // Scene loading runs as a state machine inside the main loop so a progress
 // bar can be shown while the journal replays and the window is uploaded:
@@ -587,6 +597,12 @@ bool stepLoading() {
             uiResume();
             g_app = APP_GAME;
             g_loading = false;
+            // The sandbox world behind the main menu is only a backdrop. In
+            // SANDBOX mode it would hold a second window mirror, chunk
+            // cache and probe cache next to the game world's - it is
+            // released here, and the menu rebuilds it when it is shown
+            // again.
+            if (g_cfg.menuMode == 0) unloadMenuWorld();
             return true;
         }
     }
@@ -1003,6 +1019,7 @@ void backToMenu() {
     g_uiToastT = 0.f;
     g_app = APP_MENU;
     uiEnterMenu();
+    ensureMenuWorld();   // it was released when the game took over
     if((int)g_cfg.renderDistChunks!=g_menuWorld.winChunksX)
         g_menuWorld.setWindowChunks((int)g_cfg.renderDistChunks);
     else g_menuWorld.markGpuStale();
@@ -2824,6 +2841,7 @@ void drawToolHud() {
 
 // menu background: static camera over the demo world, time flowing
 void renderMenuFrame() {
+    ensureMenuWorld();   // it was released when the game took over
     uint64_t previous=g_menuWorld.renderVersion();
     g_menuWorld.setViewPosition(f3(24,9,92));
     g_menuWorld.setLOD(false,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks); // no LOD on the title scene

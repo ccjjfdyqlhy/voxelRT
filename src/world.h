@@ -188,6 +188,13 @@ public:
 
     void init();
 
+    // Release the world's memory: the chunk cache, the window mirrors, the
+    // probe cache and the far-LOD data. The world stays usable - init()
+    // brings it back - but it holds nothing while it is not needed. The
+    // menu's sandbox world uses this: it is only a backdrop and it must not
+    // compete with the game world for memory.
+    void unload();
+
     // render distance: set the cubic window size in chunks (clamped to
     // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
     void setWindowChunks(int c);
