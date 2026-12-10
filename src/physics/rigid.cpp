@@ -475,7 +475,7 @@ int entityAtPoint(double x, double y, double z) {
     return -1;
 }
 
-int entityPhysicalize(World& w, const BoxSel& sel) {
+int entityPhysicalize(World& w, const BoxSel& sel, bool keepPhysical) {
     if (!sel.active) return -1;
     constexpr int maxLarge = 12;
     if (sel.sx() > maxLarge || sel.sy() > maxLarge || sel.sz() > maxLarge) return -1;
@@ -562,6 +562,7 @@ int entityPhysicalize(World& w, const BoxSel& sel) {
                     w.setSmallLocal(lx, ly, lz, MAT_EMPTY);
             }
     (void)limx; (void)limy; (void)limz;
+    b.keepPhysical = keepPhysical;
     g_bodies.push_back(std::move(b));
     return (int)g_bodies.size() - 1;
 }
@@ -600,6 +601,63 @@ bool entityIsGrabbed(int idx) {
     return idx >= 0 && idx < (int)g_bodies.size() && g_bodies[idx].grabbed;
 }
 
+// Write the body's cells into the world mirror (no journaling). The body is
+// transient visual geometry: it is stamped every frame and retired again
+// when it moves, so the save never freezes it into the terrain.
+void stampBody(World& w, VoxelBody& b) {
+    const bool oldTransient = w.transientWrites();
+    w.setTransientWrites(true);
+    const double ox = w.originX(), oy = w.originY(), oz = w.originZ();
+    M3 R = quatMat(b.q);
+    const float S = SMALL_SIZE;
+    const int64_t obx = w.originBlockX() * (int64_t)SUB_SCALE,
+                  oby = w.originBlockY() * (int64_t)SUB_SCALE,
+                  obz = w.originBlockZ() * (int64_t)SUB_SCALE;
+    int limx = w.winChunksX * CHUNK * SUB_SCALE, limy = w.winChunksY * CHUNK * SUB_SCALE,
+        limz = w.winChunksZ * CHUNK * SUB_SCALE;
+    for (int z = b.oz0; z < b.oz1; ++z)
+        for (int y = b.oy0; y < b.oy1; ++y)
+            for (int x = b.ox0; x < b.ox1; ++x) {
+                uint8_t m = b.cells[((size_t)z * b.ey + y) * b.ex + x];
+                if (m == MAT_EMPTY) continue;
+                // interior voxels (all 6 neighbours solid) never touch
+                // the world or the player: skip the transform + stamp
+                if (x > b.ox0 && x < b.ox1 - 1 && y > b.oy0 &&
+                    y < b.oy1 - 1 && z > b.oz0 && z < b.oz1 - 1 &&
+                    b.cells[((size_t)z * b.ey + y) * b.ex + x - 1] &&
+                    b.cells[((size_t)z * b.ey + y) * b.ex + x + 1] &&
+                    b.cells[((size_t)(z - 1) * b.ey + y) * b.ex + x] &&
+                    b.cells[((size_t)(z + 1) * b.ey + y) * b.ex + x] &&
+                    b.cells[((size_t)z * b.ey + y - 1) * b.ex + x] &&
+                    b.cells[((size_t)z * b.ey + y + 1) * b.ex + x])
+                    continue;
+                float3 lc = f3((x + 0.5f - b.comLocal.x) * S,
+                               (y + 0.5f - b.comLocal.y) * S,
+                               (z + 0.5f - b.comLocal.z) * S);
+                float3 r = mul(R, lc);
+                double wx2 = (b.px - ox) + r.x, wy2 = (b.py - oy) + r.y,
+                       wz2 = (b.pz - oz) + r.z;
+                int lx = (int)floorf((float)wx2 * SUB_SCALE);
+                int ly = (int)floorf((float)wy2 * SUB_SCALE);
+                int lz = (int)floorf((float)wz2 * SUB_SCALE);
+                if (lx < 0 || ly < 0 || lz < 0 || lx >= limx || ly >= limy ||
+                    lz >= limz)
+                    continue;
+                // The body is transient visual geometry. Never overwrite
+                // an existing terrain / building sub-cell; its old
+                // clearStamps() then punched a hole in the world.
+                if (w.voxelAtSmall(lx, ly, lz) != MAT_EMPTY) continue;
+                if (!w.setSmallLocal(lx, ly, lz, m)) continue;
+                int64_t ax2 = obx + lx, ay2 = oby + ly, az2 = obz + lz;
+                b.stamped.push_back(cellKey(ax2, ay2, az2));
+            }
+    b.stampedSet.insert(b.stamped.begin(), b.stamped.end());
+    b.stampOX = w.originBlockX();
+    b.stampOY = w.originBlockY();
+    b.stampOZ = w.originBlockZ();
+    w.setTransientWrites(oldTransient);
+}
+
 void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fwd) {
     static const bool prof = std::getenv("VOXELRT_ENT_PROF") != nullptr;
     auto profT0 = std::chrono::steady_clock::now();
@@ -607,8 +665,24 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
     for (size_t bi = 0; bi < g_bodies.size(); ++bi) {
         VoxelBody& b = g_bodies[bi];
         if (b.dead) continue;
+        if (b.asleep && !b.grabbed) {
+            // A body that must stay physical keeps its cells in the mirror:
+            // it is still a solid block the player can stand on and shove.
+            // It does not move, so its stamps stay valid - unless the
+            // window slid and the mirror was rebuilt without them.
+            if (b.keepPhysical) {
+                if (b.stampOX != w.originBlockX() ||
+                    b.stampOY != w.originBlockY() ||
+                    b.stampOZ != w.originBlockZ()) {
+                    clearStamps(w, b);
+                    stampBody(w, b);
+                }
+            } else {
+                clearStamps(w, b);       // a sleeping body is no solid wall
+            }
+            continue;                    // still until touched again
+        }
         clearStamps(w, b);
-        if (b.asleep && !b.grabbed) continue; // still until touched again
 
         // ---- forces
         // air drag: linear, scaled by the surface material (foliage floats
@@ -798,59 +872,21 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
                 b.asleep = true;
                 b.vel = f3(0, 0, 0);
                 b.angvel = f3(0, 0, 0);
+                // A body the player created (the DEFINE tool's HAND, the
+                // console's `bodies spawn`) stays a physical entity: it is
+                // never baked into static terrain. It keeps its cells in the
+                // mirror and can be grabbed and shoved again at any time.
+                if (b.keepPhysical) {
+                    stampBody(w, b);      // it stays visible and solid
+                    continue;
+                }
                 bakeBody(w, b);           // journal the settled pose, then die
                 continue;
             }
         } else b.sleepTimer = 0.f;
 
         // ---- stamp this frame's cells into the mirror (no journaling)
-        const bool oldTransient = w.transientWrites();
-        w.setTransientWrites(true);
-        M3 R = quatMat(b.q);
-        const float S = SMALL_SIZE;
-        const int64_t obx = w.originBlockX() * (int64_t)SUB_SCALE,
-                      oby = w.originBlockY() * (int64_t)SUB_SCALE,
-                      obz = w.originBlockZ() * (int64_t)SUB_SCALE;
-        int limx = w.winChunksX * CHUNK * SUB_SCALE, limy = w.winChunksY * CHUNK * SUB_SCALE,
-            limz = w.winChunksZ * CHUNK * SUB_SCALE;
-        for (int z = b.oz0; z < b.oz1; ++z)
-            for (int y = b.oy0; y < b.oy1; ++y)
-                for (int x = b.ox0; x < b.ox1; ++x) {
-                    uint8_t m = b.cells[((size_t)z * b.ey + y) * b.ex + x];
-                    if (m == MAT_EMPTY) continue;
-                    // interior voxels (all 6 neighbours solid) never touch
-                    // the world or the player: skip the transform + stamp
-                    if (x > b.ox0 && x < b.ox1 - 1 && y > b.oy0 &&
-                        y < b.oy1 - 1 && z > b.oz0 && z < b.oz1 - 1 &&
-                        b.cells[((size_t)z * b.ey + y) * b.ex + x - 1] &&
-                        b.cells[((size_t)z * b.ey + y) * b.ex + x + 1] &&
-                        b.cells[((size_t)(z - 1) * b.ey + y) * b.ex + x] &&
-                        b.cells[((size_t)(z + 1) * b.ey + y) * b.ex + x] &&
-                        b.cells[((size_t)z * b.ey + y - 1) * b.ex + x] &&
-                        b.cells[((size_t)z * b.ey + y + 1) * b.ex + x])
-                        continue;
-                    float3 lc = f3((x + 0.5f - b.comLocal.x) * S,
-                                   (y + 0.5f - b.comLocal.y) * S,
-                                   (z + 0.5f - b.comLocal.z) * S);
-                    float3 r = mul(R, lc);
-                    double wx2 = (b.px - ox) + r.x, wy2 = (b.py - oy) + r.y,
-                           wz2 = (b.pz - oz) + r.z;
-                    int lx = (int)floorf((float)wx2 * SUB_SCALE);
-                    int ly = (int)floorf((float)wy2 * SUB_SCALE);
-                    int lz = (int)floorf((float)wz2 * SUB_SCALE);
-                    if (lx < 0 || ly < 0 || lz < 0 || lx >= limx || ly >= limy ||
-                        lz >= limz)
-                        continue;
-                    // The body is transient visual geometry. Never overwrite
-                    // an existing terrain / building sub-cell; its old
-                    // clearStamps() then punched a hole in the world.
-                    if (w.voxelAtSmall(lx, ly, lz) != MAT_EMPTY) continue;
-                    if (!w.setSmallLocal(lx, ly, lz, m)) continue;
-                    int64_t ax2 = obx + lx, ay2 = oby + ly, az2 = obz + lz;
-                    b.stamped.push_back(cellKey(ax2, ay2, az2));
-                }
-        b.stampedSet.insert(b.stamped.begin(), b.stamped.end());
-        w.setTransientWrites(oldTransient);
+        stampBody(w, b);
     }
     // ---- body <-> body: AABB overlap impulse exchange. Two rotating voxel
     // grids do not get a contact manifold here; the bounding boxes carry the

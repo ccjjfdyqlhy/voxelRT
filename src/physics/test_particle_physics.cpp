@@ -512,6 +512,44 @@ static void testSandWakesOnWorldChange() {
     printf("  lowest grain y=%.3f after the collapse\n", lowest);
     check(lowest < 0.5f, "the sand falls into the hole");
 }
+
+// A body the player created (the DEFINE tool's HAND, `bodies spawn`) stays
+// a physical entity: it is never baked into static terrain, it keeps its
+// cells in the mirror and it can be shoved again.
+static void testKeepPhysicalBodyIsNotBaked() {
+    printf("a player body is never baked\n");
+    World w;
+    initFloorWorld(w);
+    BoxSel sel;
+    sel.set(1, 2, 1, 2, 3, 2);
+    for (int z = 1; z <= 2; ++z)
+        for (int x = 1; x <= 2; ++x)
+            for (int y = 2; y <= 3; ++y) w.setLargeAbs(x, y, z, MAT_GOLD);
+    int idx = entityPhysicalize(w, sel, true);
+    check(idx >= 0, "the body spawns");
+    Player p; p.pos = f3(-50.f, 1.f, -50.f);
+    ParticleSystem ps; FluidSim fluid; phys::PhysicsWorld world;
+    world.setFixedStep(120.f);
+    for (int i = 0; i < 600; ++i)   // 10 s: it falls, lands and rests
+        world.step(w, p, ps, fluid, 1.f / 60.f, f3(0, -100.f, 0), f3(0, 1, 0));
+    VoxelBody* b = entityGet((size_t)idx);
+    printf("  body alive=%d asleep=%d keepPhysical=%d\n", b ? 1 : 0,
+           b ? (int)b->asleep : -1, b ? (int)b->keepPhysical : -1);
+    check(b != nullptr, "the resting body is not baked into the terrain");
+    if (!b) { entitiesClear(); return; }
+    check(b->keepPhysical, "the body is marked as a permanent physical body");
+    check(b->asleep, "the body rests (it is asleep, not dead)");
+    // it still occupies its cells in the world mirror
+    int stamped = 0;
+    for (int64_t key : b->stamped) { (void)key; ++stamped; }
+    printf("  stamped cells=%d\n", stamped);
+    check(stamped > 0, "the body keeps its cells in the mirror");
+    // and it can be shoved again
+    entityImpulse(idx, b->px, b->py, b->pz, f3(4.f, 0.f, 0.f));
+    check(!entityGet((size_t)idx)->asleep, "the body wakes up when it is shoved");
+    entitiesClear();
+}
+
 int main() {
     materials_load();
     testContactMomentum();
@@ -527,6 +565,7 @@ int main() {
     testFluidBudget();
     testFluidWakesOnWorldChange();
     testSandWakesOnWorldChange();
+    testKeepPhysicalBodyIsNotBaked();
     putchar('\n');
     printf(g_fail ? "PARTICLE TEST FAILED (%d)\n" : "PARTICLE TEST PASSED\n",
            g_fail);
