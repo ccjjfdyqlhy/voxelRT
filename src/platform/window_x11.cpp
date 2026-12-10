@@ -147,12 +147,18 @@ void windowPollEvents(std::vector<WindowEvent>& out) {
             case ButtonRelease: {
                 const bool down = ev.type == ButtonPress;
                 if (ev.xbutton.button == Button4 || ev.xbutton.button == Button5) {
-                    WindowEvent e;
-                    e.type = WindowEventType::Wheel;
-                    e.wheel = (ev.xbutton.button == Button4) ? 1 : -1;
-                    e.mouseX = ev.xbutton.x;
-                    e.mouseY = ev.xbutton.y;
-                    out.push_back(e);
+                    // The virtual wheel buttons send a press AND a release.
+                    // Only the press is a notch: counting the release as well
+                    // made every wheel click move the hotbar two slots and
+                    // the Alt column two rows.
+                    if (down) {
+                        WindowEvent e;
+                        e.type = WindowEventType::Wheel;
+                        e.wheel = (ev.xbutton.button == Button4) ? 1 : -1;
+                        e.mouseX = ev.xbutton.x;
+                        e.mouseY = ev.xbutton.y;
+                        out.push_back(e);
+                    }
                     break;
                 }
                 WindowEvent e;

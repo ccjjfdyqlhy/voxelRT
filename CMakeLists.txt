@@ -427,6 +427,26 @@ target_compile_options(platformtest PRIVATE ${VOXELRT_CXX_O2})
 add_test(NAME platform_layer COMMAND platformtest)
 set_tests_properties(platform_layer PROPERTIES TIMEOUT 60)
 
+# The wheel counts one notch per notch. The X11 wheel buttons send a press
+# AND a release, and counting both made every wheel click move the hotbar
+# two slots. The test fakes a wheel click with XTEST, so it needs an X
+# display (Xvfb is enough); without one it skips.
+if(NOT WIN32)
+    find_library(X11_XTEST_LIBRARY Xtst)
+    if(X11_XTEST_LIBRARY)
+        add_executable(wheeltest src/test_wheel.cpp ${VOXELRT_WINDOW_BACKEND})
+        target_include_directories(wheeltest PRIVATE src ${OPTIX_INCLUDE_DIR})
+        target_link_libraries(wheeltest PRIVATE X11 GL ${X11_XTEST_LIBRARY}
+                              ${CMAKE_DL_LIBS})
+        target_compile_options(wheeltest PRIVATE ${VOXELRT_CXX_O2})
+        add_test(NAME wheel_notch COMMAND wheeltest)
+        # 77 = "no X display, skipping" (the test needs a display; Xvfb is
+        # enough)
+        set_tests_properties(wheel_notch PROPERTIES TIMEOUT 60
+                            SKIP_RETURN_CODE 77)
+    endif()
+endif()
+
 # Adaptive-resolution controller state machine (CPU only). The controller
 # lives in adaptive.cpp now, so the test links it directly instead of a
 # private copy of main.cpp.
