@@ -24,6 +24,10 @@ constexpr float WATER_FRICTION  = 0.35f; // spreads into a layer
 constexpr float SAND_FRICTION   = 0.90f; // angle of repose
 constexpr float SAND_COHESION   = 40.0f;
 constexpr float SLEEP_EPS       = 0.40f;
+// How long a grain of sand has to stand still before it falls asleep. The
+// pile is baked then, and the fluid wakes up when the world next to it
+// changes.
+constexpr float SAND_STILL      = 0.25f;
 
 inline bool solidMat(uint8_t m) { return m != MAT_EMPTY && !matIsLiquid(m); }
 
@@ -349,6 +353,11 @@ void FluidSim::stepParticles(World& w, float dt, float3 /*viewPos*/) {
                                 if (relSp < 0.05f) continue;
                                 a.asleep = b.asleep = false;
                                 a.still = b.still = 0.f;
+                                // a woken particle gets a new settle timer:
+                                // otherwise its old age would put it back to
+                                // sleep on the very next tick and the
+                                // disturbance would never spread
+                                a.age = b.age = 0.f;
                             }
                             float3 n = dist > 1e-5f ? d / dist
                                                     : f3(1.f, 0.f, 0.f);
@@ -433,6 +442,7 @@ bool FluidSim::stepSand(World& w) {
         if (m_owned.count(k) && (m == MAT_SAND || m == MAT_WATER)) return true;
         return false;
     };
+    const float h = 1.f / TICK_RATE;
     for (int i : idx) {
         FluidParticle& p = m_particles[i];
         const I64Key c{(int64_t)floor(p.px * (double)SUB_SCALE),
@@ -445,13 +455,25 @@ bool FluidSim::stepSand(World& w) {
             I64Key d2{c.x - dir, c.y - 1, c.z};
             if (emptyCell(d1)) target = d1;
             else if (emptyCell(d2)) target = d2;
-            else continue;
+            else {
+                // The grain is at rest. After a moment it falls asleep, and
+                // a pile of sleeping grains is baked: the fluid stops
+                // simulating until the world next to it changes.
+                p.still += h;
+                if (p.still > SAND_STILL && !p.asleep) {
+                    p.asleep = true;
+                    p.vel = f3(0.f, 0.f, 0.f);
+                }
+                continue;
+            }
         }
         occ.erase(c);
         occ.insert(target);
         p.px = (double)target.x / (double)SUB_SCALE + 0.5 / (double)SUB_SCALE;
         p.py = (double)target.y / (double)SUB_SCALE + 0.5 / (double)SUB_SCALE;
         p.pz = (double)target.z / (double)SUB_SCALE + 0.5 / (double)SUB_SCALE;
+        p.still = 0.f;
+        p.asleep = false;      // it moved: it is physical again
         moved = true;
     }
     return moved;
@@ -506,6 +528,7 @@ int FluidSim::voxelize(World& w) {
     }
     m_owned.clear();
     for (const auto& kv : next) m_owned.insert(kv.first);
+    updateBounds();
     w.setTransientWrites(oldTransient);
     return changed;
 }
@@ -517,11 +540,81 @@ void FluidSim::clear(World& w) {
             w.setSmallAbs(k.x, k.y, k.z, MAT_EMPTY);
     }
     m_owned.clear();
+    updateBounds();
     m_particles.clear();
     m_converted.clear();
+    m_state = FluidState::Idle;
     m_momentum = f3(0.f, 0.f, 0.f);
     m_worldImpulse = f3(0.f, 0.f, 0.f);
     m_accum = 0.f;
+}
+
+// The bounding box of the cells the fluid owns (absolute small cells). It is
+// the cheap filter for "does this edit touch the fluid at all".
+void FluidSim::updateBounds() {
+    m_boxX0 = m_boxY0 = m_boxZ0 = 0;
+    m_boxX1 = m_boxY1 = m_boxZ1 = -1;
+    bool first = true;
+    for (const I64Key& k : m_owned) {
+        if (first) {
+            m_boxX0 = m_boxX1 = k.x; m_boxY0 = m_boxY1 = k.y;
+            m_boxZ0 = m_boxZ1 = k.z;
+            first = false;
+            continue;
+        }
+        m_boxX0 = std::min(m_boxX0, k.x); m_boxX1 = std::max(m_boxX1, k.x);
+        m_boxY0 = std::min(m_boxY0, k.y); m_boxY1 = std::max(m_boxY1, k.y);
+        m_boxZ0 = std::min(m_boxZ0, k.z); m_boxZ1 = std::max(m_boxZ1, k.z);
+    }
+}
+
+// Does the edit touch the fluid? The bounding box, grown by one cell, is
+// the cheap test; wakeNear() then picks the exact particles.
+bool FluidSim::editTouchesFluid(const WorldEdit& e) const {
+    if (m_boxX1 < m_boxX0) return false;
+    const int64_t x0 = e.x - 1, x1 = e.x + e.span;
+    const int64_t y0 = e.y - 1, y1 = e.y + e.span;
+    const int64_t z0 = e.z - 1, z1 = e.z + e.span;
+    return !(x1 < m_boxX0 || x0 > m_boxX1 ||
+             y1 < m_boxY0 || y0 > m_boxY1 ||
+             z1 < m_boxZ0 || z0 > m_boxZ1);
+}
+
+// Wake the particles next to the edit: the fluid becomes physical again.
+// The age is reset as well - it is the settle timer, and a woken particle
+// must get a new lease on it or the next tick would put it back to sleep.
+bool FluidSim::wakeNear(const WorldEdit& e) {
+    const int64_t x0 = e.x - 1, x1 = e.x + e.span;
+    const int64_t y0 = e.y - 1, y1 = e.y + e.span;
+    const int64_t z0 = e.z - 1, z1 = e.z + e.span;
+    bool woke = false;
+    for (FluidParticle& p : m_particles) {
+        if (!p.asleep) continue;
+        const int64_t sx = (int64_t)floor(p.px * (double)SUB_SCALE);
+        const int64_t sy = (int64_t)floor(p.py * (double)SUB_SCALE);
+        const int64_t sz = (int64_t)floor(p.pz * (double)SUB_SCALE);
+        if (sx < x0 || sx > x1 || sy < y0 || sy > y1 || sz < z0 || sz > z1)
+            continue;
+        p.asleep = false;
+        p.still = 0.f;
+        p.age = 0.f;
+        woke = true;
+    }
+    return woke;
+}
+
+// The world's edit log is drained here: a block broken or placed next to a
+// settled (baked) fluid starts it flowing again.
+bool FluidSim::wakeFromEdits(World& w) {
+    const std::deque<WorldEdit>& edits = w.recentEdits();
+    if (edits.empty()) return false;
+    bool woke = false;
+    for (const WorldEdit& e : edits) {
+        if (!editTouchesFluid(e)) continue;
+        if (wakeNear(e)) woke = true;
+    }
+    w.clearRecentEdits();
+    return woke;
 }
 
 int FluidSim::tick(World& w, float dt, float3 viewPos) {
@@ -531,6 +624,11 @@ int FluidSim::tick(World& w, float dt, float3 viewPos) {
     auto profT0 = std::chrono::steady_clock::now();
     refreshSources(w);
 
+    // A change in the world next to the fluid wakes it up: a settled pool
+    // starts flowing again when the wall next to it is broken, and it
+    // settles (bakes) once more when it comes to rest.
+    if (wakeFromEdits(w)) m_state = FluidState::Flowing;
+
     if (m_sources.empty() && m_particles.empty()) {
         int changed = 0;
         for (const I64Key& k : m_owned) {
@@ -539,6 +637,8 @@ int FluidSim::tick(World& w, float dt, float3 viewPos) {
                 if (w.setSmallAbs(k.x, k.y, k.z, MAT_EMPTY)) ++changed;
         }
         m_owned.clear();
+        updateBounds();
+        m_state = FluidState::Idle;
         return changed;
     }
 
@@ -551,6 +651,7 @@ int FluidSim::tick(World& w, float dt, float3 viewPos) {
     const size_t beforeConvert = m_particles.size();
     convertSources(w, viewPos);
     bool needVoxel = m_particles.size() != beforeConvert;
+    if (needVoxel) m_state = FluidState::Flowing;   // a new source starts it
     m_worldImpulse = f3(0.f, 0.f, 0.f);
     for (int i = 0; i < steps; ++i) {
         int awakeCount = 0;
@@ -572,9 +673,19 @@ int FluidSim::tick(World& w, float dt, float3 viewPos) {
         }
         const bool anyAwake = awakeCount > 0;
         if (anyAwake) stepParticles(w, 1.f / TICK_RATE, viewPos);
-        const bool sandMoved = stepSand(w);
+        // The sand is a cellular automaton: it only runs while the fluid is
+        // physical. A settled pile is baked and waits for the world to
+        // change next to it.
+        const bool sandMoved =
+            (m_state != FluidState::Settled) ? stepSand(w) : false;
         const int removed = evaporate(1.f / TICK_RATE);
         needVoxel = needVoxel || anyAwake || sandMoved || removed > 0;
+        // The state: the fluid is physical while something moves. Water that
+        // evaporated leaves a hole, so the sand above it has to fall again.
+        // Once everything rests the fluid bakes (settles) and waits for the
+        // world around it to change.
+        m_state = (anyAwake || sandMoved || removed > 0) ? FluidState::Flowing
+                                                        : FluidState::Settled;
         ++m_ticks;
     }
     if (!needVoxel) return 0;

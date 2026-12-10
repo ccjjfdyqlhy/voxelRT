@@ -2999,9 +2999,10 @@ void drawDebugPanels() {
         snprintf(sm[2], 160, "wind %.2fx  precip %d at %.0f/s  day %02d:%02d",
                  (double)g_weather.windMul, g_weather.precip,
                  (double)g_weather.precipRate, mins / 60, mins % 60);
-        snprintf(sm[3], 160, "fluid %d cells  %d sources  %d ticks%s",
+        snprintf(sm[3], 160, "fluid %d cells  %d sources  %d ticks%s%s",
                  (int)g_fluid.cellCount(), (int)g_fluid.sourceCount(),
-                 (int)g_fluid.ticksDone(), g_fluid.active() ? "" : " (idle)");
+                 (int)g_fluid.ticksDone(), g_fluid.active() ? "" : " (idle)",
+                 g_fluid.settled() ? " (settled)" : "");
         snprintf(sm[4], 160, "particles %d/%d  bodies %d",
                  g_particles.activeCount(), ParticleSystem::MAX_PARTICLES,
                  (int)entityCount());
@@ -4120,10 +4121,12 @@ void cmdFluid(int argc, char** argv) {
         consoleLog("fluid: particles and written small cells cleared", 3);
         return;
     }
-    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s",
+    consoleLogf(0, "fluid: %d small cells, %d particles, %d sources, %d ticks%s%s",
                 (int)g_fluid.cellCount(), (int)g_fluid.particleCount(),
                 (int)g_fluid.sourceCount(), (int)g_fluid.ticksDone(),
-                g_fluid.active() ? "" : "  (idle)");
+                g_fluid.active() ? "" : "  (idle)",
+                g_fluid.settled() ? "  (settled: baked, wakes up when the "
+                                   "world next to it changes)" : "");
 }
 
 void cmdStats(int, char**) {
