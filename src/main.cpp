@@ -4551,6 +4551,111 @@ int main() {
             const char* sui = std::getenv("VOXELRT_SMOKE_GAME_UI");
             if (sui && !strcmp(sui, "catalog")) {
                 uiSetMenuOpen(true);
+            } else if (sui && !strcmp(sui, "drag")) {
+                // The item drag, end to end: a click on a catalog entry must
+                // NOT fill a slot any more, and a drag from the entry onto a
+                // hotbar slot must fill it.
+                uiSetMenuOpen(true);
+                Item slots[9];
+                uiGetSlots(slots);
+                const uint8_t before = slots[0].mat;
+                int cx = 0, cy = 0, hx = 0, hy = 0;
+                if (uiGameCatalogCellRect(0, cx, cy)) {
+                    uiClick(cx, g_winH - cy);      // press the entry
+                    uiMouseUp(cx, g_winH - cy);    // release on the same entry
+                }
+                uiGetSlots(slots);
+                fprintf(stderr, "smoke: click on a catalog entry -> hotbar 1 %s\n",
+                        slots[0].mat == before ? "unchanged (ok)"
+                                               : "CHANGED (bug)");
+                if (uiGameCatalogCellRect(0, cx, cy) &&
+                    uiGameHotbarSlotRect(0, hx, hy)) {
+                    uiClick(cx, g_winH - cy);      // press the entry
+                    uiMouseUp(hx, g_winH - hy);    // release over the slot
+                }
+                uiGetSlots(slots);
+                fprintf(stderr, "smoke: drag onto the hotbar -> hotbar 1 %s\n",
+                        slots[0].mat == MAT_EMPTY ? "EMPTY (bug)"
+                                                  : "filled (ok)");
+                // the same drag into a backpack cell
+                Item inv[36];
+                uiGetInventory(inv);
+                if (uiGameCatalogCellRect(1, cx, cy) &&
+                    uiGameBackpackCellRect(4, hx, hy)) {
+                    uiClick(cx, g_winH - cy);
+                    uiMouseUp(hx, g_winH - hy);
+                }
+                uiGetInventory(inv);
+                fprintf(stderr, "smoke: drag into the backpack -> cell 5 %s\n",
+                        inv[4].mat == MAT_EMPTY ? "EMPTY (bug)" : "filled (ok)");
+                // the catalog scrolls: the first entry leaves the view and
+                // comes back when the list is scrolled back
+                int sx = 0, sy = 0;
+                const bool firstVisible = uiGameCatalogCellRect(0, sx, sy);
+                uiCatalogScroll(1);
+                const bool afterScroll = uiGameCatalogCellRect(0, sx, sy);
+                uiCatalogScroll(-1);
+                const bool backAgain = uiGameCatalogCellRect(0, sx, sy);
+                fprintf(stderr, "smoke: catalog scroll -> first entry %s\n",
+                        (firstVisible && !afterScroll && backAgain)
+                            ? "scrolls (ok)" : "BROKEN (bug)");
+                // the window's bands must not overlap
+                fprintf(stderr, "smoke: item window layout -> %s\n",
+                        uiGameLayoutOk() ? "no overlap (ok)"
+                                         : "OVERLAP (bug)");
+            } else if (sui && !strcmp(sui, "physicalize")) {
+                // The DEFINE tool's HAND: physicalize a selection into a
+                // rigid body and check that the body is a physical entity
+                // (it is never baked into static terrain).
+                g_tool = TOOL_DEFINE;
+                g_defineKind = DEFINE_HAND;
+                float3 eye = g_player.pos + f3(0, Player::EYE, 0);
+                float3 fwd = playerForward(g_player);
+                Pick pk;
+                int lx = 0, ly = 0, lz = 0;
+                if (worldRaycast(g_world, eye, fwd, PICK_DIST, pk)) {
+                    lx = pk.cx + (int)pk.nx;
+                    ly = pk.cy + (int)pk.ny + 1;
+                    lz = pk.cz + (int)pk.nz;
+                } else {
+                    lx = (int)floorf(g_player.pos.x + fwd.x * 3.f);
+                    ly = (int)floorf(g_player.pos.y + 1.f);
+                    lz = (int)floorf(g_player.pos.z + fwd.z * 3.f);
+                }
+                for (int z = lz; z <= lz + 1; ++z)
+                    for (int x = lx; x <= lx + 1; ++x)
+                        for (int y = ly; y <= ly + 1; ++y)
+                            g_world.setLargeLocal(x, y, z, MAT_GOLD);
+                g_sel.set(lx, ly, lz, lx + 1, ly + 1, lz + 1);
+                handPhysicalize();
+                const VoxelBody* b = entityGet(0);
+                fprintf(stderr, "smoke: define tool physicalize -> %d body(s)%s\n",
+                        (int)entityCount(),
+                        (b && b->keepPhysical) ? ", physical (never baked) (ok)"
+                                               : " (BUG)");
+            } else if (sui && !strcmp(sui, "menuworld")) {
+                // The sandbox world behind the main menu is released as
+                // soon as the scene is loaded: it must not compete with the
+                // game world for memory.
+                fprintf(stderr, "smoke: menu world after the scene load -> %s\n",
+                        g_menuReady ? "still loaded (bug)"
+                                    : "released (ok)");
+            } else if (sui && !strcmp(sui, "menureturn")) {
+                // Going back to the menu rebuilds the sandbox world: it is
+                // the menu's backdrop again.
+                backToMenu();
+                fprintf(stderr, "smoke: back to the menu -> menu world %s\n",
+                        g_menuReady ? "rebuilt (ok)" : "missing (bug)");
+            } else if (sui && !strcmp(sui, "bodyspawn")) {
+                // the console's `bodies spawn`: the body must be a physical
+                // entity too (it is never baked into static terrain)
+                char* argv[] = { (char*)"bodies", (char*)"spawn" };
+                cmdBodies(2, argv);
+                const VoxelBody* b = entityGet(0);
+                fprintf(stderr, "smoke: bodies spawn -> %d body(s)%s\n",
+                        (int)entityCount(),
+                        (b && b->keepPhysical) ? ", physical (never baked) (ok)"
+                                               : " (BUG)");
             } else if (sui && !strcmp(sui, "inventory")) {
                 Item inv[36];
                 for (int i = 0; i < 36; ++i)
