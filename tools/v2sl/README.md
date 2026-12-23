@@ -352,20 +352,38 @@ Available operations:
 | `paint` | override top material by depth and slope |
 | `strata` | top-down material layer stack |
 | `preserve` | skip a small-coordinate box during compile |
+| `carve_sphere` | carve a 3D sphere (caves, pits) |
+| `add_sphere_volume` | add a 3D sphere (overhangs, arches) |
+| `volume_sphere` | carve or fill a sphere |
+| `carve_tunnel` | carve/fill a capsule between two points |
 
 Masks can be `box`, `ellipse` (with optional `falloff`) or `polygon` in
 absolute small-block coordinates.
 
 The compiler emits `REC_LARGE` for uniform cells, `REC_MEDIUM` for aligned
-4x4x4 full groups and `REC_SMALL` only for leftovers. It diffs against the
-current save and journal state, chooses patch or rebuild for existing
-subdivided cells, and reports record counts and bytes on `dry_run`.
+4x4x4 full groups and `REC_SMALL` only for leftovers. When a whole subdivided
+cell is cheaper, it emits one `REC_SUBDIV_CELL` record (537 bytes, game
+build from this revision required; pass `native_subdiv=false` or
+`--legacy-encoding` for older games). It diffs against the current save and
+journal state, chooses the cheapest encoding, and reports record counts and
+bytes on `dry_run`.
+
+`terrain_diff` previews an op list and returns per-column height deltas
+without writing. `edit_terrain` supports `include_diff=true` and
+`bake=true` (compact the journal into set files after committing).
+
+`materialize_site` / `v2sl materialize` runs the game's own generator through
+`voxelshot --materialize` and writes the requested chunk box into set files.
+Use it before reading procedural terrain with `get_surface`, so polishing
+operates on the real generated surface. The game must be closed and
+`voxelshot` must be rebuilt after this revision.
 
 ```bash
 v2sl surface --x 0 --z 0 --size 16 --unit small --y-min 0 --y-max 64
 v2sl terrain --x0 0 --z0 0 --x1 3 --z1 3 --y-min 0 --y-max 64 \
     --ops '[{"op":"flatten","height":24},{"op":"strata","layers":[["Grass",1],["Dirt",2],["Stone",null]]}]'
 v2sl check-terrain --x0 0 --z0 0 --x1 3 --z1 3 --y-min 0 --y-max 64
+v2sl materialize --x0 0 --z0 0 --x1 3 --z1 3 --y0 -1 --y1 4
 ```
 
 ## CLI reference
@@ -375,6 +393,7 @@ v2sl scenes                       list the scenes
 v2sl surface --x --z --size N     read small-block surface heights
 v2sl terrain --x0 --z0 --x1 --z1 --ops JSON  apply terrain ops
 v2sl check-terrain --x0 --z0 --x1 --z1       inspect terrain slopes/holes
+v2sl materialize --x0 --z0 --x1 --z1         generate procedural chunks
 v2sl scene-create NAME [--preset demo|random|void]
 v2sl scene-delete NAME
 v2sl scene-rename OLD NEW
@@ -480,7 +499,8 @@ Client configuration:
 Tools: `list_scenes`, `create_scene`, `delete_scene`, `rename_scene`,
 `set_scene_preset`, `list_materials`, `define_material`, `delete_material`,
 `scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `get_surface`,
-`get_section`, `edit_terrain`, `check_terrain`, `find_material`,
+`get_section`, `edit_terrain`, `terrain_diff`, `materialize_site`,
+`check_terrain`, `find_material`,
 `set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
 `rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
 `select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
