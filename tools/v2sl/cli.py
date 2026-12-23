@@ -226,11 +226,14 @@ def cmd_terrain(args):
         y_min=args.y_min, y_max=args.y_max, base_y=args.base_y,
         ignore=args.ignore or ())
     op_results = tile.apply_ops(ops)
-    result, _records = terrain_mod.apply_tile(scene, tile,
-                                              dry_run=args.dry_run)
+    result, _records = terrain_mod.apply_tile(
+        scene, tile, dry_run=args.dry_run,
+        use_subdiv_record=not args.legacy_encoding)
     payload = {"scene": scene.name, "dry_run": bool(args.dry_run),
                "ops": op_results, "surface": tile.stats(),
                "stats": result.get("stats", {})}
+    if args.diff:
+        payload["diff"] = tile.height_diff()
     for key in ("appended", "bytes", "journal_bytes_before",
                 "journal_bytes_after", "journal_bytes"):
         if key in result:
@@ -248,6 +251,19 @@ def cmd_terrain(args):
         emit(payload, True, "\n".join(lines))
     else:
         emit(payload)
+    return 0
+
+
+def cmd_materialize(args):
+    root, scene = resolve_scene(args)
+    running = game_process_running()
+    if running and not args.force:
+        return fail("the game (%s) appears to be running - close it first "
+                    "or pass --force" % running)
+    result = render_mod.materialize(
+        root, scene.name, args.x0, args.y0, args.z0,
+        args.x1, args.y1, args.z1, auto_build=args.auto_build)
+    emit(result)
     return 0
 
 
@@ -877,8 +893,25 @@ examples
     s.add_argument("--ops", required=True,
                    help="JSON array of terrain operations")
     s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--diff", action="store_true",
+                   help="include per-column height deltas")
+    s.add_argument("--legacy-encoding", action="store_true",
+                   help="do not emit REC_SUBDIV_CELL records")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_terrain)
+
+    s = sub.add_parser("materialize",
+                       help="generate procedural chunks into set files",
+                       parents=[common])
+    s.add_argument("--x0", type=parse_int, required=True)
+    s.add_argument("--y0", type=parse_int, default=-4)
+    s.add_argument("--z0", type=parse_int, required=True)
+    s.add_argument("--x1", type=parse_int, required=True)
+    s.add_argument("--y1", type=parse_int, default=8)
+    s.add_argument("--z1", type=parse_int, required=True)
+    s.add_argument("--auto-build", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_materialize)
 
     s = sub.add_parser("check-terrain", help="inspect a small-block terrain site",
                        parents=[common])

@@ -84,8 +84,13 @@ High-resolution terrain:
   * `edit_terrain` opens a small-block terrain tile on large-block XZ bounds
     and applies structured ops: set_height, add_height, flatten, smooth,
     erode, terrace, noise, ramp, cliff, carve_river, carve_basin, paint,
-    strata, preserve.  Heights and op x/z coordinates are in small-block
-    units.  dry_run=true reports record counts and bytes without writing.
+    strata, preserve, carve_sphere, add_sphere_volume, volume_sphere,
+    carve_tunnel.  Heights and op x/z/y coordinates are in small-block units.
+    dry_run=true reports record counts and bytes without writing;
+    include_diff=true adds per-column height deltas.  `terrain_diff` previews
+    the same diff without touching the save.
+  * `materialize_site` runs the game's own generator for a chunk box and
+    writes set files, so procedural terrain can be sampled before polishing.
   * Inside `run_build_script`, `t = b.terrain(x0, z0, x1, z1)` returns the
     same tile object; call the same op methods on it, then the server
     compiles the tile to the cheapest REC_LARGE / REC_MEDIUM / REC_SMALL
@@ -473,7 +478,9 @@ class MCPServer:
                              "and x/z coordinates; materials can have depth layers. "
                              "Available ops: set_height, add_height/raise_height, "
                              "flatten, smooth, erode, terrace, noise, ramp/cliff, "
-                             "carve_river, carve_basin, paint, strata, preserve. "
+                             "carve_river, carve_basin, paint, strata, preserve, "
+                             "carve_sphere, add_sphere_volume, volume_sphere, "
+                             "carve_tunnel (small-block 3D). "
                              "Masks: box, ellipse (with falloff), polygon. Only "
                              "changed cells are encoded (REC_LARGE / REC_MEDIUM / "
                              "REC_SMALL) in one journal transaction. Use dry_run "
@@ -496,7 +503,55 @@ class MCPServer:
                                   "ops": {"type": "array",
                                           "items": {"type": "object"}},
                                   "dry_run": {"type": "boolean", "default": False},
+                                  "include_diff": {"type": "boolean", "default": False},
+                                  "native_subdiv": {"type": "boolean", "default": True,
+                                                    "description": "emit REC_SUBDIV_CELL when it is the cheapest encoding (needs updated game)"},
+                                  "bake": {"type": "boolean", "default": False,
+                                           "description": "compact the journal into set files after committing"},
                                   "scene": scene_prop}}},
+            {"name": "terrain_diff",
+             "description": "Preview an edit_terrain op list without writing: "
+                            "returns record counts and per-column height deltas "
+                            "(z_desc rows, small-block units; 0 = unchanged). "
+                            "Use this to polish locally and inspect the exact "
+                            "height change before committing.",
+             "inputSchema": {"type": "object",
+                              "required": ["x0", "z0", "x1", "z1", "ops"],
+                              "properties": {
+                                  "x0": {"type": "integer"},
+                                  "z0": {"type": "integer"},
+                                  "x1": {"type": "integer"},
+                                  "z1": {"type": "integer"},
+                                  "y_min": {"type": "integer"},
+                                  "y_max": {"type": "integer"},
+                                  "base_y": {"type": "integer"},
+                                  "ignore": {"type": "array",
+                                             "items": {"type": "string"}},
+                                  "ops": {"type": "array",
+                                          "items": {"type": "object"}},
+                                  "native_subdiv": {"type": "boolean",
+                                                    "default": True},
+                                  "scene": scene_prop}}},
+            {"name": "materialize_site",
+             "description": ("Generate procedural terrain chunks for a box and "
+                             "write them into set files using the game's own "
+                             "terrain generator (voxelshot --materialize). "
+                             "Requires the game to be closed and an updated "
+                             "voxelshot build. Coordinates are large blocks; "
+                             "y0/y1 default to -4..8."),
+             "inputSchema": {"type": "object",
+                              "required": ["x0", "z0", "x1", "z1"],
+                              "properties": {"x0": {"type": "integer"},
+                                             "y0": {"type": "integer", "default": -4},
+                                             "z0": {"type": "integer"},
+                                             "x1": {"type": "integer"},
+                                             "y1": {"type": "integer", "default": 8},
+                                             "z1": {"type": "integer"},
+                                             "auto_build": {"type": "boolean",
+                                                            "default": False},
+                                             "force": {"type": "boolean",
+                                                       "default": False},
+                                             "scene": scene_prop}}},
             {"name": "check_terrain",
              "description": "Inspect a small-block terrain site: height range, "
                             "slope histogram, steep edges, isolated holes and "
@@ -741,6 +796,8 @@ class MCPServer:
                                                "description": "skip edits that do not change a voxel"},
                                   "validate": {"type": "boolean", "default": True,
                                                "description": "connected-component / floating check"},
+                                  "native_subdiv": {"type": "boolean", "default": True,
+                                                    "description": "emit whole-cell REC_SUBDIV_CELL records when cheapest"},
                                   "scene": scene_prop}}},
             {"name": "render_view",
              "description": (
@@ -837,7 +894,9 @@ class MCPServer:
             base_y=args.get("base_y"), ignore=args.get("ignore") or ())
         op_results = tile.apply_ops(args.get("ops") or [])
         dry = bool(args.get("dry_run", False))
-        result, _records = terrain_mod.apply_tile(scene, tile, dry_run=dry)
+        native = bool(args.get("native_subdiv", True))
+        result, _records = terrain_mod.apply_tile(
+            scene, tile, dry_run=dry, use_subdiv_record=native)
         out = {
             "scene": scene.name,
             "dry_run": dry,
@@ -846,11 +905,66 @@ class MCPServer:
         }
         out.update({k: v for k, v in result.items()
                     if k not in ("scene", "dry_run")})
+        if args.get("include_diff"):
+            out["diff"] = tile.height_diff()
         if not dry:
+            if args.get("bake"):
+                bake = scene.bake(dry_run=False)
+                out["bake"] = {
+                    "baked_sets": len(bake.get("baked_sets", [])),
+                    "kept_records": bake.get("kept_records"),
+                    "journal_bytes": scene._journal_size or 0,
+                }
+                out["journal_bytes"] = scene._journal_size or 0
             out["surface_after"] = terrain_mod.terrain_check(
                 scene, tile.x0, tile.z0, tile.x1, tile.z1,
                 tile.y_min_small, tile.y_max_small)["surface"]
         return out
+
+    def _terrain_diff(self, args):
+        scene = self.scene(args.get("scene"))
+        tile = terrain_mod.TerrainTile(
+            scene, int(args["x0"]), int(args["z0"]),
+            int(args["x1"]), int(args["z1"]),
+            y_min=args.get("y_min"), y_max=args.get("y_max"),
+            base_y=args.get("base_y"), ignore=args.get("ignore") or ())
+        op_results = tile.apply_ops(args.get("ops") or [])
+        native = bool(args.get("native_subdiv", True))
+        records, report = terrain_mod.compile_tile(
+            scene, tile, use_subdiv_record=native)
+        return {
+            "scene": scene.name,
+            "dry_run": True,
+            "ops": op_results,
+            "stats": report,
+            "diff": tile.height_diff(),
+            "surface_before": {
+                "bounds_large": [tile.x0, tile.z0, tile.x1, tile.z1],
+                "size_small": [tile.nx, tile.nz],
+                "height_min": min((h for h in tile.orig_height
+                                   if h is not None), default=None),
+                "height_max": max((h for h in tile.orig_height
+                                   if h is not None), default=None),
+            },
+            "would_append": len(records),
+        }
+
+    def _materialize_site(self, args):
+        scene = self.scene(args.get("scene"))
+        running = scene_mod.game_process_running()
+        if running and not args.get("force"):
+            raise EditRefused([
+                "the game (%s) appears to be running - close it before "
+                "materializing chunks or pass force" % running])
+        y0 = int(args.get("y0", -4))
+        y1 = int(args.get("y1", 8))
+        result = render.materialize(
+            self.root, scene.name,
+            int(args["x0"]), y0, int(args["z0"]),
+            int(args["x1"]), y1, int(args["z1"]),
+            auto_build=bool(args.get("auto_build", False)))
+        scene.reload()
+        return result
 
     # -- region / heightmap formatting ---------------------------------
     def _glyph_map(self, ids):
@@ -1076,6 +1190,10 @@ class MCPServer:
                 unit=args.get("unit", "small"), ignore=args.get("ignore") or ())
         if name == "edit_terrain":
             return self._edit_terrain(args)
+        if name == "terrain_diff":
+            return self._terrain_diff(args)
+        if name == "materialize_site":
+            return self._materialize_site(args)
         if name == "check_terrain":
             scene = self.scene(scene_name)
             return terrain_mod.terrain_check(
@@ -1256,7 +1374,8 @@ class MCPServer:
                 scene, code, timeout=timeout, max_voxels=max_voxels,
                 optimize=bool(args.get("optimize", True)),
                 validate=bool(args.get("validate", True)),
-                dry_run=bool(args.get("dry_run", False)))
+                dry_run=bool(args.get("dry_run", False)),
+                native_subdiv=bool(args.get("native_subdiv", True)))
         if name == "render_view":
             scene = self.scene(scene_name)
             bounds = args.get("bounds")

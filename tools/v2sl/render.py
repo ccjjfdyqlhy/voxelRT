@@ -195,3 +195,31 @@ def render(scene_dir, scene, camera, out=None, width=960, height=540,
             except (OSError, ValueError):
                 pass
     return summary
+
+
+def materialize(scene_dir, scene, x0, y0, z0, x1, y1, z1, build_dir=None,
+                auto_build=False):
+    """Generate procedural chunks in a box and save them with voxelshot."""
+    binary = find_voxelshot(build_dir)
+    if binary is None:
+        if not auto_build:
+            raise RuntimeError(
+                "voxelshot is not built. Run 'tools/build.sh' (needs CUDA) or "
+                "pass auto_build=true.")
+        binary = build_voxelshot(build_dir)
+    if os.path.basename(os.path.abspath(scene_dir)) != "saves":
+        raise RuntimeError(
+            "the saves directory must be named 'saves'; got %s" % scene_dir)
+    args = [binary, "--scene", scene, "--saves", scene_dir,
+            "--materialize", str(int(x0)), str(int(y0)), str(int(z0)),
+            str(int(x1)), str(int(y1)), str(int(z1))]
+    proc = subprocess.run(args, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise RuntimeError("voxelshot materialize failed (%d):\n%s\n%s"
+                           % (proc.returncode, proc.stdout[-2000:],
+                              proc.stderr[-2000:]))
+    try:
+        return json.loads(proc.stdout)
+    except ValueError:
+        raise RuntimeError("voxelshot printed no JSON summary:\n%s"
+                           % proc.stdout[-2000:])

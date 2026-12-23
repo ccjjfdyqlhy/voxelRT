@@ -91,6 +91,8 @@ int main(int argc, char** argv) {
     bool hasPos = false, hasTarget = false, usePlayer = false;
     float yaw = 0.f, pitch = 0.f;
     bool hasYawPitch = false;
+    bool materialize = false;
+    int64_t matBox[6] = {0, 0, 0, 0, 0, 0};
     int width = 960, height = 540, frames = 64, spp = 1, dist = 32;
     float fov = 70.f, exposure = 1.15f, contrast = 1.2f;
     float daytime = 210.f;
@@ -152,6 +154,13 @@ int main(int argc, char** argv) {
             else backend = RT_BACKEND_DDA;
         }
         else if (!strcmp(key, "--info")) infoOnly = true;
+        else if (!strcmp(key, "--materialize")) {
+            materialize = true;
+            for (int k = 0; k < 6; ++k) {
+                if (++i >= argc) { fprintf(stderr, "--materialize needs 6 coords\n"); return 2; }
+                matBox[k] = strtoll(argv[i], nullptr, 0);
+            }
+        }
         else if (!strcmp(key, "--shot")) {
             // "px,py,pz,tx,ty,tz" - repeatable
             const char* spec = need("--shot");
@@ -173,6 +182,7 @@ int main(int argc, char** argv) {
                    "          [--width N --height N --frames N --spp N --dist N]\n"
                    "          [--fov DEG --exposure F --contrast F --daytime S]\n"
                    "          [--backend dda|optix|rt3] [--saves DIR] [--info]\n"
+                   "          [--materialize x0 y0 z0 x1 y1 z1]  generate and save chunks\n"
                    "          [--lowspec 0|1]  low-spec route (no traced GI, bloom)\n");
             return 0;
         } else {
@@ -292,6 +302,44 @@ int main(int argc, char** argv) {
             hasYawPitch = true;
             hasPos = true;
         }
+    }
+
+    if (materialize) {
+        auto fdiv = [](int64_t v, int64_t d) {
+            return v >= 0 ? v / d : -(((-v) + d - 1) / d);
+        };
+        int64_t x0 = std::min(matBox[0], matBox[3]);
+        int64_t y0 = std::min(matBox[1], matBox[4]);
+        int64_t z0 = std::min(matBox[2], matBox[5]);
+        int64_t x1 = std::max(matBox[0], matBox[3]);
+        int64_t y1 = std::max(matBox[1], matBox[4]);
+        int64_t z1 = std::max(matBox[2], matBox[5]);
+        int64_t cx0 = fdiv(x0, 8), cy0 = fdiv(y0, 8), cz0 = fdiv(z0, 8);
+        int64_t cx1 = fdiv(x1, 8), cy1 = fdiv(y1, 8), cz1 = fdiv(z1, 8);
+        int64_t chunks = 0;
+        for (int64_t cz = cz0; cz <= cz1; ++cz)
+            for (int64_t cy = cy0; cy <= cy1; ++cy)
+                for (int64_t cx = cx0; cx <= cx1; ++cx) {
+                    w.ensureChunk(cx, cy, cz);
+                    ++chunks;
+                }
+        WorldState flushState;
+        save_state_load(flushState);
+        save_flush(w, flushState);
+        if (!metaBackup.empty()) {
+            // materialize must not change the scene's lastOpened stamp
+            FILE* mf = fopen(metaPath.c_str(), "wb");
+            if (mf) {
+                fwrite(metaBackup.data(), 1, metaBackup.size(), mf);
+                fclose(mf);
+            }
+        }
+        printf("{\n  \"scene\": \"%s\",\n  \"materialized_chunks\": %lld,\n"
+               "  \"bounds\": [%lld, %lld, %lld, %lld, %lld, %lld]\n}\n",
+               scene.c_str(), (long long)chunks,
+               (long long)x0, (long long)y0, (long long)z0,
+               (long long)x1, (long long)y1, (long long)z1);
+        return 0;
     }
 
     if (!hasPos) {
