@@ -32,6 +32,7 @@ from . import materials_cfg
 from . import measure
 from . import render
 from . import scene as scene_mod
+from . import terrain as terrain_mod
 from .scene import Scene, list_scenes, last_scene, EditRefused
 
 PROTOCOL_VERSION = "2024-11-05"
@@ -75,6 +76,23 @@ Scene saves:
       void   - empty world with one Light block at (0,0,0), starts flying near it
   * `delete_scene`, `rename_scene`, `set_scene_preset` manage existing saves;
     `list_scenes` / `scene_info` report the scene preset.
+
+High-resolution terrain:
+  * `get_surface` reads small-block surface heights and materials in a
+    rectangle (unit='small' uses 1/8-block coordinates; unit='large' matches
+    the legacy heightmap).
+  * `edit_terrain` opens a small-block terrain tile on large-block XZ bounds
+    and applies structured ops: set_height, add_height, flatten, smooth,
+    erode, terrace, noise, ramp, cliff, carve_river, carve_basin, paint,
+    strata, preserve.  Heights and op x/z coordinates are in small-block
+    units.  dry_run=true reports record counts and bytes without writing.
+  * Inside `run_build_script`, `t = b.terrain(x0, z0, x1, z1)` returns the
+    same tile object; call the same op methods on it, then the server
+    compiles the tile to the cheapest REC_LARGE / REC_MEDIUM / REC_SMALL
+    records in one journal transaction.  Do not mix b.terrain with direct
+    voxel writes in the same script.
+  * `check_terrain` reports slope histogram and isolated holes; use
+    `get_section` for a vertical material profile.
 
 Materials:
   * `list_materials` / `define_material` / `delete_material` edit the game's
@@ -408,6 +426,90 @@ class MCPServer:
                                                         "description": "materials to skip, e.g. ['Water']"},
                                              "ignore_water": {"type": "boolean", "default": False},
                                              "scene": scene_prop}}},
+            {"name": "get_surface",
+             "description": "Read small-block surface heights and top materials "
+                            "for an x/z rectangle. unit='small' (default) uses "
+                            "1/8-block coordinates and heights; unit='large' uses "
+                            "whole-block columns. Returns compact material glyphs "
+                            "and per-row height arrays.",
+             "inputSchema": {"type": "object",
+                              "required": ["x", "z"],
+                              "properties": {"x": {"type": "integer"},
+                                             "z": {"type": "integer"},
+                                             "size": size_prop,
+                                             "unit": {"type": "string",
+                                                      "enum": ["small", "large"],
+                                                      "default": "small"},
+                                             "y_min": {"type": "integer"},
+                                             "y_max": {"type": "integer"},
+                                             "ignore": {"type": "array",
+                                                        "items": {"type": "string"}},
+                                             "ignore_water": {"type": "boolean",
+                                                              "default": False},
+                                             "scene": scene_prop}}},
+            {"name": "get_section",
+             "description": "Read a vertical material profile along an X or Z "
+                            "line. Returns top-down material layers per column.",
+             "inputSchema": {"type": "object",
+                              "required": ["axis", "x", "y", "z", "length"],
+                              "properties": {"axis": {"type": "string",
+                                                      "enum": ["x", "z"],
+                                                      "default": "x"},
+                                             "x": {"type": "integer"},
+                                             "y": {"type": "integer"},
+                                             "z": {"type": "integer"},
+                                             "length": {"type": "integer",
+                                                        "minimum": 1, "maximum": 256},
+                                             "depth": {"type": "integer", "default": 64},
+                                             "unit": {"type": "string",
+                                                      "enum": ["small", "large"],
+                                                      "default": "small"},
+                                             "ignore": {"type": "array",
+                                                        "items": {"type": "string"}},
+                                             "scene": scene_prop}}},
+            {"name": "edit_terrain",
+             "description": ("Edit a small-block height field on large-block XZ "
+                             "bounds [x0..x1, z0..z1]. Ops use small-block heights "
+                             "and x/z coordinates; materials can have depth layers. "
+                             "Available ops: set_height, add_height/raise_height, "
+                             "flatten, smooth, erode, terrace, noise, ramp/cliff, "
+                             "carve_river, carve_basin, paint, strata, preserve. "
+                             "Masks: box, ellipse (with falloff), polygon. Only "
+                             "changed cells are encoded (REC_LARGE / REC_MEDIUM / "
+                             "REC_SMALL) in one journal transaction. Use dry_run "
+                             "first to inspect record counts and bytes."),
+             "inputSchema": {"type": "object",
+                              "required": ["x0", "z0", "x1", "z1", "ops"],
+                              "properties": {
+                                  "x0": {"type": "integer"},
+                                  "z0": {"type": "integer"},
+                                  "x1": {"type": "integer"},
+                                  "z1": {"type": "integer"},
+                                  "y_min": {"type": "integer",
+                                            "description": "small-block y floor"},
+                                  "y_max": {"type": "integer",
+                                            "description": "small-block y ceiling"},
+                                  "base_y": {"type": "integer",
+                                             "description": "fill floor for newly created columns"},
+                                  "ignore": {"type": "array",
+                                             "items": {"type": "string"}},
+                                  "ops": {"type": "array",
+                                          "items": {"type": "object"}},
+                                  "dry_run": {"type": "boolean", "default": False},
+                                  "scene": scene_prop}}},
+            {"name": "check_terrain",
+             "description": "Inspect a small-block terrain site: height range, "
+                            "slope histogram, steep edges, isolated holes and "
+                            "surface material counts.",
+             "inputSchema": {"type": "object",
+                              "required": ["x0", "z0", "x1", "z1"],
+                              "properties": {"x0": {"type": "integer"},
+                                             "z0": {"type": "integer"},
+                                             "x1": {"type": "integer"},
+                                             "z1": {"type": "integer"},
+                                             "y_min": {"type": "integer"},
+                                             "y_max": {"type": "integer"},
+                                             "scene": scene_prop}}},
             {"name": "find_material",
              "description": "Find stored voxels of a material (Quartz, Stone, "
                             "Gold, Water, ...). Omit material to find any non-empty "
@@ -617,7 +719,10 @@ class MCPServer:
                  " b.get(x,y,z) -> name; b.get_id; b.is_solid; "
                  "b.top(x,z,y_max=128,y_min=-32,ignore=())\n"
                  " b.hash(x,z,seed=0); b.noise2d(x,z,scale=1,seed=0); "
-                 "b.fbm(x,z,scale=1,octaves=4,seed=0)\n\n"
+                 "b.fbm(x,z,scale=1,octaves=4,seed=0)\n"
+                 " b.terrain(x0,z0,x1,z1) -> tile with set_height, add_height, "
+                 "flatten, smooth, erode, terrace, noise, ramp, carve_river, "
+                 "carve_basin, paint, strata, preserve (small-block heights)\n\n"
                  "Writes coalesce per cell and unchanged cells are skipped. "
                  "dry_run=true validates and returns stats/bounds without writing. "
                  "Validation reports connected components and floating parts. "
@@ -684,6 +789,68 @@ class MCPServer:
                                                      "description": "embed PNG base64 content blocks"},
                                   "scene": scene_prop}}},
         ]
+
+    def _get_surface(self, args):
+        scene = self.scene(args.get("scene"))
+        x, z = int(args["x"]), int(args["z"])
+        if args.get("size") is None:
+            nx, nz = (8, 8) if args.get("unit", "small") == "large" else (16, 16)
+        else:
+            raw = args["size"]
+            if (isinstance(raw, (list, tuple)) and len(raw) == 2):
+                nx, nz = int(raw[0]), int(raw[1])
+            else:
+                size = _parse_size(raw, minimum=1, maximum=256)
+                nx, nz = size[0], size[2]
+            if not (1 <= nx <= 256 and 1 <= nz <= 256):
+                raise ValueError("surface size axes must be 1..256")
+        ignore = list(args.get("ignore") or [])
+        if args.get("ignore_water"):
+            ignore.append("Water")
+        hm = terrain_mod.surface_map(
+            scene, x, z, nx, nz, unit=args.get("unit", "small"),
+            y_min=args.get("y_min"), y_max=args.get("y_max"),
+            ignore=ignore)
+        ids = set()
+        for row in hm["rows"]:
+            ids.update(row["materials"])
+        glyph_of, legend = self._glyph_map(ids)
+        if glyph_of is None:
+            for row in hm["rows"]:
+                row["materials"] = [C.mat_name(m) if m else None
+                                    for m in row["materials"]]
+            hm["material_names"] = True
+        else:
+            hm["legend"] = legend
+            for row in hm["rows"]:
+                row["m"] = "".join(glyph_of[m] for m in row["materials"])
+                del row["materials"]
+        hm["heights"] = [row["y"] for row in hm["rows"]]
+        return hm
+
+    def _edit_terrain(self, args):
+        scene = self.scene(args.get("scene"))
+        tile = terrain_mod.TerrainTile(
+            scene, int(args["x0"]), int(args["z0"]),
+            int(args["x1"]), int(args["z1"]),
+            y_min=args.get("y_min"), y_max=args.get("y_max"),
+            base_y=args.get("base_y"), ignore=args.get("ignore") or ())
+        op_results = tile.apply_ops(args.get("ops") or [])
+        dry = bool(args.get("dry_run", False))
+        result, _records = terrain_mod.apply_tile(scene, tile, dry_run=dry)
+        out = {
+            "scene": scene.name,
+            "dry_run": dry,
+            "ops": op_results,
+            "surface": tile.stats(),
+        }
+        out.update({k: v for k, v in result.items()
+                    if k not in ("scene", "dry_run")})
+        if not dry:
+            out["surface_after"] = terrain_mod.terrain_check(
+                scene, tile.x0, tile.z0, tile.x1, tile.z1,
+                tile.y_min_small, tile.y_max_small)["surface"]
+        return out
 
     # -- region / heightmap formatting ---------------------------------
     def _glyph_map(self, ids):
@@ -898,6 +1065,23 @@ class MCPServer:
             return self._get_region(args)
         if name == "get_heightmap":
             return self._heightmap(args)
+        if name == "get_surface":
+            return self._get_surface(args)
+        if name == "get_section":
+            scene = self.scene(scene_name)
+            length = max(1, min(256, int(args["length"])))
+            return terrain_mod.section_small(
+                scene, args.get("axis", "x"), int(args["x"]), int(args["z"]),
+                int(args["y"]), length, depth=int(args.get("depth", 64)),
+                unit=args.get("unit", "small"), ignore=args.get("ignore") or ())
+        if name == "edit_terrain":
+            return self._edit_terrain(args)
+        if name == "check_terrain":
+            scene = self.scene(scene_name)
+            return terrain_mod.terrain_check(
+                scene, int(args["x0"]), int(args["z0"]),
+                int(args["x1"]), int(args["z1"]),
+                y_min=args.get("y_min"), y_max=args.get("y_max"))
         if name == "find_material":
             scene = self.scene(scene_name)
             material = args.get("material")
@@ -1184,7 +1368,10 @@ class MCPServer:
                     "For building models use get_heightmap, then run_build_script "
                     "(Scene-as-Code SDK b.box/b.frame/b.sphere/b.cylinder/..., "
                     "procedural loops and noise), then render_view with bounds + "
-                    "views for multi-angle PNG feedback. Create scenes with "
+                    "views for multi-angle PNG feedback. For terrain sculpting "
+                    "use get_surface, then edit_terrain or b.terrain() height ops "
+                    "(small-block resolution, batched REC_MEDIUM encoding), then "
+                    "check_terrain. Create scenes with "
                     "create_scene (preset demo / random / void); manage them with "
                     "delete_scene / rename_scene / set_scene_preset. Define or "
                     "tune materials (optical + physical properties) through "

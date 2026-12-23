@@ -17,6 +17,7 @@ from . import discovery
 from . import materials_cfg
 from . import render as render_mod
 from . import scene as scene_mod
+from . import terrain as terrain_mod
 from .commands import emit, fail, parse_size, parse_triple
 from .scene import (Scene, list_scenes, last_scene, EditRefused,
                     game_process_running, floor_div)
@@ -178,6 +179,90 @@ def cmd_material_delete(args):
     except Exception as exc:
         return fail(str(exc))
     emit(result)
+    return 0
+
+
+def cmd_surface(args):
+    _root, scene = resolve_scene(args)
+    raw = args.size
+    if isinstance(raw, (list, tuple)):
+        raw = " ".join(str(v) for v in raw)
+    text = str(raw).lower().replace(",", " ").replace("x", " ")
+    nums = [int(p) for p in text.split() if p]
+    if len(nums) == 1:
+        nx = nz = nums[0]
+    elif len(nums) >= 2:
+        nx, nz = nums[0], nums[2] if len(nums) >= 3 else nums[1]
+    else:
+        return fail("bad size: %r" % (args.size,))
+    ignore = list(args.ignore or [])
+    if args.ignore_water:
+        ignore.append("Water")
+    result = terrain_mod.surface_map(
+        scene, args.x, args.z, nx, nz, unit=args.unit,
+        y_min=args.y_min, y_max=args.y_max, ignore=ignore)
+    if args.text:
+        lines = ["surface at (%d,%d) %dx%d unit=%s" % (
+            args.x, args.z, nx, nz, args.unit)]
+        for row in result["rows"]:
+            cells = []
+            for h, m in zip(row["y"], row["materials"]):
+                cells.append("." if h is None else ("%d:%s" % (h, C.mat_name(m)[:2])))
+            lines.append("z=%d  %s" % (row["z"], " ".join(cells)))
+        emit(result, True, "\n".join(lines))
+    else:
+        emit(result)
+    return 0
+
+
+def cmd_terrain(args):
+    _root, scene = resolve_scene(args)
+    try:
+        ops = json.loads(args.ops)
+    except ValueError as exc:
+        return fail("--ops must be JSON: %s" % exc)
+    tile = terrain_mod.TerrainTile(
+        scene, args.x0, args.z0, args.x1, args.z1,
+        y_min=args.y_min, y_max=args.y_max, base_y=args.base_y,
+        ignore=args.ignore or ())
+    op_results = tile.apply_ops(ops)
+    result, _records = terrain_mod.apply_tile(scene, tile,
+                                              dry_run=args.dry_run)
+    payload = {"scene": scene.name, "dry_run": bool(args.dry_run),
+               "ops": op_results, "surface": tile.stats(),
+               "stats": result.get("stats", {})}
+    for key in ("appended", "bytes", "journal_bytes_before",
+                "journal_bytes_after", "journal_bytes"):
+        if key in result:
+            payload[key] = result[key]
+    if args.text:
+        st = payload["stats"]
+        lines = ["terrain %s: %d records (%d large, %d medium, %d small), %d bytes" % (
+            "preview" if args.dry_run else "committed",
+            st.get("records", 0), st.get("large_records", 0),
+            st.get("medium_records", 0), st.get("small_records", 0),
+            st.get("record_bytes", 0))]
+        sf = payload["surface"]
+        lines.append("columns changed: %d  height: %s..%s" % (
+            sf.get("changed_columns"), sf.get("height_min"), sf.get("height_max")))
+        emit(payload, True, "\n".join(lines))
+    else:
+        emit(payload)
+    return 0
+
+
+def cmd_check_terrain(args):
+    _root, scene = resolve_scene(args)
+    result = terrain_mod.terrain_check(
+        scene, args.x0, args.z0, args.x1, args.z1,
+        y_min=args.y_min, y_max=args.y_max)
+    if args.text:
+        lines = ["terrain ok=%s  steep_edges=%d  isolated_holes=%d" % (
+            result["ok"], result["steep_edges"], result["isolated_holes"]),
+            "slopes: %s" % result["slope_histogram_small"]]
+        emit(result, True, "\n".join(lines))
+    else:
+        emit(result)
     return 0
 
 
@@ -766,6 +851,44 @@ examples
     s.add_argument("--auto-build", action="store_true",
                    help="build voxelshot if it is missing")
     s.set_defaults(func=cmd_render)
+
+    s = sub.add_parser("surface", help="read small-block surface heights",
+                       parents=[common])
+    s.add_argument("--x", type=parse_int, required=True)
+    s.add_argument("--z", type=parse_int, required=True)
+    s.add_argument("--size", nargs="+", default=["8"])
+    s.add_argument("--unit", choices=("small", "large"), default="small")
+    s.add_argument("--y-min", type=int, default=None)
+    s.add_argument("--y-max", type=int, default=None)
+    s.add_argument("--ignore", action="append", default=None)
+    s.add_argument("--ignore-water", action="store_true")
+    s.set_defaults(func=cmd_surface)
+
+    s = sub.add_parser("terrain", help="apply terrain heightfield ops",
+                       parents=[common])
+    s.add_argument("--x0", type=parse_int, required=True)
+    s.add_argument("--z0", type=parse_int, required=True)
+    s.add_argument("--x1", type=parse_int, required=True)
+    s.add_argument("--z1", type=parse_int, required=True)
+    s.add_argument("--y-min", type=int, default=None)
+    s.add_argument("--y-max", type=int, default=None)
+    s.add_argument("--base-y", type=int, default=None)
+    s.add_argument("--ignore", action="append", default=None)
+    s.add_argument("--ops", required=True,
+                   help="JSON array of terrain operations")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_terrain)
+
+    s = sub.add_parser("check-terrain", help="inspect a small-block terrain site",
+                       parents=[common])
+    s.add_argument("--x0", type=parse_int, required=True)
+    s.add_argument("--z0", type=parse_int, required=True)
+    s.add_argument("--x1", type=parse_int, required=True)
+    s.add_argument("--z1", type=parse_int, required=True)
+    s.add_argument("--y-min", type=int, default=None)
+    s.add_argument("--y-max", type=int, default=None)
+    s.set_defaults(func=cmd_check_terrain)
 
     s = sub.add_parser("doctor", help="check the environment", parents=[common])
     s.set_defaults(func=cmd_doctor)

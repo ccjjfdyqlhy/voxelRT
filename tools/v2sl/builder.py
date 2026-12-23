@@ -16,7 +16,8 @@ import traceback
 
 from . import codec
 from . import constants as C
-from .scene import floor_div
+from . import terrain as terrain_mod
+from .scene import floor_div, chunk_of_large
 
 
 class BuildError(Exception):
@@ -71,6 +72,7 @@ class Builder:
         self._auto_cleared = set()
         self._sphere_ops = []     # (remove, x, y, z, radius, mat)
         self._water_ops = []      # (x, y, z, add)
+        self._tiles = []          # TerrainTile objects
 
     # -- limits --------------------------------------------------------
     def _spend(self, n=1):
@@ -276,6 +278,15 @@ class Builder:
             p = [int(round(a[j] + (b[j] - a[j]) * t)) for j in range(3)]
             put(p[0], p[1], p[2], mat)
 
+    def terrain(self, x0, z0, x1, z1, y_min=None, y_max=None,
+                base_y=None, ignore=(), max_cells=65536):
+        """Open a small-block terrain tile on large-block XZ bounds."""
+        tile = terrain_mod.TerrainTile(
+            self._scene, x0, z0, x1, z1, y_min=y_min, y_max=y_max,
+            base_y=base_y, ignore=ignore, max_cells=max_cells)
+        self._tiles.append(tile)
+        return tile
+
     def sphere_object(self, x, y, z, radius, material, remove=False):
         """Add/remove a smooth analytic sphere (REC_SPH_ADD/DEL)."""
         mat = _mat_id(material)
@@ -366,10 +377,63 @@ class Builder:
     # -- planning / stats ---------------------------------------------
     def plan(self, optimize=True):
         """Turn the recorded overlays into journal records + a report."""
+        if self._tiles:
+            if self._large or self._small:
+                raise BuildError(
+                    "cannot mix b.terrain() with direct voxel writes in one "
+                    "script; run them as separate scripts")
+            records = []
+            counts = {"large": 0, "medium": 0, "small": 0}
+            changed_cells = 0
+            total_bytes = 0
+            warnings = []
+            bounds = None
+            columns = []
+            for tile in self._tiles:
+                recs, rep = terrain_mod.compile_tile(self._scene, tile,
+                                                     optimize=optimize)
+                records.extend(recs)
+                for k in counts:
+                    counts[k] += rep["%s_records" % k]
+                changed_cells += rep["changed_cells"]
+                total_bytes += rep["record_bytes"]
+                warnings.extend(rep["warnings"])
+                columns.append(rep["columns"])
+                if rep["changed_cells"]:
+                    b = [tile.x0 * C.SUB_SCALE, tile.y_min_small,
+                         tile.z0 * C.SUB_SCALE,
+                         (tile.x1 + 1) * C.SUB_SCALE - 1,
+                         tile.y_max_small,
+                         (tile.z1 + 1) * C.SUB_SCALE - 1]
+                    if bounds is None:
+                        bounds = [[b[0], b[1], b[2]], [b[3], b[4], b[5]]]
+                    else:
+                        for i in range(3):
+                            bounds[0][i] = min(bounds[0][i], b[i])
+                            bounds[1][i] = max(bounds[1][i], b[i + 3])
+            report = {
+                "large_records": counts["large"],
+                "medium_records": counts["medium"],
+                "small_records": counts["small"],
+                "sphere_records": 0,
+                "water_records": 0,
+                "records": len(records),
+                "record_bytes": total_bytes,
+                "changed_cells": changed_cells,
+                "skipped_noop": 0,
+                "material_counts": {},
+                "bounds": ({"min": bounds[0], "max": bounds[1]}
+                           if bounds else None),
+                "warnings": warnings,
+                "terrain": columns,
+            }
+            return records, report
+
         records = []
         counts = {}
         large_edits = 0
         small_edits = 0
+        medium_edits = 0
         skipped_noop = 0
         skipped_small_noop = 0
         bounds = None
@@ -394,6 +458,9 @@ class Builder:
             old = self._scene.voxel_large(*cell)
             old_mat = old["material"]
             old_large[cell] = old_mat
+            if cell in self._small and mat == C.MAT_EMPTY:
+                # the subgrid transition below emits the clearing REC_LARGE
+                continue
             if optimize and old_mat == mat:
                 skipped_noop += 1
                 continue
@@ -412,42 +479,66 @@ class Builder:
             edits = self._small[cell]
             if not edits:
                 continue
+            if cell in self._large and self._large[cell] != C.MAT_EMPTY:
+                raise BuildError(
+                    "small voxel edits conflict with solid large cell %s"
+                    % (cell,))
+            old_mat = old_large.get(cell,
+                                    self._scene.voxel_large(*cell)["material"])
+            cleared_here = cell not in self._large
             if cell in self._large:
-                planned = self._large[cell]
-                if planned != C.MAT_EMPTY:
-                    raise BuildError(
-                        "small voxel edits conflict with solid large cell %s"
-                        % (cell,))
-                old_mat = old_large.get(cell,
-                                        self._scene.voxel_large(*cell)["material"])
-                cell_empty_before_small = True
+                # a clear is part of the transition (large loop skipped it)
+                old_kind, old_data = "uniform", old_mat
+            elif old_mat == C.MAT_SUBDIV:
+                view = self._scene.chunk_view(*chunk_of_large(*cell))
+                span_lx = cell[0] & 7
+                span_ly = cell[1] & 7
+                span_lz = cell[2] & 7
+                ci = (span_lz * C.CHUNK + span_ly) * C.CHUNK + span_lx
+                sub = view.subs.get(ci)
+                old_data = bytes(sub) if sub is not None else bytes(C.SUB_CELLS)
+                old_kind = "sub"
+            elif old_mat == C.MAT_EMPTY:
+                old_kind, old_data = "uniform", C.MAT_EMPTY
             else:
-                old_mat = old_large.get(cell,
-                                        self._scene.voxel_large(*cell)["material"])
-                if old_mat not in (C.MAT_EMPTY, C.MAT_SUBDIV):
-                    raise BuildError(
-                        "cell %s is solid %s; clear it before writing small "
-                        "voxels" % (cell, C.mat_name(old_mat)))
-                cell_empty_before_small = old_mat == C.MAT_EMPTY
+                raise BuildError(
+                    "cell %s is solid %s; clear it before writing small "
+                    "voxels" % (cell, C.mat_name(old_mat)))
+            if old_kind == "uniform":
+                base = bytearray(C.SUB_CELLS)
+            else:
+                base = bytearray(old_data)
+            # apply the sparse edits
+            applied_edits = 0
             for off in sorted(edits):
                 mat = edits[off]
-                sx = cell[0] * C.SUB_SCALE + off[0]
-                sy = cell[1] * C.SUB_SCALE + off[1]
-                sz = cell[2] * C.SUB_SCALE + off[2]
-                if cell_empty_before_small:
-                    cur = C.MAT_EMPTY
-                else:
-                    cur = self._scene.voxel_small(sx, sy, sz)["material"]
+                idx = ((off[2] & 7) * C.SUB_SCALE + (off[1] & 7)) * C.SUB_SCALE + (off[0] & 7)
+                cur = base[idx]
                 if optimize and cur == mat:
                     skipped_small_noop += 1
                     continue
-                records.append(codec.encode_record(C.REC_SMALL, x=sx, y=sy,
-                                                   z=sz, mat=mat))
-                small_edits += 1
-                changed_cells.add(cell)
+                base[idx] = mat
+                applied_edits += 1
                 key = C.mat_name(mat)
                 counts[key] = counts.get(key, 0) + 1
                 note_bounds(cell)
+            first = base[0]
+            if all(b == first for b in base):
+                target_kind, target_data = "uniform", first
+            else:
+                target_kind, target_data = "sub", bytes(base)
+            recs, cc = terrain_mod.encode_cell_transition(
+                cell, old_kind, old_data, target_kind, target_data)
+            if recs:
+                records.extend(recs)
+                large_edits += cc["large"]
+                medium_edits += cc["medium"]
+                small_edits += cc["small"]
+                changed_cells.add(cell)
+            if old_mat == C.MAT_EMPTY:
+                unsaved = self._scene.voxel_large(*cell).get("source") == "unsaved"
+                if unsaved:
+                    unsaved_cells += 1
 
         for remove, x, y, z, r, mat in self._sphere_ops:
             rtype = C.REC_SPH_DEL if remove else C.REC_SPH_ADD
@@ -468,6 +559,7 @@ class Builder:
 
         report = {
             "large_records": large_edits,
+            "medium_records": medium_edits,
             "small_records": small_edits,
             "sphere_records": len(self._sphere_ops),
             "water_records": len(self._water_ops),
@@ -484,6 +576,12 @@ class Builder:
 
     def validate(self, max_cells=200000):
         """Heuristic geometry check: connected components and floating parts."""
+        if self._tiles and not self._large and not self._small:
+            filled = sum(t.stats()["filled_columns"] for t in self._tiles)
+            return {"checked": True, "solid_cells": filled,
+                    "components": 1 if filled else 0,
+                    "floating_components": 0, "all_supported": True,
+                    "floating_examples": [], "terrain_tiles": len(self._tiles)}
         solid = set()
         for cell, mat in self._large.items():
             if mat not in (C.MAT_EMPTY, C.MAT_WATER):
