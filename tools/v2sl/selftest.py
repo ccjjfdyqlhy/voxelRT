@@ -458,6 +458,11 @@ def test_materials_and_scenes():
         src_cfg = os.path.join(REPO, "materials.cfg")
         if os.path.isfile(src_cfg):
             shutil.copy(src_cfg, mat_path)
+            # the shipped table may use every free id; free one for the test
+            try:
+                materials_cfg.delete_material(mat_path, "Emerald")
+            except Exception:
+                pass
         result = materials_cfg.define_material(
             mat_path, "Lava", kind="emissive", color=[1.0, 0.25, 0.05],
             emission=12.0, friction=0.1, drag=0.2, restitution=0.3,
@@ -617,6 +622,110 @@ def test_builder_and_mcp(root, scene_name):
                 cached.close()
 
 
+def test_terrain_editing():
+    from v2sl import terrain as terrain_mod
+    from v2sl import scene as scene_mod
+    from v2sl.mcp import MCPServer
+
+    with tempfile.TemporaryDirectory() as tmp:
+        saves = os.path.join(tmp, "saves")
+        scene_mod.create_scene(saves, "terr", "void")
+        srv = MCPServer(saves)
+        try:
+            before = srv.call_tool("list_journal", {
+                "limit": 0, "scene": "terr"})["bytes"]
+            surface = srv.call_tool("get_surface", {
+                "x": 0, "z": 0, "size": [4, 4], "unit": "small",
+                "y_min": 0, "y_max": 8, "scene": "terr"})
+            check("terrain: get_surface reads small-block heights",
+                  surface["height_unit"] == "small"
+                  and len(surface["heights"]) == 4
+                  and surface["heights"][-1][-1] == 7,
+                  "surface=%s" % surface.get("heights"))
+
+            ops = [
+                {"op": "flatten", "height": 16},
+                {"op": "strata",
+                 "layers": [["Grass", 1], ["Dirt", 2], ["Stone", None]]},
+            ]
+            dry = srv.call_tool("edit_terrain", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "base_y": 0,
+                "ops": ops, "dry_run": True, "scene": "terr"})
+            st = dry["stats"]
+            check("terrain: dry-run encodes mixed cells with REC_MEDIUM",
+                  st["medium_records"] > 0 and st["records"] > 0
+                  and st["records"] < 512
+                  and srv.call_tool("list_journal", {
+                      "limit": 0, "scene": "terr"})["bytes"] == before,
+                  "stats=%s" % st)
+
+            committed = srv.call_tool("edit_terrain", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "base_y": 0,
+                "ops": ops, "scene": "terr"})
+            scene = vs.Scene(saves, "terr")
+            top = scene.voxel_small(3, 16, 4)
+            under = scene.voxel_small(3, 15, 4)
+            deep = scene.voxel_small(3, 10, 4)
+            above = scene.voxel_small(3, 17, 4)
+            check("terrain: committed strata read back at small resolution",
+                  top["material"] == C.MAT_GRASS
+                  and under["material"] == C.MAT_DIRT
+                  and deep["material"] == C.MAT_STONE
+                  and above["material"] == C.MAT_EMPTY
+                  and committed["appended"] > 0,
+                  "top=%s under=%s deep=%s above=%s" % (top, under, deep, above))
+
+            surf = srv.call_tool("get_surface", {
+                "x": 0, "z": 0, "size": [4, 4], "unit": "small",
+                "y_min": 0, "y_max": 32, "scene": "terr"})
+            check("terrain: get_surface sees the polished height",
+                  surf["heights"][0][0] == 16,
+                  "heights=%s" % surf.get("heights"))
+            chk = srv.call_tool("check_terrain", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "scene": "terr"})
+            check("terrain: check_terrain reports a flat supported site",
+                  chk["ok"] is True and chk["isolated_holes"] == 0,
+                  "check=%s" % chk)
+
+            script = (
+                "def build(b):\n"
+                "    t = b.terrain(1, 1, 1, 1, y_min=0, y_max=32, base_y=0)\n"
+                "    t.set_height(12)\n"
+                "    t.smooth(radius=1, strength=0.5)\n"
+                "    t.noise(amp=0.5, scale=8, octaves=2, seed=2)\n"
+                "    t.paint('Sand', depth=1, where='slope < 3')\n"
+            )
+            dry2 = srv.call_tool("run_build_script", {
+                "code": script, "dry_run": True, "scene": "terr"})
+            check("terrain: builder exposes b.terrain() in scripts",
+                  dry2["stats"]["records"] > 0
+                  and dry2["stats"]["record_bytes"] < 8192,
+                  "stats=%s" % dry2["stats"])
+            srv.call_tool("run_build_script", {"code": script, "scene": "terr"})
+            got = srv.call_tool("get_voxel", {
+                "x": 9, "y": 12, "z": 9, "scale": "small",
+                "scene": "terr"})
+            check("terrain: builder terrain commit lands in the journal",
+                  got["material"] != C.MAT_EMPTY and got["source"] == "journal",
+                  "got=%s" % got)
+
+            # roll back both terrain transactions
+            rolled = srv.call_tool("rollback_journal", {
+                "to_bytes": before, "scene": "terr"})
+            back = srv.call_tool("get_voxel", {
+                "x": 3, "y": 16, "z": 4, "scale": "small", "scene": "terr"})
+            check("terrain: rollback_journal undoes terrain edits",
+                  rolled["journal_bytes"] == before
+                  and back["material"] == C.MAT_EMPTY,
+                  "rolled=%s back=%s" % (rolled, back))
+        finally:
+            for cached in list(srv._scenes.values()):
+                cached.close()
+
+
 def test_measure(root, scene_name):
     from v2sl import measure as measure_mod
     scene = vs.Scene(root, scene_name)
@@ -706,6 +815,7 @@ def main():
         test_measure(root, name)
         test_materials_and_scenes()
         test_builder_and_mcp(root, name)
+        test_terrain_editing()
         test_bake(root, name, exe)
         test_safety(root, name)
     finally:
