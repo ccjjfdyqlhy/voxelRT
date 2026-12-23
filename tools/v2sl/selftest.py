@@ -104,6 +104,14 @@ def test_codec_roundtrip():
     ok = (not corrupt and len(recs) == 1 and recs[0].flag == 1)
     check("codec: water source record round-trip", ok)
 
+    sub = bytes((i % 15) for i in range(C.SUB_CELLS))
+    blob = codec.encode_record(C.REC_SUBDIV_CELL, x=-7, y=3, z=11, sub=sub)
+    recs, corrupt = codec.parse_journal(blob)
+    ok = (not corrupt and len(recs) == 1
+          and (recs[0].x, recs[0].y, recs[0].z) == (-7, 3, 11)
+          and recs[0].sub == sub)
+    check("codec: whole-cell subdiv record round-trip", ok)
+
     # a truncated tail must be reported, not silently ignored
     blob = codec.encode_record(C.REC_LARGE, x=1, y=2, z=3, mat=1)[:-3]
     recs, corrupt = codec.parse_journal(blob)
@@ -622,7 +630,7 @@ def test_builder_and_mcp(root, scene_name):
                 cached.close()
 
 
-def test_terrain_editing():
+def test_terrain_editing(exe=None):
     from v2sl import terrain as terrain_mod
     from v2sl import scene as scene_mod
     from v2sl.mcp import MCPServer
@@ -651,14 +659,26 @@ def test_terrain_editing():
             dry = srv.call_tool("edit_terrain", {
                 "x0": 0, "z0": 0, "x1": 0, "z1": 0,
                 "y_min": 0, "y_max": 32, "base_y": 0,
-                "ops": ops, "dry_run": True, "scene": "terr"})
+                "ops": ops, "dry_run": True, "native_subdiv": False,
+                "include_diff": True, "scene": "terr"})
             st = dry["stats"]
-            check("terrain: dry-run encodes mixed cells with REC_MEDIUM",
+            check("terrain: legacy dry-run encodes mixed cells with REC_MEDIUM",
                   st["medium_records"] > 0 and st["records"] > 0
                   and st["records"] < 512
+                  and dry["diff"]["changed_columns"] == 64
                   and srv.call_tool("list_journal", {
                       "limit": 0, "scene": "terr"})["bytes"] == before,
                   "stats=%s" % st)
+
+            native = srv.call_tool("edit_terrain", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "base_y": 0,
+                "ops": ops, "dry_run": True, "scene": "terr"})
+            check("terrain: native encoding picks REC_SUBDIV_CELL",
+                  native["stats"]["subdiv_records"] > 0
+                  and native["stats"]["records"]
+                  < dry["stats"]["records"],
+                  "native=%s legacy=%s" % (native["stats"], dry["stats"]))
 
             committed = srv.call_tool("edit_terrain", {
                 "x0": 0, "z0": 0, "x1": 0, "z1": 0,
@@ -674,8 +694,41 @@ def test_terrain_editing():
                   and under["material"] == C.MAT_DIRT
                   and deep["material"] == C.MAT_STONE
                   and above["material"] == C.MAT_EMPTY
-                  and committed["appended"] > 0,
-                  "top=%s under=%s deep=%s above=%s" % (top, under, deep, above))
+                  and committed["appended"] > 0
+                  and committed["stats"]["subdiv_records"] > 0,
+                  "top=%s under=%s deep=%s above=%s stats=%s"
+                  % (top, under, deep, above, committed["stats"]))
+
+            vol = srv.call_tool("edit_terrain", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "base_y": 0,
+                "ops": [
+                    {"op": "carve_tunnel", "x0": 1, "y0": 6, "z0": 3,
+                     "x1": 6, "y1": 6, "z1": 4, "radius": 1.5},
+                    {"op": "carve_sphere", "x": 4, "y": 9, "z": 4,
+                     "radius": 1.2},
+                ], "scene": "terr"})
+            cave = srv.call_tool("get_voxel", {
+                "x": 3, "y": 6, "z": 3, "scale": "small", "scene": "terr"})
+            shell = srv.call_tool("get_voxel", {
+                "x": 3, "y": 10, "z": 3, "scale": "small", "scene": "terr"})
+            check("terrain: 3D carve ops punch tunnels and caves under the surface",
+                  cave["material"] == C.MAT_EMPTY
+                  and shell["material"] != C.MAT_EMPTY
+                  and vol["appended"] > 0,
+                  "cave=%s shell=%s" % (cave, shell))
+
+            diffed = srv.call_tool("terrain_diff", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y_min": 0, "y_max": 32, "base_y": 0,
+                "ops": [{"op": "add_height", "dy": 2, "mask": {
+                    "type": "box", "x0": 0, "z0": 0, "x1": 3, "z1": 3}}],
+                "scene": "terr"})
+            check("terrain: terrain_diff previews column height deltas",
+                  diffed["diff"]["changed_columns"] == 16
+                  and diffed["diff"]["delta_max"] == 2
+                  and diffed["would_append"] > 0,
+                  "diff=%s" % diffed["diff"])
 
             surf = srv.call_tool("get_surface", {
                 "x": 0, "z": 0, "size": [4, 4], "unit": "small",
@@ -721,6 +774,46 @@ def test_terrain_editing():
                   rolled["journal_bytes"] == before
                   and back["material"] == C.MAT_EMPTY,
                   "rolled=%s back=%s" % (rolled, back))
+        finally:
+            for cached in list(srv._scenes.values()):
+                cached.close()
+
+
+def test_materialize_site():
+    from v2sl import render as render_mod
+    from v2sl import scene as scene_mod
+    from v2sl.mcp import MCPServer
+
+    binary = render_mod.find_voxelshot()
+    if not binary:
+        print("[SKIP] materialize_site (voxelshot is not built)")
+        return
+    try:
+        help_out = subprocess.run([binary, "--help"], capture_output=True,
+                                  text=True).stdout
+    except OSError:
+        help_out = ""
+    if "--materialize" not in help_out:
+        print("[SKIP] materialize_site (voxelshot build predates --materialize)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        saves = os.path.join(tmp, "saves")
+        scene_mod.create_scene(saves, "rnd", "random")
+        srv = MCPServer(saves)
+        try:
+            result = srv.call_tool("materialize_site", {
+                "x0": 0, "z0": 0, "x1": 0, "z1": 0,
+                "y0": -1, "y1": 4, "scene": "rnd"})
+            info = srv.call_tool("scene_info", {"scene": "rnd"})
+            surf = srv.call_tool("get_surface", {
+                "x": 0, "z": 0, "size": [8, 8], "unit": "small",
+                "y_min": -128, "y_max": 256, "scene": "rnd"})
+            filled = [h for row in surf["heights"] for h in row if h is not None]
+            check("terrain: materialize_site generates and stores chunks",
+                  result.get("materialized_chunks", 0) > 0
+                  and info["saved_chunks"] > 0 and len(filled) > 0,
+                  "result=%s saved=%s filled=%d"
+                  % (result, info.get("saved_chunks"), len(filled)))
         finally:
             for cached in list(srv._scenes.values()):
                 cached.close()
@@ -815,7 +908,8 @@ def main():
         test_measure(root, name)
         test_materials_and_scenes()
         test_builder_and_mcp(root, name)
-        test_terrain_editing()
+        test_terrain_editing(exe)
+        test_materialize_site()
         test_bake(root, name, exe)
         test_safety(root, name)
     finally:
