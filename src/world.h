@@ -291,6 +291,12 @@ public:
     void syncGPU(bool stream = false);
                       // only the chunks/pool slots touched since last call
     void buildDemo(); // demo structures around the spawn point (abs edits)
+    // Void scenes disable procedural terrain generation: unseen chunks stay
+    // empty instead of being generated, and the far-LOD terrain bands stay
+    // off.  The flag is per World so the menu backdrop can stay populated
+    // while a void game world is active.
+    void setTerrainEnabled(bool on);
+    bool terrainEnabled() const { return m_terrainEnabled; }
 
     // ---- OptiX backend support (rt_optix.cpp)
     // Rebuild the CPU-side window mirrors (large cells + subgrid pool + the
@@ -403,6 +409,7 @@ private:
     // re-framing twice anchors the LOD ring a full slide away from the eye.
     int64_t m_viewWinCX=INT64_MIN,m_viewWinCY=INT64_MIN,m_viewWinCZ=INT64_MIN;
     bool m_lodEnabled = false;
+    bool m_terrainEnabled = true;
     int m_lodStart = 12, m_farRadius = 96;
     bool m_farDirty = true;
     bool m_farRefreshOnSlide = false;

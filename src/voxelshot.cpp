@@ -265,11 +265,17 @@ int main(int argc, char** argv) {
 
     World w;
     w.init();
+    const int preset = save_scene_preset(scene.c_str());
+    w.setTerrainEnabled(preset != SCENE_PRESET_VOID);
     w.setWindowChunks(dist);
 
     // the journal is replayed over the set snapshots, exactly like a load
     if (save_world_exists())
         save_load_world(w);
+    else if (preset == SCENE_PRESET_VOID)
+        w.setLargeAbs(0, 0, 0, MAT_LIGHT);
+    else if (preset == SCENE_PRESET_DEMO)
+        w.buildDemo();
 
     // the world state carries the player position and the world clock
     WorldState st;

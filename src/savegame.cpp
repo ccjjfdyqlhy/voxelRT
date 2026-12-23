@@ -90,6 +90,9 @@ bool writeMetaFile(const char* dir, const SceneMeta& m) {
     fwrite(&m.created, 8, 1, f);
     fwrite(&m.lastOpened, 8, 1, f);
     fwrite(&m.playSeconds, 8, 1, f);
+    // Appended field: older 92-byte meta files lack it and default to demo.
+    uint32_t preset = (uint32_t)m.preset;
+    fwrite(&preset, 4, 1, f);
     fclose(f);
     return true;
 }
@@ -104,6 +107,12 @@ bool readMetaFile(const char* dir, SceneMeta& m) {
               fread(&m.created, 8, 1, f) == 1 &&
               fread(&m.lastOpened, 8, 1, f) == 1 &&
               fread(&m.playSeconds, 8, 1, f) == 1;
+    m.preset = SCENE_PRESET_DEMO;
+    if (ok) {
+        uint32_t preset = 0;
+        if (fread(&preset, 4, 1, f) == 1 && preset < SCENE_PRESET_COUNT)
+            m.preset = (uint8_t)preset;
+    }
     fclose(f);
     m.name[sizeof(m.name) - 1] = 0;
     return ok;
@@ -434,6 +443,29 @@ void save_set_scene(const char* name) {
 
 const char* save_current_scene() { return g_sceneName; }
 
+const char* scenePresetName(int preset) {
+    switch (preset) {
+        case SCENE_PRESET_DEMO:   return "demo";
+        case SCENE_PRESET_RANDOM: return "random";
+        case SCENE_PRESET_VOID:   return "void";
+        default:                  return "demo";
+    }
+}
+
+int scenePresetFromName(const char* name) {
+    if (!name || !*name) return -1;
+    std::string s(name);
+    for (char& c : s) c = (char)tolower((unsigned char)c);
+    if (s == "demo" || s == "default" || s == "platform" || s == "test")
+        return SCENE_PRESET_DEMO;
+    if (s == "random" || s == "infinite" || s == "infinite_random" ||
+        s == "infinite_random_world" || s == "procedural")
+        return SCENE_PRESET_RANDOM;
+    if (s == "void" || s == "empty" || s == "blank" || s == "light")
+        return SCENE_PRESET_VOID;
+    return -1;
+}
+
 bool save_scene_name_valid(const char* name) {
     if (!name || !*name) return false;
     size_t n = strlen(name);
@@ -471,8 +503,9 @@ bool save_scene_list(std::vector<SceneMeta>& out) {
     return true;
 }
 
-bool save_scene_create(const char* name) {
+bool save_scene_create(const char* name, int preset) {
     if (!save_scene_name_valid(name) || save_scene_exists(name)) return false;
+    if (preset < 0 || preset >= SCENE_PRESET_COUNT) return false;
     char dir[320];
     sceneDirPath(dir, sizeof(dir), name);
     { std::error_code ec; fs::create_directory(SAVE_ROOT, ec); }
@@ -481,6 +514,30 @@ bool save_scene_create(const char* name) {
     snprintf(m.name, sizeof(m.name), "%s", name);
     m.created = m.lastOpened = (int64_t)time(nullptr);
     m.playSeconds = 0.0;
+    m.preset = (uint8_t)preset;
+    return writeMetaFile(dir, m);
+}
+
+bool save_scene_get_meta(const char* name, SceneMeta& out) {
+    if (!save_scene_name_valid(name)) return false;
+    char dir[320];
+    sceneDirPath(dir, sizeof(dir), name);
+    return readMetaFile(dir, out);
+}
+
+int save_scene_preset(const char* name) {
+    SceneMeta m;
+    if (!save_scene_get_meta(name, m)) return SCENE_PRESET_DEMO;
+    return (int)m.preset;
+}
+
+bool save_scene_set_preset(const char* name, int preset) {
+    if (preset < 0 || preset >= SCENE_PRESET_COUNT) return false;
+    SceneMeta m;
+    if (!save_scene_get_meta(name, m)) return false;
+    m.preset = (uint8_t)preset;
+    char dir[320];
+    sceneDirPath(dir, sizeof(dir), name);
     return writeMetaFile(dir, m);
 }
 

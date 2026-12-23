@@ -308,17 +308,29 @@ Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
         }
     }
     auto ch = std::make_unique<Chunk>();
-    const auto genBegin = std::chrono::steady_clock::now();
-    terrainGenerateChunk(cx, cy, cz, *ch);
-    if (g_prepareBreakdown.enabled) {
-        ++g_prepareBreakdown.generated;
-        g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-genBegin).count();
+    if (m_terrainEnabled) {
+        const auto genBegin = std::chrono::steady_clock::now();
+        terrainGenerateChunk(cx, cy, cz, *ch);
+        if (g_prepareBreakdown.enabled) {
+            ++g_prepareBreakdown.generated;
+            g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-genBegin).count();
+        }
+        touchedSets.insert(set); // explored -> persist on flush (linear growth)
     }
     Chunk* p = ch.get();
     m_cache.emplace(I64Key{cx, cy, cz}, std::move(ch));
-    touchedSets.insert(set); // explored -> persist on flush (linear growth)
     if (g_prepareBreakdown.enabled) g_prepareBreakdown.ensureMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     return p;
+}
+
+void World::setTerrainEnabled(bool on) {
+    if (m_terrainEnabled == on) return;
+    m_terrainEnabled = on;
+    m_farDirty = true;
+    if (!on && m_far.size) {
+        m_far = FarLODData{};
+        rt_upload_far(nullptr, 0, 0.f);
+    }
 }
 
 // ------------------------------------------------------------------ reads
@@ -1153,7 +1165,7 @@ void World::overlayFarEdits() {
 // every few hundred (its half width is that big, and rebuilding it costs
 // a million terrain columns).
 void World::beginFarLOD() {
-    if(!m_lodEnabled || m_farFuture.valid())return;
+    if(!m_lodEnabled || m_farFuture.valid() || !m_terrainEnabled)return;
     const int winHalf=std::max({winChunksX,winChunksY,winChunksZ})/2;
     BandPlan plans[3];
     const int n=planBands(m_farRadius,winHalf,plans);
@@ -1217,6 +1229,15 @@ static void uploadFarGrid(const FarLODData& f,int64_t winCX,int64_t winCY,int64_
 }
 void World::updateFarLOD(bool wait) {
     if(!m_lodEnabled)return;
+    if(!m_terrainEnabled) {
+        if(m_far.size) {
+            m_far=FarLODData{};
+            rt_upload_far(nullptr,0,0.f);
+        }
+        m_farDirty=false;
+        m_farRefreshOnSlide=false;
+        return;
+    }
     if(m_farFuture.valid() &&
        (wait||m_farFuture.wait_for(std::chrono::seconds(0))==std::future_status::ready)) {
         auto ready=m_farFuture.get();

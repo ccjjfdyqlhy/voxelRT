@@ -406,6 +406,8 @@ float  g_loadShown = 0.f;      // displayed percent: eased towards the true
 double g_loadStart = 0.0;
 double g_loadShownAt = 0.0;
 bool   g_loadNeedDemo = false;
+bool   g_loadNeedVoid = false;
+int    g_loadPreset = SCENE_PRESET_DEMO;
 char   g_loadScene[64] = "";
 JournalReader g_loadJournal;
 std::future<void> g_loadWindowTask;
@@ -436,6 +438,8 @@ void startLoadingScene(const char* scene) {
     g_loadSpinStart = -1.0;
     g_loadStart = nowSeconds();
     g_loadNeedDemo = false;
+    g_loadNeedVoid = false;
+    g_loadPreset = SCENE_PRESET_DEMO;
     g_loadJournal = JournalReader{};
     g_loadPreparing=false;
 }
@@ -443,12 +447,14 @@ void startLoadingScene(const char* scene) {
 // advance the loading state machine; returns true once the game is entered
 bool stepLoading() {
     switch (g_loadStage) {
-        case 0: { // init the world + decide demo vs journal replay
+        case 0: { // init the world + decide preset/demo vs journal replay
             save_set_scene(g_loadScene);
             save_set_last_scene(g_loadScene);
+            g_loadPreset = save_scene_preset(g_loadScene);
             g_fluid = FluidSim{};      // drop the old scene's particles/cells
             entitiesClear();           // drop the old scene's rigid bodies
             g_world.init();
+            g_world.setTerrainEnabled(g_loadPreset != SCENE_PRESET_VOID);
             g_particles.clear();
             g_physics.clear();
             g_grabBody = -1;
@@ -456,8 +462,10 @@ bool stepLoading() {
             g_world.setWindowChunks((int)g_cfg.renderDistChunks);
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
             g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
-            g_loadNeedDemo = !save_world_exists();
-            if (g_loadNeedDemo || !save_journal_begin(g_loadJournal)) {
+            const bool fresh = !save_world_exists();
+            g_loadNeedDemo = fresh && g_loadPreset == SCENE_PRESET_DEMO;
+            g_loadNeedVoid = fresh && g_loadPreset == SCENE_PRESET_VOID;
+            if (g_loadNeedDemo || g_loadNeedVoid || !save_journal_begin(g_loadJournal)) {
                 g_loadStage = 2;
                 g_loadProgress = g_loadNeedDemo ? 0.42f : 0.72f;
             } else {
@@ -475,10 +483,16 @@ bool stepLoading() {
             if (done) { g_loadProgress = 0.40f; g_loadStage = 2; }
             return false;
         }
-        case 2: { // demo build (fresh world)
+        case 2: { // preset seed (fresh world)
             if (g_loadNeedDemo) {
                 g_world.buildDemo();
                 g_loadNeedDemo = false;
+                g_loadProgress = 0.43f;
+                return false;
+            }
+            if (g_loadNeedVoid) {
+                g_world.setLargeAbs(0, 0, 0, MAT_LIGHT);
+                g_loadNeedVoid = false;
                 g_loadProgress = 0.43f;
                 return false;
             }
@@ -493,7 +507,17 @@ bool stepLoading() {
                 g_player.pos=f3(64.f,1.f,90.f);
                 g_player.yaw=0.f;g_player.pitch=-.05f;
                 WorldState ws;
-                if(save_state_load(ws))applyState(ws);
+                if(save_state_load(ws)) {
+                    applyState(ws);
+                } else if (g_loadPreset == SCENE_PRESET_VOID) {
+                    // Void has no ground to stand on: start flying near the
+                    // single Light block, looking toward (0,0,0).
+                    g_player.pos = f3(4.f, 4.f, 8.f);
+                    g_player.yaw = -0.4636f;
+                    g_player.pitch = -0.45f;
+                    g_player.fly = true;
+                    g_player.onGround = false;
+                }
                 // Center before preparing to avoid another large rebuild on
                 // the first gameplay frame. Only CPU data is touched below.
                 maybeRecenter(false);
@@ -997,7 +1021,9 @@ void drawLoadingScreen() {
     const char* phase =
         g_loadStage == 0 ? "opening scene" :
         g_loadStage == 1 ? "replaying edit journal" :
-        g_loadStage == 2 ? "building demo world" :
+        g_loadStage == 2 ? (g_loadNeedVoid ? "preparing void world" :
+                            g_loadPreset == SCENE_PRESET_DEMO ? "building demo world" :
+                            "preparing random world") :
         g_loadStage == 3 ? "generating window" :
         g_loadStage == 4 ? "uploading to GPU" :
         g_loadStage == 5 ? "building far LOD" :

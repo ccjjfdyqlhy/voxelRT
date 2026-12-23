@@ -47,11 +47,24 @@ struct WorldState {
     uint8_t blockSize = 2;         // block placement size (BlockSize)
 };
 
+// Scene creation presets. Stored in meta.bin so the game knows how to seed a
+// fresh scene; existing 92-byte meta files without the field default to demo.
+enum ScenePreset {
+    SCENE_PRESET_DEMO   = 0, // current demo terrain + test structures
+    SCENE_PRESET_RANDOM = 1, // infinite procedural terrain, no demo structures
+    SCENE_PRESET_VOID   = 2, // empty world, only one Light block at (0,0,0)
+    SCENE_PRESET_COUNT
+};
+
+const char* scenePresetName(int preset);
+int         scenePresetFromName(const char* name); // -1 when unknown
+
 struct SceneMeta {
     char     name[64]    = {};
     int64_t  created     = 0;   // unix time
     int64_t  lastOpened  = 0;
     double   playSeconds = 0.0;
+    uint8_t  preset      = SCENE_PRESET_DEMO;
 };
 
 // ---- current scene (call save_set_scene before any load/save/journal op)
@@ -60,11 +73,15 @@ const char* save_current_scene();             // active scene name ("" if none)
 
 // ---- scene management (UI uses these directly)
 bool save_scene_list(std::vector<SceneMeta>& out);         // sorted by lastOpened desc
-bool save_scene_create(const char* name);                  // fails if invalid/existing
+bool save_scene_create(const char* name,
+                       int preset = SCENE_PRESET_DEMO);     // fails if invalid/existing
 bool save_scene_delete(const char* name);                  // removes the whole dir
 bool save_scene_rename(const char* oldName, const char* newName);
 bool save_scene_exists(const char* name);
 bool save_scene_name_valid(const char* name);              // [A-Za-z0-9 _-], 1..40
+bool save_scene_get_meta(const char* name, SceneMeta& out); // read a scene's meta.bin
+int  save_scene_preset(const char* name);                  // preset (demo when missing)
+bool save_scene_set_preset(const char* name, int preset);  // rewrite meta.bin preset
 
 // last-opened scene (saves/last.txt)
 bool save_last_scene(char* out, size_t n);

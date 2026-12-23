@@ -13,10 +13,26 @@ namespace {
 // scenes screen state
 std::vector<SceneMeta> g_sceneList;
 char g_newName[64]  = "";
+int  g_newPreset    = 0;
 int  g_editField    = 0;   // 0 = none, 1 = new-name, 2 = rename
 int  g_renameIdx    = -1;
 char g_renameBuf[64] = "";
 int  g_delConfirm   = -1;
+
+const char* presetLabel(int p) {
+    switch (p) {
+        case SCENE_PRESET_RANDOM: return "RANDOM";
+        case SCENE_PRESET_VOID:   return "VOID";
+        default:                  return "DEMO";
+    }
+}
+const char* presetHint(int p) {
+    switch (p) {
+        case SCENE_PRESET_RANDOM: return "infinite procedural terrain, no demo structures";
+        case SCENE_PRESET_VOID:   return "only one Light block at 0,0,0";
+        default:                  return "demo world with the test platform";
+    }
+}
 
 void refreshScenes() { save_scene_list(g_sceneList); }
 
@@ -27,10 +43,13 @@ int scY() { return (g_winH - SC_H) / 2 + (int)g_uiShiftY; }
 int scNewY()  { return scY() + SC_H - 108; }              // new-scene row
 int scRowY(int i) { return scY() + SC_H - 168 - i * SC_ROW_H; }
 void scFieldRect(int& x, int& y, int& w, int& h) {
-    x = scX() + 90; y = scNewY(); w = 360; h = 32;
+    x = scX() + 90; y = scNewY(); w = 280; h = 32;
+}
+void scPresetRect(int& x, int& y, int& w, int& h) {
+    x = scX() + 385; y = scNewY(); w = 175; h = 32;
 }
 void scCreateRect(int& x, int& y, int& w, int& h) {
-    x = scX() + 470; y = scNewY(); w = 140; h = 32;
+    x = scX() + 575; y = scNewY(); w = 140; h = 32;
 }
 
 void textFieldDraw(float x, float y, float w, float h, const char* buf,
@@ -48,7 +67,7 @@ void textFieldDraw(float x, float y, float w, float h, const char* buf,
 void confirmTextField() {
     if (g_editField == 1) {
         if (save_scene_name_valid(g_newName) && !save_scene_exists(g_newName) &&
-            save_scene_create(g_newName)) {
+            save_scene_create(g_newName, g_newPreset)) {
             // create & play
             snprintf(g_openScene, sizeof(g_openScene), "%s", g_newName);
             g_openPending = true;
@@ -81,6 +100,12 @@ void scenesClick(int x, int y) {
     scFieldRect(fx, fy, fw, fh);
     if (inRect(x, y, fx, fy, fw, fh)) {
         g_editField = 1; g_renameIdx = -1;
+        return;
+    }
+    int px, py, pw, ph;
+    scPresetRect(px, py, pw, ph);
+    if (inRect(x, y, px, py, pw, ph)) {
+        g_newPreset = (g_newPreset + 1) % SCENE_PRESET_COUNT;
         return;
     }
     int cx, cy, cw, ch;
@@ -148,6 +173,10 @@ void uiScenesDraw() {
     scFieldRect(fx, fy, fw, fh);
     textFieldDraw((float)fx, (float)fy, (float)fw, (float)fh, g_newName,
                   g_editField == 1);
+    int px, py, pw, ph;
+    scPresetRect(px, py, pw, ph);
+    button((float)px, (float)py, (float)pw, (float)ph,
+           presetLabel(g_newPreset), g_mx, g_my, 1.0f);
     bool nameOk = save_scene_name_valid(g_newName) &&
                   !save_scene_exists(g_newName);
     int cx, cy, cw, ch;
@@ -157,8 +186,10 @@ void uiScenesDraw() {
     else        buttonDisabled((float)cx, (float)cy, (float)cw, (float)ch,
                                "CREATE & PLAY", 1.0f);
     setCol(0.55f, 0.55f, 0.60f, 1.f);
-    drawText(scX() + 16.f, scNewY() - 18.f, 1.0f,
-             "letters, digits, space, _ -    (max 40)");
+    char hint[160];
+    snprintf(hint, sizeof(hint),
+             "letters, digits, space, _ -    preset: %s", presetHint(g_newPreset));
+    drawText(scX() + 16.f, scNewY() - 18.f, 1.0f, hint);
 
     // scene rows
     int n = (int)g_sceneList.size();
@@ -185,9 +216,10 @@ void uiScenesDraw() {
         }
         char info[96];
         int pm = (int)(m.playSeconds / 60.0);
-        snprintf(info, sizeof(info), "played %dh%02dm", pm / 60, pm % 60);
+        snprintf(info, sizeof(info), "%-6s played %dh%02dm",
+                 presetLabel(m.preset), pm / 60, pm % 60);
         setCol(0.70f, 0.70f, 0.75f, 1.f);
-        drawText(scX() + 340.f, ry + 13.f, 1.0f, info);
+        drawText(scX() + 330.f, ry + 13.f, 1.0f, info);
         int bx = scX() + SC_W - 12 - 70;
         button((float)bx, (float)(ry + 4), 70, 26, "OPEN", g_mx, g_my, 1.0f);
         bx -= 66;
@@ -205,7 +237,7 @@ void uiScenesDraw() {
 }
 
 void uiScenesClick(int x, int y) { scenesClick(x, y); }
-void uiScenesReset() { g_editField = 0; g_renameIdx = -1; g_delConfirm = -1; }
+void uiScenesReset() { g_editField = 0; g_renameIdx = -1; g_delConfirm = -1; g_newPreset = 0; }
 void uiScenesRefresh() { refreshScenes(); }
 
 bool uiScenesTextKey(int keysym, const char* text) {
