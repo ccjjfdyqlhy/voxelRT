@@ -18,6 +18,8 @@
 
 import errno
 import os
+import re
+import shutil
 import struct
 import time
 
@@ -113,6 +115,7 @@ class Scene:
         self._records_by_chunk = {}
         self._live_spheres = None
         self._water_sources = None
+        self._disk_sig = None
         self.reload()
 
     # -- lifetime ------------------------------------------------------
@@ -166,7 +169,22 @@ class Scene:
         self.meta = codec.read_meta(self.meta_path)
         self.state = codec.read_state(self.state_path)
         self._load_journal()
+        self._disk_sig = self._disk_signature()
         return self
+
+    def _disk_signature(self):
+        # Cheap fingerprint of everything in the scene directory that can
+        # change the merged view.  The directory mtime catches set files
+        # being created or atomically replaced, the file stats catch journal
+        # appends and state/meta updates.
+        sig = []
+        for path in (self.dir, self.journal_path, self.meta_path, self.state_path):
+            try:
+                st = os.stat(path)
+                sig.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(None)
+        return tuple(sig)
 
     def _load_journal(self):
         self._records = []
@@ -197,15 +215,10 @@ class Scene:
             self._records_by_chunk.setdefault(key, []).append(rec)
 
     def refresh_if_changed(self):
-        # Cheap check: has the game written the journal since we looked?
-        try:
-            st = os.stat(self.journal_path)
-        except OSError:
-            if self._journal_size not in (None, 0):
-                self.reload()
-                return True
+        # Cheap check: has anything on disk changed since we loaded?
+        if self._disk_sig is None:
             return False
-        if self._journal_mtime is None or st.st_mtime != self._journal_mtime or st.st_size != self._journal_size:
+        if self._disk_signature() != self._disk_sig:
             self.reload()
             return True
         return False
@@ -653,10 +666,14 @@ class Scene:
         # (both sides append), but the game's journal compaction can drop
         # records it never saw - hence the running-game check.
         if not records:
-            return {"appended": 0, "bytes": 0}
+            size = self._journal_size or 0
+            return {"appended": 0, "bytes": 0,
+                    "journal_bytes_before": size, "journal_bytes_after": size}
         problems = self.preflight()
         if problems and not force:
             raise EditRefused(problems)
+        before = self._journal_size or 0
+        total = sum(len(r) for r in records)
         with open(self.journal_path, "ab") as f:
             for rec in records:
                 f.write(rec)
@@ -666,7 +683,66 @@ class Scene:
         self._live_spheres = None
         self._water_sources = None
         self._load_journal()
-        return {"appended": len(records), "bytes": sum(len(r) for r in records)}
+        self._disk_sig = self._disk_signature()
+        return {"appended": len(records), "bytes": total,
+                "journal_bytes_before": before,
+                "journal_bytes_after": self._journal_size or 0}
+
+    def rollback_journal(self, target_bytes, force=False):
+        # Truncate the journal back to a known record boundary.
+        #
+        # This is safe for an agent that wants to undo edits it made in this
+        # session: pass the `journal_bytes_before` value an edit returned (or
+        # `bytes` from list_journal) as `target_bytes`.  The target must be
+        # an exact record boundary; a corrupt tail can also be removed by
+        # targeting the last valid boundary before it.
+        if not os.path.isdir(self.dir):
+            raise EditRefused(["scene directory does not exist: %s" % self.dir])
+        running = game_process_running()
+        if running and not force:
+            raise EditRefused([
+                "the game (%s) appears to be running - close it before "
+                "rolling back the journal or pass force" % running])
+        try:
+            with open(self.journal_path, "rb") as f:
+                data = f.read()
+        except OSError:
+            data = b""
+        target = int(target_bytes)
+        if target < 0 or target > len(data):
+            raise ValueError("target_bytes %d is outside the journal (0..%d)"
+                             % (target, len(data)))
+        if len(data) >= 4 and data[:4] == struct.pack("<I", C.JRN_MAGIC):
+            if target < 4:
+                raise ValueError("target_bytes would cut the journal magic header")
+            expected_prefix = 4
+        else:
+            expected_prefix = 0
+        prefix = data[:target]
+        recs, corrupt = codec.parse_journal(prefix)
+        if corrupt is not None:
+            raise ValueError("target_bytes %d is not a valid record boundary "
+                             "(corrupt prefix at byte %d)" % (target, corrupt))
+        consumed = expected_prefix + sum(1 + C.RECORD_PAYLOAD[r.type] for r in recs)
+        if consumed != target:
+            raise ValueError("target_bytes %d is not a record boundary (a "
+                             "record is split at that offset)" % target)
+        removed_records = max(0, len(self._records) - len(recs))
+        if target != len(data):
+            tmp = self.journal_path + ".tmp.%d" % os.getpid()
+            with open(tmp, "wb") as f:
+                f.write(prefix)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.journal_path)
+            self._chunks = {}
+            self._live_spheres = None
+            self._water_sources = None
+            self._load_journal()
+            self._disk_sig = self._disk_signature()
+        return {"removed_bytes": len(data) - target,
+                "removed_records": removed_records,
+                "journal_bytes": target}
 
     def _chunk_is_stored(self, cx, cy, cz):
         sx, sy, sz = set_of_chunk(cx, cy, cz)
@@ -811,6 +887,161 @@ class EditRefused(Exception):
     def __init__(self, problems):
         super().__init__("; ".join(problems))
         self.problems = problems
+
+
+SCENE_NAME_RE = re.compile(r"^[A-Za-z0-9 _-]{1,40}$")
+SCENE_PRESETS = ("demo", "random", "void")
+
+
+def scene_name_valid(name):
+    return bool(name) and isinstance(name, str) and bool(SCENE_NAME_RE.match(name))
+
+
+def normalize_preset(preset):
+    return codec.normalize_preset(preset)
+
+
+def default_state():
+    # Matches the defaults in savegame.h WorldState.
+    return {
+        "playSeconds": 0.0, "dayTime": 210.0,
+        "winCX": 0, "winCY": 0, "winCZ": 0,
+        "px": 64.0, "py": 1.0, "pz": 90.0,
+        "vx": 0.0, "vy": 0.0, "vz": 0.0,
+        "yaw": 0.0, "pitch": 0.0,
+        "sphereRadius": 0.5, "zoomLevel": 0.22,
+        "fly": 0, "onGround": 0, "selected": 0,
+        "slotMat": [0] * 9, "slotShape": [0] * 9,
+        "blockSize": 2,
+        "invMat": [0] * 36, "invShape": [0] * 36,
+    }
+
+
+def scene_meta_path(root, name):
+    return os.path.join(os.path.abspath(root), name, "meta.bin")
+
+
+def get_scene_meta(root, name):
+    return codec.read_meta(scene_meta_path(root, name))
+
+
+def create_scene(root, name, preset="demo", now=None):
+    """Create a scene directory with a preset.
+
+    Presets:
+      demo   - current behaviour: meta.bin only; the game builds the demo
+               platform world on first open.
+      random - infinite procedural terrain; writes a default state.bin so
+               the game/offline renderer treats it as an existing world.
+      void   - no terrain; one Light block at (0,0,0), journaled immediately
+               so v2sl/voxelshot see it before the game has saved once.
+    """
+    if not scene_name_valid(name):
+        raise ValueError("invalid scene name %r (allowed: letters, digits, "
+                         "space, _ -, 1..40 chars)" % (name,))
+    preset_name = normalize_preset(preset)
+    root = os.path.abspath(root)
+    directory = os.path.join(root, name)
+    if os.path.exists(directory):
+        raise FileExistsError("scene %r already exists" % name)
+    os.makedirs(root, exist_ok=True)
+    os.makedirs(directory, exist_ok=False)
+    stamp = int(time.time() if now is None else now)
+    meta = {"name": name, "created": stamp, "lastOpened": stamp,
+            "playSeconds": 0.0, "preset": preset_name}
+    try:
+        codec.write_meta(os.path.join(directory, "meta.bin"), meta)
+        files = ["meta.bin"]
+        if preset_name in ("random", "void"):
+            state = default_state()
+            if preset_name == "void":
+                state.update({
+                    "px": 4.0, "py": 4.0, "pz": 8.0,
+                    "yaw": -0.4636, "pitch": -0.45,
+                    "fly": 1, "onGround": 0,
+                })
+            codec.write_state(os.path.join(directory, "state.bin"), state)
+            files.append("state.bin")
+        if preset_name == "void":
+            rec = codec.encode_record(C.REC_LARGE, x=0, y=0, z=0,
+                                      mat=C.MAT_LIGHT)
+            with open(os.path.join(directory, "journal.bin"), "wb") as f:
+                f.write(struct.pack("<I", C.JRN_MAGIC))
+                f.write(rec)
+            files.append("journal.bin")
+    except Exception:
+        shutil.rmtree(directory, ignore_errors=True)
+        raise
+    meta["directory"] = directory
+    meta["files"] = files
+    meta["preset_id"] = codec.SCENE_PRESETS.index(preset_name)
+    return meta
+
+
+def delete_scene(root, name):
+    if not scene_name_valid(name):
+        raise ValueError("invalid scene name %r" % (name,))
+    directory = os.path.join(os.path.abspath(root), name)
+    if not os.path.isdir(directory):
+        raise FileNotFoundError("scene %r does not exist" % name)
+    files = sorted(os.listdir(directory))
+    shutil.rmtree(directory)
+    # If the deleted scene was the Continue target, clear it (the game's
+    # save_last_scene() also ignores a missing scene, this keeps the root
+    # tidy for v2sl).
+    last_path = os.path.join(os.path.abspath(root), "last.txt")
+    try:
+        with open(last_path, "r") as f:
+            last = f.read().strip()
+        if last == name:
+            with open(last_path, "w") as f:
+                f.write("")
+    except OSError:
+        pass
+    return {"name": name, "removed_files": len(files), "directory": directory}
+
+
+def rename_scene(root, old_name, new_name):
+    if not scene_name_valid(old_name) or not scene_name_valid(new_name):
+        raise ValueError("invalid scene name")
+    root = os.path.abspath(root)
+    old_dir = os.path.join(root, old_name)
+    new_dir = os.path.join(root, new_name)
+    if not os.path.isdir(old_dir):
+        raise FileNotFoundError("scene %r does not exist" % old_name)
+    if os.path.exists(new_dir):
+        raise FileExistsError("scene %r already exists" % new_name)
+    meta = codec.read_meta(os.path.join(old_dir, "meta.bin"))
+    if meta is None:
+        raise ValueError("scene %r has no valid meta.bin" % old_name)
+    os.rename(old_dir, new_dir)
+    meta["name"] = new_name
+    codec.write_meta(os.path.join(new_dir, "meta.bin"), meta)
+    last_path = os.path.join(root, "last.txt")
+    try:
+        with open(last_path, "r") as f:
+            last = f.read().strip()
+        if last == old_name:
+            with open(last_path, "w") as f:
+                f.write(new_name + "\n")
+    except OSError:
+        pass
+    meta["directory"] = new_dir
+    return meta
+
+
+def set_scene_preset(root, name, preset):
+    if not scene_name_valid(name):
+        raise ValueError("invalid scene name %r" % (name,))
+    preset_name = normalize_preset(preset)
+    path = scene_meta_path(root, name)
+    meta = codec.read_meta(path)
+    if meta is None:
+        raise FileNotFoundError("scene %r does not exist" % name)
+    meta["preset"] = preset_name
+    meta["preset_id"] = codec.SCENE_PRESETS.index(preset_name)
+    codec.write_meta(path, meta)
+    return meta
 
 
 def game_process_running():

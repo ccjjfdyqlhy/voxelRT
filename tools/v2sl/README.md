@@ -322,6 +322,14 @@ Rules that keep it safe:
 
 ```
 v2sl scenes                       list the scenes
+v2sl scene-create NAME [--preset demo|random|void]
+v2sl scene-delete NAME
+v2sl scene-rename OLD NEW
+v2sl scene-preset NAME PRESET
+v2sl materials                    list materials.cfg
+v2sl material-define NAME [--json '{...}'] [--kind ...] [--color R G B]
+                                  [--friction F] [--density D] ...
+v2sl material-delete NAME         remove a section from materials.cfg
 v2sl info                         summary of a scene
 v2sl get X Y Z [--scale small]    read one voxel
 v2sl region --x --y --z --size N  dump a cubic region
@@ -354,6 +362,28 @@ Exit codes: `0` ok, `1` error, `2` an edit was refused.
 `Empty`, `Quartz`, `Mirror`, `Gold`, `Glass`, `Acrylic`, `Light`, `Stone`,
 `Dirt`, `Plant`, `Grass`, `Sand`, `Snow`, `Water`, plus `Texture<N>` for the
 per-voxel textures (ids 16..255). Numeric ids are accepted too.
+
+The table is data in `materials.cfg` (next to `config.cfg`). Each `[Name]`
+section accepts optical keys (`kind`, `color`, `icon_color`, `tint`, `ior`,
+`frost`, `emission`) and physical keys (`solid`, `liquid`, `plant`,
+`natural`, `friction`, `drag`, `restitution`, `density`). The `v2sl`
+material tools / `define_material` edit this file while preserving all
+other sections and comments; the game picks the changes up on its next
+launch and `v2sl` resolves the new names immediately.
+
+### Scene presets
+
+`create_scene` / `scene-create` takes one of three presets:
+
+| preset | fresh scene contents |
+|---|---|
+| `demo` (default) | current demo world with the test platform / structures |
+| `random` | infinite procedural terrain, no demo structures |
+| `void` | no procedural terrain; one `Light` block at `(0,0,0)` |
+
+The preset is stored in `meta.bin` (appended after the old 92-byte header,
+so older scenes read as `demo`). `delete_scene`, `rename_scene` and
+`set_scene_preset` manage existing saves.
 
 ---
 
@@ -394,13 +424,47 @@ Client configuration:
 }
 ```
 
-Tools: `list_scenes`, `scene_info`, `get_voxel`, `get_region`,
-`find_material`, `set_voxel`, `fill_voxels`, `list_journal`, `place_sphere`,
-`set_water_source`, `get_state`, `select_voxels`, `transform_voxels`,
-`measure_points`, `check_alignment`, `render_view`.
+Tools: `list_scenes`, `create_scene`, `delete_scene`, `rename_scene`,
+`set_scene_preset`, `list_materials`, `define_material`, `delete_material`,
+`scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `find_material`,
+`set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
+`rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
+`select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
+`run_build_script`, `render_view`.
+
+Resources: `v2sl://guide` (coordinate + workflow guide), `v2sl://materials`
+(material table), `v2sl://scene/<name>/info` (scene summary).
+
+### Scene-as-Code for building models
+
+`run_build_script` is the high-bandwidth path for LLM agents: instead of
+sending one coordinate per voxel, send a short Python program that uses the
+fixed builder SDK (`b.box`, `b.frame`, `b.sphere`, `b.cylinder`, `b.line`,
+`b.noise2d`, `b.fbm`, `b.top`, ...). The server rasterizes the primitives,
+coalesces writes per cell, drops unchanged cells and appends **one** journal
+transaction. Script errors, timeouts, budget overruns or conflicts write
+nothing; `dry_run=true` returns stats, bounds, material counts and a
+connected-component / floating-part check first.
+
+Typical loop:
+
+1. `get_heightmap` around the site (find ground `y` and material).
+2. `run_build_script` with `dry_run=true`, inspect bounds/stats/validation.
+3. `run_build_script` to commit; the result includes `journal_bytes_before`
+   for `rollback_journal` if you want to undo an iteration.
+4. `render_view` with `bounds=[x0,y0,z0,x1,y1,z1]` and
+   `views=["iso","front","top"]` for auto-framed PNG feedback (the MCP
+   response embeds images as well as file paths).
+5. Re-run an edited script: unchanged cells are skipped, so the journal only
+   receives the diff.
+
+`get_region` defaults to compact ASCII slices with a material legend and
+`axis="y"` for horizontal floor plans; `format="cells"` returns the legacy
+per-voxel arrays.
 
 The server is plain JSON-RPC 2.0 over stdio with no third-party
-dependencies, so it runs anywhere `python3` does.
+dependencies, so it runs anywhere `python3` does. It caches `Scene` objects
+between calls and refreshes them when the save files change.
 
 ---
 
@@ -459,9 +523,11 @@ uses `std::filesystem`, so it builds on Linux and Windows alike.
 tools/v2sl/
   constants.py     format constants and the material table
   codec.py         readers/writers for meta, state, set and journal files
-  scene.py         the merged view, queries and the edit path
+  scene.py         the merged view, queries, edit path and scene presets
   edit.py          selections and bulk transformations
-  measure.py       the ruler and the alignment checker
+  builder.py       Scene-as-Code build SDK and sandboxed script runner
+  materials_cfg.py materials.cfg reader/writer (optical + physics keys)
+  measure.py       the ruler, the alignment checker and heightmap
   render.py        camera control, the voxelshot driver and the PNG writer
   discovery.py     finding the game, its saves and its build output
   commands.py      the command handlers

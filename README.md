@@ -99,13 +99,15 @@ procedurally generated world and arbitrary-precision coordinates.
 - **Extensible material table**: every voxel's optical properties (colour,
   diffuse / metal / dielectric / emissive kind, IOR, frost, transmission
   tint, emission) and physical properties (solid, liquid, plant, natural
-  category) live in `materials.cfg` next to `config.cfg` — a new voxel is a
-  config section, not a code change. The built-in defaults ship with the
-  file (ids 1..14; 16..245 stays reserved for textures); the **natural
-  series** adds ten solid-colour terrain voxels (ids 246..255): Gravel,
-  Clay, Mud, Sandstone, Limestone, Granite, Basalt, Moss, Ice (a solid
-  dielectric — it refracts like glass and collides like stone) and
-  Permafrost. Sections with an existing id override the built-in definition.
+  category, friction, drag, restitution, density) live in `materials.cfg`
+  next to `config.cfg` — a new voxel is a config section, not a code change.
+  The built-in defaults ship with the file (ids 1..14; 16..229 stays
+  reserved for textures); the **natural series** adds ten solid-colour
+  terrain voxels (ids 246..255): Gravel, Clay, Mud, Sandstone, Limestone,
+  Granite, Basalt, Moss, Ice (a solid dielectric — it refracts like glass
+  and collides like stone) and Permafrost. Sections with an existing id
+  override the built-in definition. `v2sl` / the MCP server can list, add,
+  update and remove material sections in that file.
 - **Two-level voxel model**: 1.0-unit large blocks with optional nested 8×8×8
   small-block sub-grids (0.125 units), plus analytic spheres. Every block
   material is a single item whose placement size is a mode (`Shift`+wheel):
@@ -221,8 +223,12 @@ procedurally generated world and arbitrary-precision coordinates.
   utilization, VRAM and RAM composition bars (other apps / VoxelRT / free),
   powered by NVML loaded with `dlopen` — no hard driver dependency.
 - **Multi-scene persistence**: create, rename, delete and open scenes from
-  the main menu (Continue resumes the last one). Saves grow linearly with
+  the main menu (Continue resumes the last one). New scenes choose a preset:
+  **Demo** (the current procedural world + test platform), **Random**
+  (infinite procedural terrain without demo structures) or **Void** (empty
+  world with a single Light block at 0,0,0). Saves grow linearly with
   exploration: per-set chunk snapshots plus an incremental edit journal.
+  `v2sl` / the MCP server can manage and create scenes with the same presets.
 - **Left-docked menus** with borderless translucent glass buttons (teal
   Continue/Resume, colourless otherwise, whitening on hover), rebindable
   keys, and in-game options grouped in Graphics / Renderer / Overlay / Infra
@@ -501,7 +507,8 @@ Defaults, rebindable in `ESC → OPTIONS → CONTROLS`.
   persistable. Terrain materials are referenced **by name** through the
   material table, so `materials.cfg` decides what the world is made of.
 - **Scenes** live under `saves/<scene>/`:
-  - `meta.bin` — scene metadata (name, created / last opened, play time)
+  - `meta.bin` — scene metadata (name, created / last opened, play time,
+    creation preset)
   - `state.bin` (`VWS5`) — world clock, window origin + local player
     position, velocity/view, hotbar + 36-slot backpack, block placement
     size. Older `VWS4` files still load (the backpack comes up empty).

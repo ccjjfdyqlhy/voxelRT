@@ -15,15 +15,37 @@ import struct
 from . import constants as C
 
 # --------------------------------------------------------------- meta.bin
-_META_FMT = "<4s64sqqd"
-META_SIZE = struct.calcsize(_META_FMT)   # 92
+_META_FMT = "<I64sqqd"
+META_SIZE = struct.calcsize(_META_FMT)   # 92 (the pre-preset file size)
+META_PRESET_SIZE = 96                    # + u32 preset id appended
+SCENE_PRESETS = ("demo", "random", "void")
+_PRESET_ALIASES = {
+    "demo": "demo", "default": "demo", "platform": "demo", "test": "demo",
+    "random": "random", "infinite": "random", "infinite_random": "random",
+    "infinite_random_world": "random", "procedural": "random",
+    "void": "void", "empty": "void", "blank": "void", "light": "void",
+}
+
+
+def normalize_preset(value):
+    if value is None:
+        return "demo"
+    if isinstance(value, int):
+        if 0 <= value < len(SCENE_PRESETS):
+            return SCENE_PRESETS[value]
+        raise ValueError("unknown scene preset id: %r" % (value,))
+    key = str(value).strip().lower().replace(" ", "_").replace("-", "_")
+    if key in _PRESET_ALIASES:
+        return _PRESET_ALIASES[key]
+    raise ValueError("unknown scene preset: %r (use demo, random or void)"
+                     % (value,))
 
 
 def read_meta(path):
-    # -> dict(name, created, lastOpened, playSeconds) or None
+    # -> dict(name, created, lastOpened, playSeconds, preset, preset_id) or None
     try:
         with open(path, "rb") as f:
-            data = f.read(META_SIZE)
+            data = f.read(META_PRESET_SIZE)
     except OSError:
         return None
     if len(data) < META_SIZE:
@@ -31,16 +53,28 @@ def read_meta(path):
     magic = struct.unpack_from("<I", data, 0)[0]
     if magic != C.META_MAGIC:
         return None
-    _unused, name, created, last_opened, play = struct.unpack(_META_FMT, data)
+    _magic, name, created, last_opened, play = struct.unpack_from(_META_FMT, data, 0)
+    preset_id = 0
+    if len(data) >= META_PRESET_SIZE:
+        candidate = struct.unpack_from("<I", data, META_SIZE)[0]
+        if candidate < len(SCENE_PRESETS):
+            preset_id = candidate
     return {
         "name": name.split(b"\x00")[0].decode("utf-8", "replace"),
         "created": created,
         "lastOpened": last_opened,
         "playSeconds": play,
+        "preset_id": preset_id,
+        "preset": SCENE_PRESETS[preset_id],
     }
 
 
 def write_meta(path, meta):
+    preset = meta.get("preset")
+    if preset is None and meta.get("preset_id") is not None:
+        preset = meta["preset_id"]
+    preset_name = normalize_preset(preset)
+    preset_id = SCENE_PRESETS.index(preset_name)
     tmp = path + ".tmp"
     payload = struct.pack(
         _META_FMT,
@@ -49,7 +83,7 @@ def write_meta(path, meta):
         int(meta.get("created", 0)),
         int(meta.get("lastOpened", 0)),
         float(meta.get("playSeconds", 0.0)),
-    )
+    ) + struct.pack("<I", preset_id)
     with open(tmp, "wb") as f:
         f.write(payload)
         f.flush()

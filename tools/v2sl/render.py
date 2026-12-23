@@ -166,8 +166,16 @@ def render(scene_dir, scene, camera, out=None, width=960, height=540,
         args += ["--pitch", str(camera["pitch"])]
     if camera.get("player"):
         args += ["--player"]
-    for shot in camera.get("shots", []) or []:
+    shots = camera.get("shots", []) or []
+    for shot in shots:
         args += ["--shot", shot]
+    # voxelshot wants a --pos/--player origin even when every view is a --shot;
+    # mirror the first shot's position so shots-only camera specs work.
+    if not pos and not camera.get("player") and shots:
+        first = str(shots[0]).split(",")
+        if len(first) == 6:
+            args += ["--pos", first[0].strip(), first[1].strip(), first[2].strip(),
+                     "--target", first[3].strip(), first[4].strip(), first[5].strip()]
 
     proc = subprocess.run(args, capture_output=True, text=True)
     if proc.returncode != 0:

@@ -17,6 +17,7 @@
 
 import math
 
+from . import codec
 from . import constants as C
 
 
@@ -373,6 +374,60 @@ def plan_write(scene, payload, sel):
             records.extend(recs)
             skipped.extend(skip)
     return records, skipped
+
+
+def fill_selection(scene, sel, mat, dry_run=False, optimize=True):
+    # Paint every voxel of a selection with one material.
+    #
+    # This is the non-destructive counterpart to transform: it writes the
+    # selected shape itself (a box, a hollow frame, a sphere or a cylinder)
+    # instead of moving existing content.  Cells that already hold the
+    # requested material are skipped when optimize is true.
+    records = []
+    skipped = []
+    changed = 0
+    unchanged = 0
+    if sel.scale == "small":
+        for p in sel.coords():
+            if optimize:
+                cur = scene.voxel_small(p[0], p[1], p[2])["material"]
+                if cur == mat:
+                    unchanged += 1
+                    continue
+            recs, applied, skip = scene.plan_set_small(p[0], p[1], p[2], mat)
+            if applied:
+                changed += 1
+            records.extend(recs)
+            skipped.extend(skip)
+    else:
+        for p in sel.coords():
+            if optimize:
+                cur = scene.voxel_large(p[0], p[1], p[2])["material"]
+                if cur == mat:
+                    unchanged += 1
+                    continue
+            records.append(codec.encode_record(
+                C.REC_LARGE, x=p[0], y=p[1], z=p[2], mat=mat))
+            changed += 1
+    report = {
+        "op": "fill_shape",
+        "shape": sel.shape,
+        "scale": sel.scale,
+        "material": mat,
+        "material_name": C.mat_name(mat),
+        "selected_voxels": sel.count(),
+        "changed": changed,
+        "unchanged": unchanged,
+        "records": len(records),
+        "skipped": skipped,
+        "dry_run": bool(dry_run),
+        "selection": sel.to_dict(),
+    }
+    if dry_run:
+        return report, records
+    result = scene.append_records(records)
+    report.update(result)
+    return report, records
 
 
 def apply_material_op(scene, sel, op, params, dry_run=False):

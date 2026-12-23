@@ -445,6 +445,178 @@ def test_transform(root, scene_name):
               frame.count() == 98, "count=%d" % frame.count())
 
 
+def test_materials_and_scenes():
+    # Material configuration and scene management: creating presets, meta
+    # preset persistence, materials.cfg define/update/delete and physical
+    # property keys.
+    from v2sl import materials_cfg
+    from v2sl import scene as scene_mod
+    from v2sl import codec as codec_mod
+
+    with tempfile.TemporaryDirectory() as tmp:
+        mat_path = os.path.join(tmp, "materials.cfg")
+        src_cfg = os.path.join(REPO, "materials.cfg")
+        if os.path.isfile(src_cfg):
+            shutil.copy(src_cfg, mat_path)
+        result = materials_cfg.define_material(
+            mat_path, "Lava", kind="emissive", color=[1.0, 0.25, 0.05],
+            emission=12.0, friction=0.1, drag=0.2, restitution=0.3,
+            density=1.7, liquid=1, solid=0)
+        mat = result["material"]
+        text = open(mat_path, "r", encoding="utf-8").read()
+        check("materials: new material gets a free id and writes physics keys",
+              mat["id"] in (15, 239, 240, 241, 242, 243, 244, 245)
+              and "friction = 0.100" in text and "density = 1.700" in text,
+              "mat=%s" % mat)
+        materials_cfg.load_into_constants(mat_path)
+        check("materials: v2sl constants resolve the configured name",
+              C.mat_id("Lava") == mat["id"]
+              and C.mat_name(mat["id"]) == "Lava",
+              "id=%s name=%s" % (C.mat_id("Lava"), C.mat_name(mat["id"])))
+        updated = materials_cfg.define_material(mat_path, "Gold", friction=0.99)
+        check("materials: updating a built-in keeps its id and kind",
+              updated["material"]["id"] == C.MAT_GOLD
+              and updated["material"]["kind"] == "metal"
+              and abs(updated["material"]["friction"] - 0.99) < 1e-6,
+              "gold=%s" % updated["material"])
+        removed = materials_cfg.delete_material(mat_path, "Lava")
+        check("materials: delete removes a custom section",
+              removed["removed"] == ["Lava"]
+              and all(m["name"] != "Lava"
+                      for m in materials_cfg.load_materials(mat_path)))
+        C.set_configured_materials([])
+
+        saves = os.path.join(tmp, "saves")
+        meta_void = scene_mod.create_scene(saves, "v", "void")
+        meta_random = scene_mod.create_scene(saves, "r", "random")
+        meta_demo = scene_mod.create_scene(saves, "d", "demo")
+        check("scenes: presets are stored and reported",
+              meta_void["preset"] == "void"
+              and meta_random["preset"] == "random"
+              and meta_demo["preset"] == "demo"
+              and [(m["name"], m["preset"]) for m in scene_mod.list_scenes(saves)]
+                  == [("d", "demo"), ("r", "random"), ("v", "void")],
+              "list=%s" % [(m["name"], m["preset"]) for m in scene_mod.list_scenes(saves)])
+        void_scene = vs.Scene(saves, "v")
+        light = void_scene.voxel_large(0, 0, 0)
+        check("scenes: void preset seeds one Light block at 0,0,0 and flying spawn",
+              light["material"] == C.MAT_LIGHT
+              and void_scene.state.get("fly") == 1,
+              "light=%s state=%s" % (light, void_scene.state))
+        random_scene = vs.Scene(saves, "r")
+        check("scenes: random preset has a state and no demo/journal files",
+              random_scene.state is not None
+              and sorted(os.listdir(random_scene.dir)) == ["meta.bin", "state.bin"])
+        demo_files = sorted(os.listdir(os.path.join(saves, "d")))
+        check("scenes: demo preset leaves only meta.bin for the game to seed",
+              demo_files == ["meta.bin"], "files=%s" % demo_files)
+        renamed = scene_mod.rename_scene(saves, "v", "v2")
+        changed = scene_mod.set_scene_preset(saves, "v2", "random")
+        deleted = scene_mod.delete_scene(saves, "v2")
+        check("scenes: rename/set_preset/delete update meta and files",
+              renamed["name"] == "v2" and changed["preset"] == "random"
+              and deleted["name"] == "v2"
+              and not os.path.exists(os.path.join(saves, "v2")))
+
+        # A legacy 92-byte meta file (without the preset field) reads as demo.
+        legacy = os.path.join(tmp, "legacy")
+        os.makedirs(legacy)
+        with open(os.path.join(legacy, "meta.bin"), "wb") as f:
+            f.write(codec_mod.struct.pack("<I64sqqd", C.META_MAGIC, b"legacy",
+                                          1, 2, 3.0))
+        legacy_meta = codec_mod.read_meta(os.path.join(legacy, "meta.bin"))
+        check("scenes: old 92-byte meta files default to the demo preset",
+              legacy_meta is not None and legacy_meta["preset"] == "demo")
+
+
+def test_builder_and_mcp(root, scene_name):
+    # The Scene-as-Code builder and the MCP front end must be able to read
+    # compact regions, run a build script transactionally, validate it and
+    # roll back cleanly.
+    from v2sl.mcp import MCPServer
+
+    with _scene_copy(root, scene_name) as copy:
+        scene = _scene(copy)
+        if scene.info()["saved_chunks"] == 0:
+            print("[SKIP] builder/MCP (scene %r has no stored chunks)" % scene_name)
+            return
+        cx, cy, cz = sorted(map(tuple, scene.saved_chunk_coords()))[0]
+        bx, by, bz = cx * C.CHUNK, cy * C.CHUNK, cz * C.CHUNK
+        x, y, z = bx + 1, by + 1, bz + 1
+        tmp_root = os.path.dirname(copy)
+        tmp_name = os.path.basename(copy)
+        srv = MCPServer(tmp_root)
+        try:
+            region = srv.call_tool("get_region", {
+                "x": bx, "y": by, "z": bz, "size": 2, "scene": tmp_name})
+            check("mcp: get_region returns compact ascii slices",
+                  "legend" in region and "planes" in region
+                  and len(region["planes"][0]["rows"]) == 2,
+                  "keys=%s" % sorted(region))
+            hm = srv.call_tool("get_heightmap", {
+                "x": bx, "z": bz, "size": [2, 2], "y_min": by, "y_max": by + 7,
+                "scene": tmp_name})
+            check("mcp: get_heightmap returns a 2x2 grid",
+                  hm["size"] == [2, 2] and len(hm["rows"]) == 2)
+
+            before_bytes = srv.call_tool("list_journal", {
+                "limit": 0, "scene": tmp_name})["bytes"]
+            before_mat = srv.call_tool("get_voxel", {
+                "x": x, "y": y, "z": z, "scene": tmp_name})["material"]
+            script = ("def build(b):\n"
+                      "    b.fill(%d, %d, %d, 2, 2, 2, 'Gold')\n"
+                      "    b.set(%d, %d, %d, 'Quartz')\n"
+                      "    print('built')\n"
+                      % (x, y, z, x + 1, y + 1, z + 1))
+            # the script must not be able to reach Builder's private state
+            dry = srv.call_tool("run_build_script", {
+                "code": script, "dry_run": True, "scene": tmp_name})
+            check("builder: dry-run reports records and writes nothing",
+                  dry["stats"]["records"] > 0
+                  and srv.call_tool("list_journal", {"limit": 0, "scene": tmp_name})["bytes"]
+                  == before_bytes,
+                  "stats=%s" % dry["stats"])
+            applied = srv.call_tool("run_build_script", {
+                "code": script, "scene": tmp_name})
+            got = srv.call_tool("get_voxel", {
+                "x": x, "y": y, "z": z, "scene": tmp_name})
+            check("builder: script edits are appended in one transaction",
+                  applied["appended"] > 0 and got["material"] == C.MAT_GOLD
+                  and got["source"] == "journal",
+                  "got=%s" % got)
+            check("builder: validation runs a connected-component check",
+                  applied["validation"].get("checked") is True,
+                  "validation=%s" % applied["validation"])
+            rolled = srv.call_tool("rollback_journal", {
+                "to_bytes": before_bytes, "scene": tmp_name})
+            back = srv.call_tool("get_voxel", {
+                "x": x, "y": y, "z": z, "scene": tmp_name})
+            check("builder: rollback_journal restores the previous journal",
+                  rolled["journal_bytes"] == before_bytes
+                  and back["material"] == before_mat,
+                  "rolled=%s back=%s" % (rolled, back))
+
+            blocked = False
+            try:
+                srv.call_tool("run_build_script", {
+                    "code": "import os\n", "dry_run": True, "scene": tmp_name})
+            except Exception:
+                blocked = True
+            check("builder: imports are refused by the sandbox", blocked)
+
+            shape = srv.call_tool("fill_shape", {
+                "shape": "frame", "x": x, "y": y, "z": z, "size": [3, 3, 3],
+                "thickness": 1, "material": "Glass", "dry_run": True,
+                "scene": tmp_name})
+            check("edit: fill_shape counts a 3x3x3 frame",
+                  shape["selected_voxels"] == 26
+                  and shape["changed"] + shape["unchanged"] == 26,
+                  "shape=%s" % shape)
+        finally:
+            for cached in list(srv._scenes.values()):
+                cached.close()
+
+
 def test_measure(root, scene_name):
     from v2sl import measure as measure_mod
     scene = vs.Scene(root, scene_name)
@@ -532,6 +704,8 @@ def main():
         test_edit_roundtrip(root, name, exe)
         test_transform(root, name)
         test_measure(root, name)
+        test_materials_and_scenes()
+        test_builder_and_mcp(root, name)
         test_bake(root, name, exe)
         test_safety(root, name)
     finally:

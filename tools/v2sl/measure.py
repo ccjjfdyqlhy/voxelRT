@@ -130,6 +130,49 @@ def align(box, scale="large"):
     return out
 
 
+def heightmap(scene, x, z, nx=1, nz=1, y_min=-32, y_max=128, ignore=()):
+    # The topmost non-empty voxel of each (x, z) column in a rectangle.
+    #
+    # Rows are returned from high z to low z and columns from low x to high x,
+    # matching the way get_region draws horizontal slices.  Coordinates that
+    # have no solid voxel in the scanned range get y = None.
+    ignore_ids = set()
+    for name in ignore or ():
+        mid = C.mat_id(name)
+        if mid is None:
+            raise ValueError("unknown material to ignore: %r" % name)
+        ignore_ids.add(mid)
+    rows = []
+    counts = {}
+    for zz in range(z + nz - 1, z - 1, -1):
+        ys = []
+        mats = []
+        for xx in range(x, x + nx):
+            found_y = None
+            found_mat = C.MAT_EMPTY
+            for yy in range(int(y_max), int(y_min) - 1, -1):
+                mat = scene.voxel_large(xx, yy, zz)["material"]
+                if mat != C.MAT_EMPTY and mat not in ignore_ids:
+                    found_y = yy
+                    found_mat = mat
+                    break
+            ys.append(found_y)
+            mats.append(found_mat)
+            key = C.mat_name(found_mat) if found_y is not None else None
+            counts[key] = counts.get(key, 0) + 1
+        rows.append({"z": zz, "y": ys, "materials": mats})
+    return {
+        "origin": [x, z],
+        "size": [nx, nz],
+        "y_range": [y_min, y_max],
+        "ignore": list(ignore or ()),
+        "row_order": "z_desc",
+        "col_order": "x_asc",
+        "counts": counts,
+        "rows": rows,
+    }
+
+
 def check(scene, box, scale="large"):
     # Compare a box with its own content.
     lo, hi = box

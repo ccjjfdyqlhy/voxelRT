@@ -14,7 +14,9 @@ from . import commands
 from . import constants as C
 from . import codec
 from . import discovery
+from . import materials_cfg
 from . import render as render_mod
+from . import scene as scene_mod
 from .commands import emit, fail, parse_size, parse_triple
 from .scene import (Scene, list_scenes, last_scene, EditRefused,
                     game_process_running, floor_div)
@@ -58,6 +60,15 @@ def parse_int(value):
     return int(value, 0)
 
 
+def parse_color(values):
+    parts = []
+    for value in values:
+        parts.extend(str(value).replace(",", " ").split())
+    if len(parts) != 3:
+        raise ValueError("need three colour floats, got %r" % (values,))
+    return tuple(float(p) for p in parts)
+
+
 # ------------------------------------------------------------- commands
 def cmd_scenes(args):
     root = find_saves_root(args.saves)
@@ -67,12 +78,106 @@ def cmd_scenes(args):
     if args.text:
         lines = ["saves root: %s" % root, "last scene: %s" % (last or "-")]
         for s in scenes:
-            lines.append("  %-20s opened %s  played %.0fs  %s" % (
-                s["name"], s.get("lastOpened"), s.get("playSeconds", 0.0),
+            lines.append("  %-20s %-6s opened %s  played %.0fs  %s" % (
+                s["name"], s.get("preset", "demo"), s.get("lastOpened"),
+                s.get("playSeconds", 0.0),
                 "<-- last" if s["name"] == last else ""))
         emit(payload, True, "\n".join(lines))
     else:
         emit(payload)
+    return 0
+
+
+def cmd_scene_create(args):
+    root = find_saves_root(args.saves)
+    try:
+        result = scene_mod.create_scene(root, args.name, args.preset)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
+    return 0
+
+
+def cmd_scene_delete(args):
+    root = find_saves_root(args.saves)
+    try:
+        result = scene_mod.delete_scene(root, args.name)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
+    return 0
+
+
+def cmd_scene_rename(args):
+    root = find_saves_root(args.saves)
+    try:
+        result = scene_mod.rename_scene(root, args.old_name, args.new_name)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
+    return 0
+
+
+def cmd_scene_preset(args):
+    root = find_saves_root(args.saves)
+    try:
+        result = scene_mod.set_scene_preset(root, args.name, args.preset)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
+    return 0
+
+
+def cmd_materials(args):
+    path = materials_cfg.find_materials_path()
+    emit({"path": path, "materials": materials_cfg.load_materials(path),
+          "free_ids": materials_cfg.free_ids(path)})
+    return 0
+
+
+def cmd_material_define(args):
+    path = materials_cfg.find_materials_path()
+    props = {}
+    if args.json_data:
+        try:
+            props = json.loads(args.json_data)
+        except ValueError as exc:
+            return fail("bad --json: %s" % exc)
+    if args.id is not None:
+        props["id"] = args.id
+    for key in ("kind", "ior", "frost", "emission", "friction", "drag",
+                "restitution", "density"):
+        value = getattr(args, key)
+        if value is not None:
+            props[key] = value
+    for key in ("color", "icon_color", "tint"):
+        value = getattr(args, key)
+        if value is not None:
+            try:
+                props[key] = parse_color(value)
+            except ValueError as exc:
+                return fail(str(exc))
+    for key in ("solid", "liquid", "plant", "natural"):
+        value = getattr(args, key)
+        if value is not None:
+            props[key] = value
+    try:
+        result = materials_cfg.define_material(path, args.name, **props)
+        materials_cfg.load_into_constants(path)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
+    return 0
+
+
+def cmd_material_delete(args):
+    path = materials_cfg.find_materials_path()
+    try:
+        result = materials_cfg.delete_material(path, args.name)
+        materials_cfg.load_into_constants(path)
+    except Exception as exc:
+        return fail(str(exc))
+    emit(result)
     return 0
 
 
@@ -431,6 +536,64 @@ examples
     s = sub.add_parser("scenes", help="list the scenes", parents=[common])
     s.set_defaults(func=cmd_scenes)
 
+    s = sub.add_parser("scene-create", help="create a scene save",
+                       parents=[common])
+    s.add_argument("name")
+    s.add_argument("--preset", default="demo",
+                   choices=("demo", "random", "void"))
+    s.set_defaults(func=cmd_scene_create)
+
+    s = sub.add_parser("scene-delete", help="delete a scene save",
+                       parents=[common])
+    s.add_argument("name")
+    s.set_defaults(func=cmd_scene_delete)
+
+    s = sub.add_parser("scene-rename", help="rename a scene save",
+                       parents=[common])
+    s.add_argument("old_name")
+    s.add_argument("new_name")
+    s.set_defaults(func=cmd_scene_rename)
+
+    s = sub.add_parser("scene-preset", help="change a scene's preset",
+                       parents=[common])
+    s.add_argument("name")
+    s.add_argument("preset", choices=("demo", "random", "void"))
+    s.set_defaults(func=cmd_scene_preset)
+
+    s = sub.add_parser("materials", help="list materials.cfg", parents=[common])
+    s.set_defaults(func=cmd_materials)
+
+    s = sub.add_parser("material-define",
+                       help="create/update a material in materials.cfg",
+                       parents=[common])
+    s.add_argument("name")
+    s.add_argument("--json", dest="json_data", default=None,
+                   help="JSON object with material properties")
+    s.add_argument("--id", type=int, default=None)
+    s.add_argument("--kind", choices=("diffuse", "metal", "dielectric",
+                                      "emissive"), default=None)
+    s.add_argument("--color", nargs="+", default=None)
+    s.add_argument("--icon-color", dest="icon_color", nargs="+", default=None)
+    s.add_argument("--tint", nargs="+", default=None)
+    s.add_argument("--ior", type=float, default=None)
+    s.add_argument("--frost", type=float, default=None)
+    s.add_argument("--emission", type=float, default=None)
+    s.add_argument("--friction", type=float, default=None)
+    s.add_argument("--drag", type=float, default=None)
+    s.add_argument("--restitution", type=float, default=None)
+    s.add_argument("--density", type=float, default=None)
+    s.add_argument("--solid", type=int, choices=(0, 1), default=None)
+    s.add_argument("--liquid", type=int, choices=(0, 1), default=None)
+    s.add_argument("--plant", type=int, choices=(0, 1), default=None)
+    s.add_argument("--natural", type=int, choices=(0, 1), default=None)
+    s.set_defaults(func=cmd_material_define)
+
+    s = sub.add_parser("material-delete",
+                       help="remove a material section from materials.cfg",
+                       parents=[common])
+    s.add_argument("name")
+    s.set_defaults(func=cmd_material_delete)
+
     s = sub.add_parser("info", help="summary of a scene", parents=[common])
     s.set_defaults(func=cmd_info)
 
@@ -613,6 +776,10 @@ examples
 
 
 def main(argv=None):
+    try:
+        materials_cfg.load_into_constants(materials_cfg.find_materials_path())
+    except Exception:
+        pass
     parser = build_parser()
     args = parser.parse_args(argv)
     if not getattr(args, "command", None):

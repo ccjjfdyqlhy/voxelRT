@@ -118,6 +118,29 @@ def find_saves_root(explicit=None):
     return os.path.abspath(os.path.join(os.getcwd(), "saves"))
 
 
+def find_materials_path(explicit=None):
+    # -> materials.cfg path (the game reads it relative to its cwd). Prefer
+    # an explicit path, then $VOXELRT_MATERIALS, then ./materials.cfg, then
+    # the checkout root's materials.cfg. If none exists return the checkout
+    # root path so a define_material call creates it where the game looks.
+    if explicit:
+        return os.path.abspath(explicit)
+    env = os.environ.get("VOXELRT_MATERIALS")
+    if env:
+        return os.path.abspath(env)
+    here = os.path.abspath(os.path.join(os.getcwd(), "materials.cfg"))
+    if os.path.isfile(here):
+        return here
+    for root in game_roots():
+        candidate = os.path.join(root, "materials.cfg")
+        if os.path.isfile(candidate):
+            return candidate
+    root = primary_game_root()
+    if root:
+        return os.path.join(root, "materials.cfg")
+    return here
+
+
 def find_build_dir(explicit=None):
     if explicit:
         return os.path.abspath(explicit)

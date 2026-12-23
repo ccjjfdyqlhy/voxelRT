@@ -98,6 +98,25 @@ MATERIAL_NAMES = {
     MAT_CACTUS: "Cactus",
 }
 
+_BASE_MATERIAL_NAMES = dict(MATERIAL_NAMES)
+
+
+def set_configured_materials(entries):
+    # Replace the custom-name layer with the names from materials.cfg.
+    # `entries` is an iterable of (material_id, name) pairs; built-ins keep
+    # their defaults when the config does not mention them.
+    MATERIAL_NAMES.clear()
+    MATERIAL_NAMES.update(_BASE_MATERIAL_NAMES)
+    for mid, name in entries:
+        try:
+            mid = int(mid)
+        except (TypeError, ValueError):
+            continue
+        if not (0 <= mid <= 255) or not name:
+            continue
+        MATERIAL_NAMES[mid] = str(name)
+
+
 # ---------------------------------------------------------------- journal
 REC_LARGE = 0          # one large cell
 REC_SMALL = 1          # one small voxel
