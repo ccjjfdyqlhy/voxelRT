@@ -167,7 +167,63 @@ void buildDefaults(std::vector<MaterialDef>& v) {
     addDefault(v, base("Permafrost", MAT_NAT_BASE + 9, MK_DIFFUSE, 0.51f, 0.55f, 0.58f));
     v.back().natural = 1;
 
+    // Built-in physical defaults: these reproduce the old hard-coded
+    // matFriction()/matDrag()/materialPhysics() switch values. They are
+    // ordinary MaterialDef fields now, so materials.cfg can override every
+    // one of them per material (including user-defined ones).
+    auto tune = [&](int id, float friction, float drag) {
+        for (MaterialDef& m : v) {
+            if (m.id != (uint8_t)id) continue;
+            m.friction = friction;
+            m.drag = drag;
+            return;
+        }
+    };
+    tune(MAT_QUARTZ,  0.40f, 0.05f);
+    tune(MAT_MIRROR,  0.25f, 0.05f);
+    tune(MAT_GOLD,    0.30f, 0.05f);
+    tune(MAT_GLASS,   0.22f, 0.05f);
+    tune(MAT_ACRYLIC, 0.35f, 0.05f);
+    tune(MAT_LIGHT,   0.40f, 0.05f);
+    tune(MAT_STONE,   0.65f, 0.03f);
+    tune(MAT_DIRT,    0.75f, 0.03f);
+    tune(MAT_PLANT,   0.82f, 0.60f);
+    tune(MAT_GRASS,   0.80f, 0.03f);
+    tune(MAT_SAND,    0.85f, 0.03f);
+    tune(MAT_SNOW,    0.45f, 0.30f);
+    tune(MAT_WATER,   0.50f, 0.08f);
+    tune(MAT_WOOD,          0.55f, 0.06f);
+    tune(MAT_LEAVES,        0.82f, 0.60f);
+    tune(MAT_SPRUCE_LEAVES, 0.82f, 0.60f);
+    tune(MAT_BIRCH_WOOD,    0.55f, 0.06f);
+    tune(MAT_BIRCH_LEAVES,  0.82f, 0.60f);
+    tune(MAT_JUNGLE_LEAVES, 0.82f, 0.60f);
+    tune(MAT_ACACIA_LEAVES, 0.82f, 0.60f);
+    tune(MAT_PALM_LEAVES,   0.82f, 0.60f);
+    tune(MAT_CACTUS,        0.70f, 0.06f);
+    tune(MAT_NAT_BASE + 0,  0.85f, 0.08f); // Gravel
+    tune(MAT_NAT_BASE + 1,  0.70f, 0.08f); // Clay
+    tune(MAT_NAT_BASE + 2,  0.95f, 0.08f); // Mud
+    tune(MAT_NAT_BASE + 3,  0.70f, 0.08f); // Sandstone
+    tune(MAT_NAT_BASE + 4,  0.65f, 0.08f); // Limestone
+    tune(MAT_NAT_BASE + 5,  0.60f, 0.08f); // Granite
+    tune(MAT_NAT_BASE + 6,  0.60f, 0.08f); // Basalt
+    tune(MAT_NAT_BASE + 7,  0.90f, 0.15f); // Moss
+    tune(MAT_NAT_BASE + 8,  0.04f, 0.02f); // Ice
+    tune(MAT_NAT_BASE + 9,  0.60f, 0.08f); // Permafrost
+    for (MaterialDef& m : v) {
+        // The old materialPhysics() derived bounce and density from the
+        // liquid/plant flags; keep those defaults unless the config sets
+        // restitution / density explicitly.
+        m.restitution = m.liquid ? 0.f : (m.plant ? 0.04f : 0.12f);
+        m.density = m.liquid ? 1.f : 2.f;
+    }
+
     g_fallback = base("?", MAT_QUARTZ, MK_DIFFUSE, 0.92f, 0.91f, 0.88f);
+    g_fallback.friction = 0.50f;
+    g_fallback.drag = 0.08f;
+    g_fallback.restitution = 0.12f;
+    g_fallback.density = 2.0f;
 }
 
 // Every accessor goes through here: the built-in defaults (including the
@@ -232,54 +288,24 @@ bool matIsEmissive(uint8_t id)   { ensureBuilt(); return g_emissiveFlags[id] != 
 // second. The values hand-tune to how the materials read: polished metal
 // and glass slide, mud grips, foliage drags in the air.
 float matFriction(uint8_t id) {
-    switch (id) {
-        case MAT_MIRROR:            return 0.25f; // polished
-        case MAT_GOLD:              return 0.30f; // smooth metal
-        case MAT_GLASS:             return 0.22f;
-        case MAT_ACRYLIC:           return 0.35f;
-        case MAT_QUARTZ: case MAT_LIGHT: return 0.40f;
-        case MAT_NAT_BASE + 8:               return 0.04f; // the slick one
-        case MAT_SNOW:              return 0.45f;
-        case MAT_STONE:             return 0.65f;
-        case MAT_DIRT:              return 0.75f;
-        case MAT_GRASS:             return 0.80f;
-        case MAT_SAND:              return 0.85f;
-        case MAT_WOOD: case MAT_BIRCH_WOOD: return 0.55f;
-        case MAT_CACTUS:            return 0.70f;
-        case MAT_PLANT: case MAT_LEAVES: case MAT_SPRUCE_LEAVES:
-        case MAT_BIRCH_LEAVES: case MAT_JUNGLE_LEAVES:
-        case MAT_ACACIA_LEAVES: case MAT_PALM_LEAVES:
-                                    return 0.82f; // fuzzy foliage
-        case MAT_NAT_BASE + 0:      return 0.85f; // gravel
-        case MAT_NAT_BASE + 1:      return 0.70f; // clay
-        case MAT_NAT_BASE + 2:      return 0.95f; // mud
-        case MAT_NAT_BASE + 3:      return 0.70f; // sandstone
-        case MAT_NAT_BASE + 4:      return 0.65f; // limestone
-        case MAT_NAT_BASE + 5:      return 0.60f; // granite
-        case MAT_NAT_BASE + 6:      return 0.60f; // basalt
-        case MAT_NAT_BASE + 7:      return 0.90f; // moss
-        case MAT_NAT_BASE + 9:      return 0.60f; // permafrost
-        default:                    return 0.50f; // textures, unknown ids
-    }
+    ensureBuilt();
+    float f = matById(id).friction;
+    return f < 0.f ? 0.f : f;
 }
 float matDrag(uint8_t id) {
-    switch (id) {
-        case MAT_PLANT: case MAT_LEAVES: case MAT_SPRUCE_LEAVES:
-        case MAT_BIRCH_LEAVES: case MAT_JUNGLE_LEAVES:
-        case MAT_ACACIA_LEAVES: case MAT_PALM_LEAVES:
-                                    return 0.60f; // foliage flutters down
-        case MAT_SNOW:              return 0.30f;
-        case MAT_QUARTZ: case MAT_MIRROR: case MAT_GOLD:
-        case MAT_GLASS: case MAT_ACRYLIC: case MAT_LIGHT:
-                                    return 0.05f;
-        case MAT_STONE: case MAT_DIRT: case MAT_GRASS: case MAT_SAND:
-                                    return 0.03f;
-        case MAT_WOOD: case MAT_BIRCH_WOOD: case MAT_CACTUS:
-                                    return 0.06f;
-        case MAT_NAT_BASE + 8:               return 0.02f;
-        case MAT_NAT_BASE + 7:      return 0.15f; // moss
-        default:                    return 0.08f;
-    }
+    ensureBuilt();
+    float d = matById(id).drag;
+    return d < 0.f ? 0.f : d;
+}
+float matRestitution(uint8_t id) {
+    ensureBuilt();
+    float r = matById(id).restitution;
+    return r < 0.f ? 0.f : r;
+}
+float matDensity(uint8_t id) {
+    ensureBuilt();
+    float d = matById(id).density;
+    return d > 0.001f ? d : 0.001f;
 }
 
 void matIconColor(uint8_t id, float& r, float& g, float& b) {
@@ -313,9 +339,18 @@ void applySection(const Section& s) {
                 s.name.c_str(), id, MAT_TEX_MAX);
         return;
     }
-    // a section whose id already exists OVERRIDES the built-in/default
-    // definition of that material in place; a later duplicate section wins
-    MaterialDef d = base(s.name.c_str(), id, MK_DIFFUSE, 0.9f, 0.9f, 0.9f);
+    // A section whose id already exists overrides that MaterialDef in
+    // place. Start from the existing definition so keys omitted from the
+    // section keep their built-in defaults (important for existing
+    // materials.cfg files written before the physics keys existed).
+    const MaterialDef* existing = nullptr;
+    for (const MaterialDef& e : g_mats)
+        if (e.id == (uint8_t)id) { existing = &e; break; }
+    MaterialDef d = existing ? *existing
+                             : base(s.name.c_str(), id, MK_DIFFUSE,
+                                    0.9f, 0.9f, 0.9f);
+    snprintf(d.name, sizeof(d.name), "%s", s.name.c_str());
+    bool hasTint = false, hasRestitution = false, hasDensity = false;
     for (const auto& p : s.kv) {
         const std::string& k = p.first;
         const char* v = p.second.c_str();
@@ -333,6 +368,7 @@ void applySection(const Section& s) {
             parseVec3(v, d.icon);
         } else if (k == "tint") {
             parseVec3(v, d.tint);
+            hasTint = true;
         } else if (k == "ior") {
             d.ior = (float)atof(v);
         } else if (k == "frost") {
@@ -347,16 +383,37 @@ void applySection(const Section& s) {
             d.plant = atoi(v) != 0;
         } else if (k == "natural") {
             d.natural = atoi(v) != 0;
+        } else if (k == "friction") {
+            d.friction = (float)atof(v);
+        } else if (k == "drag") {
+            d.drag = (float)atof(v);
+        } else if (k == "restitution") {
+            d.restitution = (float)atof(v);
+            hasRestitution = true;
+        } else if (k == "density") {
+            d.density = (float)atof(v);
+            hasDensity = true;
         } else {
             fprintf(stderr, "materials: [%s] unknown key '%s'\n",
                     s.name.c_str(), k.c_str());
         }
     }
-    if (d.kind == MK_METAL || d.kind == MK_EMISSIVE) {
-        d.tint[0] = d.color[0]; // metals tint by colour unless set; emissive
-        d.tint[1] = d.color[1]; // does not use tint at all
-        d.tint[2] = d.color[2];
+    if (!hasTint) {
+        bool kindChanged = !existing || existing->kind != d.kind;
+        if (kindChanged) {
+            if (d.kind == MK_METAL || d.kind == MK_EMISSIVE) {
+                d.tint[0] = d.color[0];
+                d.tint[1] = d.color[1];
+                d.tint[2] = d.color[2];
+            } else {
+                d.tint[0] = d.tint[1] = d.tint[2] = 1.f;
+            }
+        }
     }
+    if (!hasRestitution)
+        d.restitution = d.liquid ? 0.f : (d.plant ? 0.04f : 0.12f);
+    if (!hasDensity)
+        d.density = d.liquid ? 1.f : 2.f;
     for (MaterialDef& e : g_mats) {
         if (e.id != d.id) continue;
         e = d; // override in place, keeps the table id-ordered
@@ -396,6 +453,10 @@ void writeDefaultFile(const char* path) {
 "#   liquid 1   fluid-sim / swimming medium\n"
 "#   plant 1    foliage (may be simplified by LOD)\n"
 "#   natural 1  natural series: terrain surface, block-only catalog item\n"
+"#   friction   0..1 grip (0 = slick, 1 = full grip)\n"
+"#   drag       linear air drag per second\n"
+"#   restitution normal bounce (0..1)\n"
+"#   density    relative mass per unit volume\n"
 "#\n"
 "# Delete this file to restore the built-in defaults.\n\n");
 
@@ -426,6 +487,9 @@ void writeDefaultFile(const char* path) {
         if (d.liquid)                fprintf(f, "liquid = 1\n");
         if (d.plant)                 fprintf(f, "plant = 1\n");
         if (d.natural)               fprintf(f, "natural = 1\n");
+        fprintf(f, "friction = %.3f\ndrag = %.3f\nrestitution = %.3f\n"
+                   "density = %.3f\n",
+                d.friction, d.drag, d.restitution, d.density);
         fprintf(f, "\n");
     }
     fclose(f);
@@ -434,7 +498,8 @@ void writeDefaultFile(const char* path) {
 } // namespace
 
 void materials_load() {
-    if (g_mats.empty()) buildDefaults(g_mats);
+    ensureBuilt();   // marks the default table initialised; later accessors
+                     // must not rebuild it over the parsed config sections
 
     FILE* f = fopen("materials.cfg", "r");
     if (!f) {
@@ -485,10 +550,7 @@ void materials_load() {
 
 #ifndef __CUDACC__
 void materials_gpu_table(std::vector<MaterialGPU>& out) {
-    if (g_mats.empty()) {
-        buildDefaults(g_mats);
-        rebuildFlagTable();
-    }
+    ensureBuilt();
     out.assign(256, MaterialGPU{});
     bool defined[256] = {};
     for (const MaterialDef& d : g_mats) {

@@ -39,6 +39,11 @@ struct MaterialDef {
     float ior      = 0.f;                // dielectric index of refraction
     float frost    = 0.f;                // dielectric refraction jitter (0 clear)
     float emission = 0.f;                // emissive radiance scale
+    // ---- physics (all configurable from materials.cfg)
+    float friction    = 0.5f;  // 0 = slick, 1 = full grip
+    float drag        = 0.08f; // linear air drag per second
+    float restitution = 0.12f; // normal bounce
+    float density     = 2.0f;  // relative mass per unit volume
 };
 
 // ---- table access (host)
@@ -57,12 +62,13 @@ bool matIsMetal(uint8_t id);
 bool matIsDielectric(uint8_t id);
 bool matIsEmissive(uint8_t id);
 // ---- physics (rigid bodies, player ground control)
-// friction 0..1: 0 = ice slick, 1 = full grip (mud). Unknown/texture
-// materials fall back to a plain 0.5.
+// friction, drag, restitution and density come directly from MaterialDef
+// (materials.cfg keys friction / drag / restitution / density). Unknown ids
+// use the built-in quartz fallback unless overridden in the config file.
 float matFriction(uint8_t id);
-// linear air drag per second (leafy bodies drift, stone drops). Liquids
-// return 0 (drag is the fluid sim's business).
 float matDrag(uint8_t id);
+float matRestitution(uint8_t id);
+float matDensity(uint8_t id);
 // flat colour used by the UI icons and the break debris
 void matIconColor(uint8_t id, float& r, float& g, float& b);
 

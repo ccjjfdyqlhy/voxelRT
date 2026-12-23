@@ -35,14 +35,11 @@ float4 quatNormalize(float4 q) {
 
 MaterialPhysics materialPhysics(uint8_t mat) {
     MaterialPhysics m;
-    m.friction = matFriction(mat);
+    const MaterialDef& d = matById(mat);
+    m.friction = matFriction(mat); // clamped below
     m.drag = matDrag(mat);
-    // A little bounce is enough for voxel bodies; liquids and foliage absorb
-    // the impact instead of ringing.
-    if (matIsLiquid(mat)) m.restitution = 0.f;
-    else if (matIsPlant(mat)) m.restitution = 0.04f;
-    else m.restitution = 0.12f;
-    m.density = matIsLiquid(mat) ? 1.f : 2.0f;
+    m.restitution = fmaxf(0.f, d.restitution);
+    m.density = fmaxf(0.001f, d.density);
     return m;
 }
 

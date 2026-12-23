@@ -515,8 +515,13 @@ int entityPhysicalize(World& w, const BoxSel& sel, bool keepPhysical) {
     }
     b.comLocal = f3((float)(comx / count), (float)(comy / count),
                     (float)(comz / count));
-    // one small block of average stone weighs 1/8 of a large block
-    b.mass = (float)count / (float)SUB_CELLS;
+    // Density is a material property now. The built-in solids default to
+    // 2.0 and the old mass unit was one large block; dividing by
+    // SUB_CELLS * 2 keeps the historical stone mass exactly while letting
+    // materials.cfg make a block heavier/lighter.
+    float massSum = 0.f;
+    for (uint8_t m : b.cells) if (m) massSum += matDensity(m);
+    b.mass = fmaxf(1e-4f, massSum / ((float)SUB_CELLS * 2.f));
     b.invMass = 1.f / b.mass;
     // ox0..ox1 and friends are small cells, while mass and b.p* use large
     // blocks. Convert the extents before using them in the inertia tensor;
@@ -781,7 +786,8 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
                     // n points from the world into the body; the solver wants
                     // the normal from A toward B (body -> world).
                     c.n = -n;
-                    c.restitution = (-vnWorld > 1.2f) ? RESTITUTION : 0.f;
+                    c.restitution = (-vnWorld > 1.2f)
+                                      ? matRestitution(wmat) : 0.f;
                     c.friction = 0.5f * (matFriction(b.surfaceMat) +
                                          matFriction(wmat));
                     const float jn = phys::solveContact(c, phys::activeLedger());
@@ -943,7 +949,8 @@ void entitiesTick(World& w, const Player& /*p*/, float dt, float3 eye, float3 fw
                 c.a = &SA; c.b = &SB;
                 c.px = cxx; c.py = cyy; c.pz = czz;
                 c.n = n;                 // from A toward B
-                c.restitution = 0.1f;
+                c.restitution = 0.5f * (matRestitution(A.surfaceMat) +
+                                        matRestitution(B.surfaceMat));
                 c.friction = 0.5f * (matFriction(A.surfaceMat) +
                                      matFriction(B.surfaceMat));
                 const float jn = phys::solveContact(c, nullptr);
