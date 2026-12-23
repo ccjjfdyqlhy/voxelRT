@@ -318,10 +318,63 @@ Rules that keep it safe:
 
 ---
 
+## Terrain sculpting
+
+The terrain tools edit a small-block height field and compile it to the
+cheapest journal records the save format supports. Only changed cells are
+written, so a site can be polished repeatedly.
+
+- `get_surface` reads small-block surface heights and top materials for a
+  rectangle. `unit="small"` uses 1/8-block coordinates and heights; `unit="large"`
+  matches the legacy whole-block heightmap.
+- `get_section` reads a vertical material profile along one X or Z line.
+- `edit_terrain` opens a tile on large-block XZ bounds and applies structured
+  operations in small-block units.
+- `check_terrain` reports height range, slope histogram and isolated holes.
+- In `run_build_script`, `t = b.terrain(x0, z0, x1, z1)` returns the same tile
+  object. Call its methods and the script commits one journal transaction.
+  Don't mix `b.terrain` with direct voxel writes in the same script.
+
+Available operations:
+
+| operation | effect |
+|---|---|
+| `set_height` | set masked columns to one height |
+| `add_height` | add a signed height delta |
+| `flatten` | blend columns towards a flat height |
+| `smooth` | box-smooth the height field |
+| `erode` | thermal or slope erosion |
+| `terrace` | quantize heights to steps |
+| `noise` | add deterministic fbm detail |
+| `ramp` / `cliff` | linear height ramp, optional corridor |
+| `carve_river` | lower terrain along a polyline |
+| `carve_basin` | lower an elliptical basin |
+| `paint` | override top material by depth and slope |
+| `strata` | top-down material layer stack |
+| `preserve` | skip a small-coordinate box during compile |
+
+Masks can be `box`, `ellipse` (with optional `falloff`) or `polygon` in
+absolute small-block coordinates.
+
+The compiler emits `REC_LARGE` for uniform cells, `REC_MEDIUM` for aligned
+4x4x4 full groups and `REC_SMALL` only for leftovers. It diffs against the
+current save and journal state, chooses patch or rebuild for existing
+subdivided cells, and reports record counts and bytes on `dry_run`.
+
+```bash
+v2sl surface --x 0 --z 0 --size 16 --unit small --y-min 0 --y-max 64
+v2sl terrain --x0 0 --z0 0 --x1 3 --z1 3 --y-min 0 --y-max 64 \
+    --ops '[{"op":"flatten","height":24},{"op":"strata","layers":[["Grass",1],["Dirt",2],["Stone",null]]}]'
+v2sl check-terrain --x0 0 --z0 0 --x1 3 --z1 3 --y-min 0 --y-max 64
+```
+
 ## CLI reference
 
 ```
 v2sl scenes                       list the scenes
+v2sl surface --x --z --size N     read small-block surface heights
+v2sl terrain --x0 --z0 --x1 --z1 --ops JSON  apply terrain ops
+v2sl check-terrain --x0 --z0 --x1 --z1       inspect terrain slopes/holes
 v2sl scene-create NAME [--preset demo|random|void]
 v2sl scene-delete NAME
 v2sl scene-rename OLD NEW
@@ -426,7 +479,8 @@ Client configuration:
 
 Tools: `list_scenes`, `create_scene`, `delete_scene`, `rename_scene`,
 `set_scene_preset`, `list_materials`, `define_material`, `delete_material`,
-`scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `find_material`,
+`scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `get_surface`,
+`get_section`, `edit_terrain`, `check_terrain`, `find_material`,
 `set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
 `rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
 `select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
@@ -526,6 +580,7 @@ tools/v2sl/
   scene.py         the merged view, queries, edit path and scene presets
   edit.py          selections and bulk transformations
   builder.py       Scene-as-Code build SDK and sandboxed script runner
+  terrain.py       small-block height-field ops and batched cell compiler
   materials_cfg.py materials.cfg reader/writer (optical + physics keys)
   measure.py       the ruler, the alignment checker and heightmap
   render.py        camera control, the voxelshot driver and the PNG writer

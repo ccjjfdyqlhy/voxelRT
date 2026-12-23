@@ -31,7 +31,8 @@ running game required - except for `render`, which drives the
 The same core is exposed as an MCP server (`v2sl mcp`) with the tools
 `list_scenes`, `create_scene`, `delete_scene`, `rename_scene`,
 `set_scene_preset`, `list_materials`, `define_material`, `delete_material`,
-`scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `find_material`,
+`scene_info`, `get_voxel`, `get_region`, `get_heightmap`, `get_surface`,
+`get_section`, `edit_terrain`, `check_terrain`, `find_material`,
 `set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
 `rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
 `select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
