@@ -26,7 +26,8 @@ const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3,
                          REC_MEDIUM = 4,     // aligned 4x4x4 small-slot group
-                         REC_WATER_SOURCE = 5 }; // a water source for the fluid
+                         REC_WATER_SOURCE = 5, // a water source for the fluid
+                         REC_SUBDIV_CELL = 6 }; // whole 8x8x8 subdivided large cell
 
 const long JOURNAL_COMPACT_BYTES = 8L * 1024 * 1024;
 
@@ -348,6 +349,15 @@ size_t applyJournalRecord(World& w, uint8_t type, const uint8_t* p,
                         w.setSmallAbs(x + dx, y + dy, z + dz, m);
         else                        w.setSmallAbs(x, y, z, m);
         return 25;
+    }
+    if (type == REC_SUBDIV_CELL) {
+        if (!take(536)) return 0;
+        int64_t x, y, z;
+        std::memcpy(&x, p, 8);      p += 8;
+        std::memcpy(&y, p, 8);      p += 8;
+        std::memcpy(&z, p, 8);      p += 8;
+        w.setSubdivAbs(x, y, z, p);
+        return 536;
     }
     if (type == REC_SPH_ADD || type == REC_SPH_DEL) {
         if (!take(32)) return 0;
@@ -701,6 +711,12 @@ void save_journal_small(int64_t sx, int64_t sy, int64_t sz, uint8_t mat) {
     jput((uint8_t)REC_SMALL);
     jput(sx); jput(sy); jput(sz);
     jput(mat);
+}
+
+void save_journal_subdiv(int64_t x, int64_t y, int64_t z, const uint8_t* sub) {
+    jput((uint8_t)REC_SUBDIV_CELL);
+    jput(x); jput(y); jput(z);
+    if (sub) g_journal.insert(g_journal.end(), sub, sub + SUB_CELLS);
 }
 
 void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat) {

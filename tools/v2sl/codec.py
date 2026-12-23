@@ -373,7 +373,7 @@ class Record:
     __slots__ = ("type", "index", "offset",
                  "x", "y", "z", "mat",
                  "sx", "sy", "sz",
-                 "rx", "ry", "rz", "rr", "rmat", "flag")
+                 "rx", "ry", "rz", "rr", "rmat", "flag", "sub")
 
     def __init__(self, type_, index, offset):
         self.type = type_
@@ -386,6 +386,7 @@ class Record:
         self.rr = 0.0
         self.rmat = 0
         self.flag = 0
+        self.sub = b""
 
     def to_dict(self):
         kind = C.RECORD_NAMES.get(self.type, "unknown")
@@ -397,6 +398,10 @@ class Record:
             return {"index": self.index, "type": kind,
                     "x": self.x, "y": self.y, "z": self.z,
                     "add": bool(self.flag)}
+        if self.type == C.REC_SUBDIV_CELL:
+            return {"index": self.index, "type": kind,
+                    "x": self.x, "y": self.y, "z": self.z,
+                    "subdiv_cell": True}
         return {"index": self.index, "type": kind,
                 "x": self.x, "y": self.y, "z": self.z, "material": self.mat}
 
@@ -434,6 +439,9 @@ def parse_journal(data):
         elif rtype == C.REC_WATER_SOURCE:
             rec.x, rec.y, rec.z = struct.unpack_from("<qqq", data, body)
             rec.flag = data[body + 24]
+        elif rtype == C.REC_SUBDIV_CELL:
+            rec.x, rec.y, rec.z = struct.unpack_from("<qqq", data, body)
+            rec.sub = bytes(data[body + 24:body + 24 + C.SUB_CELLS])
         records.append(rec)
         pos += 1 + payload
         index += 1
@@ -441,10 +449,15 @@ def parse_journal(data):
 
 
 def encode_record(rtype, x=0, y=0, z=0, mat=0,
-                  rx=0.0, ry=0.0, rz=0.0, rr=0.0, rmat=0, flag=0):
+                  rx=0.0, ry=0.0, rz=0.0, rr=0.0, rmat=0, flag=0, sub=None):
     out = bytearray()
     out.append(rtype)
-    if rtype in (C.REC_LARGE, C.REC_SMALL, C.REC_MEDIUM):
+    if rtype == C.REC_SUBDIV_CELL:
+        if sub is None or len(sub) != C.SUB_CELLS:
+            raise ValueError("REC_SUBDIV_CELL needs a 512-byte subgrid")
+        out += struct.pack("<qqq", x, y, z)
+        out += bytes(sub)
+    elif rtype in (C.REC_LARGE, C.REC_SMALL, C.REC_MEDIUM):
         out += struct.pack("<qqqB", x, y, z, mat)
     elif rtype in (C.REC_SPH_ADD, C.REC_SPH_DEL):
         out += struct.pack("<ddd f i", rx, ry, rz, rr, rmat)

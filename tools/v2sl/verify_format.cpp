@@ -40,7 +40,8 @@ const uint8_t MAT_EMPTY  = 0;
 const uint8_t MAT_SUBDIV = 10;
 
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2,
-                         REC_SPH_DEL = 3, REC_MEDIUM = 4, REC_WATER_SOURCE = 5 };
+                         REC_SPH_DEL = 3, REC_MEDIUM = 4, REC_WATER_SOURCE = 5,
+                         REC_SUBDIV_CELL = 6 };
 
 inline int64_t floorDivS(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
@@ -101,6 +102,18 @@ struct Chunk {
         int ci = (lz * CHUNK + ly) * CHUNK + lx;
         if (cells[ci] == MAT_SUBDIV && subdiv[ci] >= 0) subdiv[ci] = -1;
         cells[ci] = m;
+    }
+    void setSubdivCell(int lx, int ly, int lz, const uint8_t* data) {
+        int ci = (lz * CHUNK + ly) * CHUNK + lx;
+        if (cells[ci] == MAT_SUBDIV && subdiv[ci] >= 0) subdiv[ci] = -1;
+        bool any = false;
+        for (int i = 0; i < SUB_CELLS; ++i)
+            if (data[i] != MAT_EMPTY) { any = true; break; }
+        if (!any) { cells[ci] = MAT_EMPTY; subdiv[ci] = -1; return; }
+        int slot = allocSlot();
+        cells[ci] = MAT_SUBDIV;
+        subdiv[ci] = slot;
+        std::memcpy(&sub[size_t(slot) * SUB_CELLS], data, SUB_CELLS);
     }
 };
 
@@ -187,6 +200,17 @@ void applyRecord(uint8_t type, const uint8_t* p) {
         }
         return;
     }
+    if (type == REC_SUBDIV_CELL) {
+        int64_t x, y, z;
+        std::memcpy(&x, p, 8); p += 8;
+        std::memcpy(&y, p, 8); p += 8;
+        std::memcpy(&z, p, 8); p += 8;
+        Key key(floorDivS(x, CHUNK), floorDivS(y, CHUNK), floorDivS(z, CHUNK));
+        Chunk& c = g_cache[key];
+        c.setSubdivCell(floorModS(x, CHUNK), floorModS(y, CHUNK),
+                        floorModS(z, CHUNK), p);
+        return;
+    }
     // spheres and water sources do not affect the voxel grid
 }
 
@@ -196,6 +220,8 @@ size_t payloadSize(uint8_t type) {
             return 25;
         case REC_SPH_ADD: case REC_SPH_DEL:
             return 32;
+        case REC_SUBDIV_CELL:
+            return 536;
         default:
             return 0;
     }

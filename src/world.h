@@ -71,6 +71,7 @@ struct Chunk {
     uint8_t smallAt(int slx, int sly, int slz) const; // chunk-local small (0..63)
     bool    setSmall(int slx, int sly, int slz, uint8_t m);
     bool    setLargeCell(int lx, int ly, int lz, uint8_t m);
+    bool    setSubdivCell(int lx, int ly, int lz, const uint8_t* sub);
 };
 
 // ------------------------------------------------------------------ keys
@@ -230,6 +231,7 @@ public:
     // ---- absolute edits (journal replay, demo construction)
     bool setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m);
     bool setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m);
+    bool setSubdivAbs(int64_t x, int64_t y, int64_t z, const uint8_t* sub);
     // While set, edits reach the window/GPU mirror but are NOT added to
     // touchedSets. Dynamic stamps (rigid bodies, fluid voxels) use this so a
     // periodic save cannot freeze transient geometry into the set snapshot.

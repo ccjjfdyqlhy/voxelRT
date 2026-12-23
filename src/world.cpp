@@ -96,6 +96,26 @@ bool Chunk::setLargeCell(int lx, int ly, int lz, uint8_t m) {
     return true;
 }
 
+bool Chunk::setSubdivCell(int lx, int ly, int lz, const uint8_t* data) {
+    int ci = (lz * CHUNK + ly) * CHUNK + lx;
+    if (cells[ci] == MAT_SUBDIV && subdiv[ci] >= 0) {
+        freeSlot(subdiv[ci]);
+        subdiv[ci] = -1;
+    }
+    bool any = false;
+    for (int i = 0; i < SUB_CELLS; ++i)
+        if (data[i] != MAT_EMPTY) { any = true; break; }
+    if (!any) {
+        cells[ci] = MAT_EMPTY;
+        return true;
+    }
+    int slot = allocSlot();
+    cells[ci] = MAT_SUBDIV;
+    subdiv[ci] = slot;
+    std::memcpy(&sub[(size_t)slot * SUB_CELLS], data, SUB_CELLS);
+    return true;
+}
+
 // ------------------------------------------------------------------ world
 // Terrain generation now lives in terrain.cpp (realistic terrain system).
 
@@ -478,6 +498,27 @@ bool World::setSmallAbs(int64_t sx, int64_t sy, int64_t sz, uint8_t m) {
         {markDirty(windowChunkIndex((int)wx, (int)wy, (int)wz));
          m_farRefreshOnSlide = true;}
     else m_farDirty = true; // a visible distant edit must update the proxy
+    return true;
+}
+
+bool World::setSubdivAbs(int64_t x, int64_t y, int64_t z, const uint8_t* sub) {
+    int64_t cx = floorDiv(x, CHUNK), cy = floorDiv(y, CHUNK),
+            cz = floorDiv(z, CHUNK);
+    Chunk* c = ensureChunk(cx, cy, cz);
+    c->setSubdivCell((int)floorMod(x, CHUNK), (int)floorMod(y, CHUNK),
+                     (int)floorMod(z, CHUNK), sub);
+    c->dirty = true;
+    if (!m_transientWrites) {
+        touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS), floorDiv(cy, SET_CHUNKS),
+                                  floorDiv(cz, SET_CHUNKS)});
+        recordEdit(x * SUB_SCALE, y * SUB_SCALE, z * SUB_SCALE, SUB_SCALE);
+    }
+    int64_t wx = cx - winCX, wy = cy - winCY, wz = cz - winCZ;
+    if (wx >= 0 && wx < winChunksX && wy >= 0 && wy < winChunksY &&
+        wz >= 0 && wz < winChunksZ && !windowDirty)
+        {markDirty(windowChunkIndex((int)wx, (int)wy, (int)wz));
+         m_farRefreshOnSlide = true;}
+    else m_farDirty = true;
     return true;
 }
 

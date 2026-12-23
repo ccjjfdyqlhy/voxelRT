@@ -206,7 +206,7 @@ class Scene:
         self._records = records
         self._journal_corrupt = corrupt
         for rec in records:
-            if rec.type in (C.REC_LARGE,):
+            if rec.type in (C.REC_LARGE, C.REC_SUBDIV_CELL):
                 key = chunk_of_large(rec.x, rec.y, rec.z)
             elif rec.type in (C.REC_SMALL, C.REC_MEDIUM):
                 key = chunk_of_small(rec.sx, rec.sy, rec.sz)
@@ -281,6 +281,19 @@ class Scene:
                 for dy in range(4):
                     for dx in range(4):
                         apply_small(view, rec.sx + dx, rec.sy + dy, rec.sz + dz, rec.mat)
+        elif rec.type == C.REC_SUBDIV_CELL:
+            lx = rec.x % C.CHUNK
+            ly = rec.y % C.CHUNK
+            lz = rec.z % C.CHUNK
+            ci = view.cell_index(lx, ly, lz)
+            if any(rec.sub):
+                view.cells[ci] = C.MAT_SUBDIV
+                view.subs[ci] = bytearray(rec.sub)
+                view.journal_subs.add(ci)
+            else:
+                view.cells[ci] = C.MAT_EMPTY
+                view.subs.pop(ci, None)
+            view.journal_cells.add(ci)
 
     # -- queries -------------------------------------------------------
     def voxel_large(self, x, y, z):
