@@ -333,6 +333,8 @@ class TerrainTile:
         self.paint_mat = [0] * (self.nx * self.nz)
         self.paint_depth = [0] * (self.nx * self.nz)
         self.preserve = []           # small-coordinate boxes (x0,y0,z0,x1,y1,z1)
+        self.override_by_cell = {}   # large cell -> {sub_index: material}
+        self.override = {}           # (sx,sy,sz) -> material (for 3D ops)
         self.default_mat = C.MAT_STONE
         self.base_y = base_y
         self._read_surface(ignore)
@@ -403,6 +405,7 @@ class TerrainTile:
             "height_mean": (total / filled) if filled else None,
             "base_y": self.base_y,
             "y_range": [self.y_min_small, self.y_max_small],
+            "override_voxels": len(self.override),
             "material_counts": {
                 C.mat_name(m): c for m, c in
                 sorted(self._material_counts().items())
@@ -729,6 +732,118 @@ class TerrainTile:
         return {"op": "strata",
                 "layers": [[C.mat_name(m), t] for m, t in self.layers]}
 
+    def _set_override(self, sx, sy, sz, mat):
+        cell = (floor_div(sx, _AB), floor_div(sy, _AB), floor_div(sz, _AB))
+        idx = ((sz & 7) * _AB + (sy & 7)) * _AB + (sx & 7)
+        self.override[(sx, sy, sz)] = mat
+        self.override_by_cell.setdefault(cell, {})[idx] = mat
+
+    def _clip_small(self, x0, x1, z0, z1):
+        lo_x = self.x0 * _AB
+        hi_x = (self.x1 + 1) * _AB - 1
+        lo_z = self.z0 * _AB
+        hi_z = (self.z1 + 1) * _AB - 1
+        return max(x0, lo_x), min(x1, hi_x), max(z0, lo_z), min(z1, hi_z)
+
+    def volume_sphere(self, x, y, z, radius, material=None, mode="carve"):
+        """Carve or fill a sphere in small-block volume coordinates."""
+        r = float(radius)
+        if r <= 0:
+            raise ValueError("sphere radius must be positive")
+        if mode == "carve" and material in (None, "", "Empty", "empty"):
+            mat = C.MAT_EMPTY
+        else:
+            mat = _mat(material if material not in (None, "") else "Stone")
+        cx, cy, cz = float(x), float(y), float(z)
+        x0, x1, z0, z1 = self._clip_small(
+            int(math.floor(cx - r)), int(math.ceil(cx + r)),
+            int(math.floor(cz - r)), int(math.ceil(cz + r)))
+        ylo = max(self.y_min_small, int(math.floor(cy - r)))
+        yhi = min(self.y_max_small, int(math.ceil(cy + r)))
+        changed = 0
+        r2 = r * r + 1e-9
+        for az in range(z0, z1 + 1):
+            dz = az - cz
+            for ay in range(ylo, yhi + 1):
+                dy = ay - cy
+                for ax in range(x0, x1 + 1):
+                    dx = ax - cx
+                    if dx * dx + dy * dy + dz * dz <= r2:
+                        self._set_override(ax, ay, az, mat)
+                        changed += 1
+        return {"op": "volume_sphere", "mode": mode,
+                "material": C.mat_name(mat), "voxels": changed}
+
+    def carve_sphere(self, x, y, z, radius, material=None):
+        return self.volume_sphere(x, y, z, radius, material, mode="carve")
+
+    def add_sphere_volume(self, x, y, z, radius, material="Stone"):
+        return self.volume_sphere(x, y, z, radius, material, mode="add")
+
+    def carve_tunnel(self, x0, y0, z0, x1, y1, z1, radius=3.0,
+                     material=None):
+        """Carve/fill a capsule between two small-block points."""
+        r = float(radius)
+        if r <= 0:
+            raise ValueError("tunnel radius must be positive")
+        if material in (None, "", "Empty", "empty"):
+            mat = C.MAT_EMPTY
+        else:
+            mat = _mat(material)
+        x0, y0, z0 = float(x0), float(y0), float(z0)
+        x1, y1, z1 = float(x1), float(y1), float(z1)
+        bx0, bx1, bz0, bz1 = self._clip_small(
+            int(math.floor(min(x0, x1) - r)), int(math.ceil(max(x0, x1) + r)),
+            int(math.floor(min(z0, z1) - r)), int(math.ceil(max(z0, z1) + r)))
+        by0 = max(self.y_min_small, int(math.floor(min(y0, y1) - r)))
+        by1 = min(self.y_max_small, int(math.ceil(max(y0, y1) + r)))
+        dx, dy, dz = x1 - x0, y1 - y0, z1 - z0
+        denom = dx * dx + dy * dy + dz * dz
+        r2 = r * r + 1e-9
+        changed = 0
+        for az in range(bz0, bz1 + 1):
+            for ay in range(by0, by1 + 1):
+                for ax in range(bx0, bx1 + 1):
+                    if denom <= 1e-9:
+                        t = 0.0
+                    else:
+                        t = ((ax - x0) * dx + (ay - y0) * dy +
+                             (az - z0) * dz) / denom
+                        t = max(0.0, min(1.0, t))
+                    qx, qy, qz = x0 + dx * t, y0 + dy * t, z0 + dz * t
+                    ex, ey, ez = ax - qx, ay - qy, az - qz
+                    if ex * ex + ey * ey + ez * ez <= r2:
+                        self._set_override(ax, ay, az, mat)
+                        changed += 1
+        return {"op": "carve_tunnel", "radius": r,
+                "material": C.mat_name(mat), "voxels": changed}
+
+    def height_diff(self):
+        """Return per-column height deltas (z_desc rows) and a summary."""
+        rows = []
+        changed = 0
+        dmin = None
+        dmax = None
+        for iz in range(self.nz - 1, -1, -1):
+            row = []
+            for ix in range(self.nx):
+                i = iz * self.nx + ix
+                old = self.orig_height[i]
+                new = _round_height(self.height[i])
+                oy = 0 if old is None else int(round(old))
+                ny = 0 if new is None else new
+                d = ny - oy
+                if d:
+                    changed += 1
+                    dmin = d if dmin is None else min(dmin, d)
+                    dmax = d if dmax is None else max(dmax, d)
+                row.append(d)
+            rows.append({"z": self.small_z(iz), "delta": row})
+        return {"row_order": "z_desc", "col_order": "x_asc",
+                "changed_columns": changed,
+                "delta_min": dmin, "delta_max": dmax,
+                "rows": rows}
+
     def preserve(self, box):
         """Keep a small-coordinate box untouched during compile."""
         if len(box) != 6:
@@ -800,6 +915,22 @@ class TerrainTile:
                                     spec.get("rz", spec.get("rx")),
                                     spec.get("depth", 3.0),
                                     spec.get("falloff", 0.6), spec.get("mask"))
+        if op == "carve_sphere":
+            return self.carve_sphere(spec["x"], spec["y"], spec["z"],
+                                     spec["radius"], spec.get("material"))
+        if op in ("add_sphere_volume", "fill_sphere"):
+            return self.add_sphere_volume(spec["x"], spec["y"], spec["z"],
+                                          spec["radius"],
+                                          spec.get("material", "Stone"))
+        if op == "volume_sphere":
+            return self.volume_sphere(spec["x"], spec["y"], spec["z"],
+                                      spec["radius"], spec.get("material"),
+                                      spec.get("mode", "carve"))
+        if op == "carve_tunnel":
+            return self.carve_tunnel(spec["x0"], spec["y0"], spec["z0"],
+                                     spec["x1"], spec["y1"], spec["z1"],
+                                     spec.get("radius", 3.0),
+                                     spec.get("material"))
         if op == "paint":
             return self.paint(spec.get("material"), spec.get("depth", 1),
                               spec.get("where"), spec.get("mask"))
@@ -959,13 +1090,16 @@ def _encode_subgrid_patch(cell, old_sub, new_sub):
     return records, medium_count, small_count
 
 
-def encode_cell_transition(cell, old_kind, old_data, target_kind, target_data):
+def encode_cell_transition(cell, old_kind, old_data, target_kind, target_data,
+                           use_subdiv_record=True):
     """Return (records, counts_dict) turning one large cell into the target.
 
     old_kind/target_kind are 'uniform' (data is a material id) or 'sub'
-    (data is bytes of length 512).
+    (data is bytes of length 512).  When Native REC_SUBDIV_CELL support is on,
+    the compiler picks the cheapest byte encoding among the legacy patches
+    and one whole-cell subdivision record.
     """
-    counts = {"large": 0, "medium": 0, "small": 0}
+    counts = {"large": 0, "medium": 0, "small": 0, "subdiv": 0}
     records = []
     if target_kind == "uniform":
         if old_kind == "uniform" and old_data == target_data:
@@ -976,32 +1110,41 @@ def encode_cell_transition(cell, old_kind, old_data, target_kind, target_data):
         return records, counts
 
     # target is a subdivided cell
+    candidates = []
+    # legacy encoding
     if old_kind == "uniform":
+        legacy = []
+        lc = {"large": 0, "medium": 0, "small": 0, "subdiv": 0}
         if old_data != C.MAT_EMPTY:
-            records.append(codec.encode_record(C.REC_LARGE, x=cell[0],
-                                               y=cell[1], z=cell[2],
-                                               mat=C.MAT_EMPTY))
-            counts["large"] += 1
+            legacy.append(codec.encode_record(C.REC_LARGE, x=cell[0],
+                                              y=cell[1], z=cell[2],
+                                              mat=C.MAT_EMPTY))
+            lc["large"] += 1
         recs, med, small = _encode_subgrid_from_zero(cell, target_data)
-        records.extend(recs)
-        counts["medium"] += med
-        counts["small"] += small
-        return records, counts
-
-    # old is subdiv: choose patch vs rebuild
-    patch_recs, pmed, psmall = _encode_subgrid_patch(cell, old_data, target_data)
-    rebuild = [codec.encode_record(C.REC_LARGE, x=cell[0], y=cell[1],
-                                   z=cell[2], mat=C.MAT_EMPTY)]
-    rrecs, rmed, rsmall = _encode_subgrid_from_zero(cell, target_data)
-    rebuild.extend(rrecs)
-    if len(rebuild) < len(patch_recs):
-        counts["large"] += 1
-        counts["medium"] += rmed
-        counts["small"] += rsmall
-        return rebuild, counts
-    counts["medium"] += pmed
-    counts["small"] += psmall
-    return patch_recs, counts
+        legacy.extend(recs)
+        lc["medium"] += med
+        lc["small"] += small
+        candidates.append((sum(len(r) for r in legacy), legacy, lc))
+    else:
+        patch_recs, pmed, psmall = _encode_subgrid_patch(cell, old_data, target_data)
+        pc = {"large": 0, "medium": pmed, "small": psmall, "subdiv": 0}
+        candidates.append((sum(len(r) for r in patch_recs), patch_recs, pc))
+        rebuild = [codec.encode_record(C.REC_LARGE, x=cell[0], y=cell[1],
+                                       z=cell[2], mat=C.MAT_EMPTY)]
+        rrecs, rmed, rsmall = _encode_subgrid_from_zero(cell, target_data)
+        rebuild.extend(rrecs)
+        rc = {"large": 1, "medium": rmed, "small": rsmall, "subdiv": 0}
+        candidates.append((sum(len(r) for r in rebuild), rebuild, rc))
+    if use_subdiv_record:
+        native = [codec.encode_record(C.REC_SUBDIV_CELL, x=cell[0], y=cell[1],
+                                      z=cell[2], sub=target_data)]
+        nc = {"large": 0, "medium": 0, "small": 0, "subdiv": 1}
+        candidates.append((len(native[0]), native, nc))
+    candidates.sort(key=lambda item: item[0])
+    _bytes, best, bc = candidates[0]
+    for k in counts:
+        counts[k] += bc[k]
+    return best, counts
 
 
 def _in_preserve(tile, cell):
@@ -1027,9 +1170,9 @@ def _layer_material(tile, depth):
     return tile.layers[-1][0]
 
 
-def compile_tile(scene, tile, optimize=True):
+def compile_tile(scene, tile, optimize=True, use_subdiv_record=True):
     """Compile a TerrainTile to journal records and a report."""
-    counts = {"large": 0, "medium": 0, "small": 0}
+    counts = {"large": 0, "medium": 0, "small": 0, "subdiv": 0}
     records = []
     changed_cells = set()
     preserved_cells = 0
@@ -1087,6 +1230,11 @@ def compile_tile(scene, tile, optimize=True):
             for ly in range(min(top_cell, bottom_cell), max(top_cell, bottom_cell) + 1):
                 cells.add((lx, ly, lz))
 
+    for cell in tile.override_by_cell:
+        if cell[0] >= tile.x0 and cell[0] <= tile.x1 and \
+                cell[2] >= tile.z0 and cell[2] <= tile.z1:
+            cells.add(cell)
+
     old_cache = {}
     for cell in sorted(cells):
         if _in_preserve(tile, cell):
@@ -1138,6 +1286,8 @@ def compile_tile(scene, tile, optimize=True):
                         else:
                             m = tile.default_mat
                     sub[((oz * _AB + oy) * _AB + ox)] = m
+        for oidx, omat in tile.override_by_cell.get(cell, {}).items():
+            sub[oidx] = omat
         # Detect uniform target.
         first = sub[0]
         uniform = all(b == first for b in sub)
@@ -1149,7 +1299,8 @@ def compile_tile(scene, tile, optimize=True):
             if old_kind == target_kind and old_data == target_data:
                 continue
         recs, cc = encode_cell_transition(cell, old_kind, old_data,
-                                          target_kind, target_data)
+                                          target_kind, target_data,
+                                          use_subdiv_record=use_subdiv_record)
         if recs:
             records.extend(recs)
             changed_cells.add(cell)
@@ -1160,6 +1311,7 @@ def compile_tile(scene, tile, optimize=True):
         "large_records": counts["large"],
         "medium_records": counts["medium"],
         "small_records": counts["small"],
+        "subdiv_records": counts["subdiv"],
         "records": len(records),
         "record_bytes": sum(len(r) for r in records),
         "changed_cells": len(changed_cells),
@@ -1230,9 +1382,10 @@ def terrain_check(scene, x0, z0, x1, z1, y_min=None, y_max=None):
     }
 
 
-def apply_tile(scene, tile, dry_run=False):
+def apply_tile(scene, tile, dry_run=False, use_subdiv_record=True):
     """Compile and append a tile's changes in one journal transaction."""
-    records, report = compile_tile(scene, tile)
+    records, report = compile_tile(scene, tile,
+                                   use_subdiv_record=use_subdiv_record)
     result = {"scene": scene.name, "dry_run": bool(dry_run),
               "stats": report}
     if dry_run:

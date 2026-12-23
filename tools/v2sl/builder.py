@@ -63,8 +63,9 @@ class Builder:
     until :func:`run_script` commits the plan in one journal append.
     """
 
-    def __init__(self, scene, max_edits=200000):
+    def __init__(self, scene, max_edits=200000, use_subdiv_record=True):
         self._scene = scene
+        self._use_subdiv_record = bool(use_subdiv_record)
         self._max_edits = int(max_edits)
         self._spent = 0
         self._large = {}          # (x, y, z) -> material id
@@ -383,15 +384,16 @@ class Builder:
                     "cannot mix b.terrain() with direct voxel writes in one "
                     "script; run them as separate scripts")
             records = []
-            counts = {"large": 0, "medium": 0, "small": 0}
+            counts = {"large": 0, "medium": 0, "small": 0, "subdiv": 0}
             changed_cells = 0
             total_bytes = 0
             warnings = []
             bounds = None
             columns = []
             for tile in self._tiles:
-                recs, rep = terrain_mod.compile_tile(self._scene, tile,
-                                                     optimize=optimize)
+                recs, rep = terrain_mod.compile_tile(
+                    self._scene, tile, optimize=optimize,
+                    use_subdiv_record=self._use_subdiv_record)
                 records.extend(recs)
                 for k in counts:
                     counts[k] += rep["%s_records" % k]
@@ -415,6 +417,7 @@ class Builder:
                 "large_records": counts["large"],
                 "medium_records": counts["medium"],
                 "small_records": counts["small"],
+                "subdiv_records": counts["subdiv"],
                 "sphere_records": 0,
                 "water_records": 0,
                 "records": len(records),
@@ -434,6 +437,7 @@ class Builder:
         large_edits = 0
         small_edits = 0
         medium_edits = 0
+        subdiv_edits = 0
         skipped_noop = 0
         skipped_small_noop = 0
         bounds = None
@@ -528,12 +532,14 @@ class Builder:
             else:
                 target_kind, target_data = "sub", bytes(base)
             recs, cc = terrain_mod.encode_cell_transition(
-                cell, old_kind, old_data, target_kind, target_data)
+                cell, old_kind, old_data, target_kind, target_data,
+                use_subdiv_record=self._use_subdiv_record)
             if recs:
                 records.extend(recs)
                 large_edits += cc["large"]
                 medium_edits += cc["medium"]
                 small_edits += cc["small"]
+                subdiv_edits += cc["subdiv"]
                 changed_cells.add(cell)
             if old_mat == C.MAT_EMPTY:
                 unsaved = self._scene.voxel_large(*cell).get("source") == "unsaved"
@@ -561,6 +567,7 @@ class Builder:
             "large_records": large_edits,
             "medium_records": medium_edits,
             "small_records": small_edits,
+            "subdiv_records": subdiv_edits,
             "sphere_records": len(self._sphere_ops),
             "water_records": len(self._water_ops),
             "records": len(records),
@@ -709,7 +716,8 @@ def _format_exc(exc):
 
 
 def run_script(scene, code, timeout=10.0, max_voxels=200000,
-               optimize=True, validate=True, dry_run=False):
+               optimize=True, validate=True, dry_run=False,
+               native_subdiv=True):
     """Execute a build script in a restricted environment and commit its plan.
 
     Returns the build report.  Any syntax, sandbox, runtime or timeout error
@@ -725,7 +733,8 @@ def run_script(scene, code, timeout=10.0, max_voxels=200000,
                          % (exc.msg, exc.lineno))
     _validate_ast(tree)
 
-    builder = Builder(scene, max_edits=max_voxels)
+    builder = Builder(scene, max_edits=max_voxels,
+                      use_subdiv_record=native_subdiv)
     output_lines = []
 
     def captured_print(*args, sep=" ", end="\n"):
