@@ -3194,6 +3194,286 @@ __device__ inline float3 eclipseRainbow(const SkyParams& s, float3 rd,
     return col * (distFade * sunVis * cloudFade * amount);
 }
 
+// ---------------- Revelation atmospheric / volumetric entities
+__device__ inline bool volRaySphere(float3 ro, float3 rd, float3 c, float r,
+                                    float& t0, float& t1) {
+    float3 oc = ro - c;
+    float b = dot3(oc, rd);
+    float cc = dot3(oc, oc) - r * r;
+    float disc = b * b - cc;
+    if (disc < 0.f) return false;
+    float sd = sqrtf(disc);
+    t0 = -b - sd;
+    t1 = -b + sd;
+    return t1 > 0.f;
+}
+
+__device__ inline void volIntegrateOne(const VolEntityGPU& e, float3 off,
+                                       const SkyParams& sky, float3 ro, float3 rd,
+                                       float maxDist, float3& outScatter, float& outTrans) {
+    outScatter = f3(0.f, 0.f, 0.f);
+    outTrans = 1.f;
+    float3 center = f3(e.x + off.x, e.y + off.y, e.z + off.z);
+    int kind = (int)e.kind;
+    float3 color = f3(e.colorR, e.colorG, e.colorB) * e.intensity;
+    float3 lightDir = (sky.sunDir.y > -0.02f) ? sky.sunDir : sky.moonDir;
+    float3 lightCol = (sky.sunDir.y > -0.02f) ? sky.sunCol * sky.sunI
+                                              : sky.moonCol * sky.moonI;
+    float3 ambient = sky.ambientSky * (0.85f + 0.25f * sky.daylight);
+
+    if (kind == VOLK_LIGHT) {
+        float3 rawDir = f3(e.dirX, e.dirY, e.dirZ);
+        float3 dir = len3(rawDir) > 1e-4f ? norm3(rawDir) : f3(0.f, 1.f, 0.f);
+        float halfLen = fmaxf(e.height, 1.f) * 0.5f;
+        float boundR = sqrtf(halfLen * halfLen + e.radius * e.radius) + 0.25f;
+        float t0, t1;
+        if (!volRaySphere(ro, rd, center, boundR, t0, t1)) return;
+        float tA = fmaxf(t0, 0.f);
+        float tB = fminf(t1, maxDist);
+        if (tB <= tA) return;
+        const int steps = 12;
+        float dt = (tB - tA) / (float)steps;
+        float T = 1.f;
+        float LdotV = dot3(rd, dir);
+        float phase = 0.65f + 0.6f * powf(fmaxf(LdotV, 0.f), 4.f);
+        for (int i = 0; i < steps; ++i) {
+            float t = tA + ((float)i + 0.5f) * dt;
+            float3 p = ro + rd * t;
+            float3 rel = p - center;
+            float along = dot3(rel, dir);
+            float u = (along + halfLen) / fmaxf(2.f * halfLen, 1e-3f);
+            if (u < 0.f || u > 1.f) continue;
+            float rAt = fmaxf(e.radius * (0.30f + 0.70f * u), 0.10f);
+            float3 radial = rel - dir * along;
+            float r = len3(radial);
+            // Crisp cone boundary with a bright core, angular light
+            // filaments and a faint outer halo (reads as a god-ray shaft).
+            float coneEdge = rAt * 0.86f;
+            float cone = smoothstepf(rAt, coneEdge, r);
+            float core = expf(-(r * r) / fmaxf(rAt * rAt * 0.16f, 1e-4f));
+            float halo = 0.10f * expf(-(r * r) / fmaxf(rAt * rAt * 2.0f, 1e-4f));
+            float radialF = (cone * (0.20f + 0.80f * core) + halo) *
+                            (1.f - smoothstepf(rAt * 1.15f, rAt * 1.65f, r));
+            float axialF = smoothstepf(0.f, 0.08f, u) * (1.f - smoothstepf(0.88f, 1.f, u));
+            float3 up = fabsf(dir.y) < 0.95f ? f3(0.f, 1.f, 0.f) : f3(1.f, 0.f, 0.f);
+            float3 bt = norm3(cross3(dir, up));
+            float3 bn = cross3(dir, bt);
+            float ang = atan2f(dot3(radial, bn), dot3(radial, bt));
+            float filaments = 0.58f + 0.42f * (0.5f + 0.5f *
+                              sinf(ang * 5.f + e.seed * 1.3f + u * 1.5f)) *
+                              (0.65f + 0.35f * sinf(ang * 9.f - e.seed * 0.7f));
+            float3 np = rel * (0.20f * fmaxf(e.noiseScale, 0.05f)) +
+                        f3(e.seed * 1.7f, e.seed * 0.7f, e.seed * 2.3f);
+            float streak = 0.68f + 0.32f * vnoise3(f3(np.x, np.y * 0.30f, np.z));
+            float dens = radialF * axialF * filaments * streak *
+                         fmaxf(e.density, 0.f) * 0.50f;
+            if (dens <= 1e-5f) continue;
+            float3 lighting = color * (0.80f + 0.20f * phase) * (1.00f - 0.15f * u);
+            float sigma = dens * fmaxf(dt, 0.05f) * 0.34f;
+            float stepT = expf(-sigma);
+            outScatter += T * lighting * (1.f - stepT);
+            T *= stepT;
+            if (T < 0.04f) break;
+        }
+        outTrans = T;
+        return;
+    }
+
+    float hl = fmaxf(e.height, 1.f);
+    float rad = fmaxf(e.radius, 1.f);
+    float boundR = fmaxf(rad, hl * 0.5f) + 0.5f;
+    float t0, t1;
+    if (!volRaySphere(ro, rd, center, boundR, t0, t1)) return;
+    float tA = fmaxf(t0, 0.f);
+    float tB = fminf(t1, maxDist);
+    float y0 = center.y - hl * 0.5f, y1 = center.y + hl * 0.5f;
+    if (fabsf(rd.y) < 1e-5f) {
+        if (ro.y < y0 || ro.y > y1) return;
+    } else {
+        float ta = (y0 - ro.y) / rd.y, tb = (y1 - ro.y) / rd.y;
+        if (ta > tb) { float tmp = ta; ta = tb; tb = tmp; }
+        tA = fmaxf(tA, ta);
+        tB = fminf(tB, tb);
+    }
+    if (tB <= tA) return;
+
+    int steps = (kind == VOLK_CLOUD) ? 28 : 14;
+    float dt = (tB - tA) / (float)steps;
+    float SdotV = dot3(rd, lightDir);
+    float phase = skyMiePhase(SdotV, fmaxf(e.anisotropy, -0.9f));
+    float T = 1.f;
+    for (int i = 0; i < steps; ++i) {
+        float t = tA + ((float)i + 0.5f) * dt;
+        float3 p = ro + rd * t;
+        float3 rel = p - center;
+        float hf = clampf((p.y - y0) / hl, 0.f, 1.f);
+        float rnorm = sqrtf(rel.x * rel.x + rel.z * rel.z) / rad;
+        if (rnorm >= 1.f) continue;
+        float radialF = clampf(1.f - rnorm * rnorm, 0.f, 1.f);
+
+        if (kind == VOLK_CLOUD) {
+            int subtype = (int)e.subtype;
+            float cover = clampf(e.coverage, 0.f, 1.f);
+            float fscale = fmaxf(e.noiseScale, 0.05f);
+            float freq = (subtype == VC_CIRRUS) ? 0.19f : 0.145f;
+            float3 seedOff = f3(e.seed * 1.31f, e.seed * 0.73f, e.seed * 2.17f);
+            // Local density field used both for marching and for the light
+            // shadow taps inside the cloud (self-shadowing gives it form).
+            auto cloudDensityAt = [&](float3 q, float* outBase, float* outDetail) -> float {
+                float rn = sqrtf(q.x * q.x + q.z * q.z) / rad;
+                if (rn >= 1.f) return 0.f;
+                float qh = clampf((q.y + hl * 0.5f) / hl, 0.f, 1.f);
+                float3 np = q * (freq * fscale) + seedOff;
+                float b = vnoise3(np);
+                float m = vnoise3(np * 2.05f + f3(4.7f, 1.9f, 8.3f));
+                float d = vnoise3(np * 4.3f + f3(9.1f, 3.7f, 5.5f));
+                float f = vnoise3(np * 8.0f + f3(2.3f, 6.1f, 1.7f));
+                if (outBase) *outBase = b;
+                if (outDetail) *outDetail = d;
+                float radialCut = smoothstepf(1.f, 0.90f, rn);
+                if (subtype == VC_CIRRUS) {
+                    float streak = 0.5f + 0.5f * sinf((q.x * 0.8f + q.z * 0.55f) *
+                                                      (1.4f * fmaxf(fscale, 0.2f)) + b * 3.4f);
+                    float wispy = b * 0.52f + m * 0.28f + d * 0.14f + f * 0.06f;
+                    float th = 0.98f - cover * 0.84f;
+                    float shape = smoothstepf(th, th + 0.040f, wispy);
+                    float prof = smoothstepf(0.f, 0.25f, qh) * (1.f - smoothstepf(0.72f, 1.f, qh));
+                    return shape * (0.25f + 0.75f * streak) * prof * radialCut *
+                           fmaxf(e.density, 0.f) * 0.95f;
+                }
+                // Cumulus/storm: billowy field + crisp threshold + detail
+                // erosion, so the silhouette reads as a puffy volume.
+                float field = b * 0.60f + m * 0.25f + d * 0.11f + f * 0.04f;
+                float th = 0.80f - cover * 0.36f;
+                float mask = smoothstepf(th, th + 0.032f, field);
+                float erode = d * 0.55f + f * 0.45f;
+                mask *= 0.56f + 0.44f * smoothstepf(0.20f, 0.66f, erode);
+                float top = (subtype == VC_STORM)
+                    ? smoothstepf(0.f, 0.05f, qh) * (1.f - smoothstepf(0.72f, 1.0f, qh))
+                    : smoothstepf(0.02f, 0.15f, qh) * (1.f - smoothstepf(0.70f, 0.97f, qh));
+                return mask * top * radialCut * fmaxf(e.density, 0.f) * 1.15f;
+            };
+            float dens = cloudDensityAt(rel, nullptr, nullptr);
+            float baseN = 0.f, detailN = 0.f;
+            cloudDensityAt(rel, &baseN, &detailN);
+            float3 lighting = f3(0.f, 0.f, 0.f);
+            if (subtype == VC_CIRRUS) {
+                float3 cloudTint = color * f3(1.0f, 0.98f, 0.96f);
+                lighting = cloudTint * (lightCol * (0.30f + 0.40f * phase) + ambient * 1.15f);
+                if (dens > 1e-5f) {
+                    float sigma = dens * fmaxf(dt, 0.05f) * 0.11f;
+                    float stepT = expf(-sigma);
+                    outScatter += T * lighting * (1.f - stepT);
+                    T *= stepT;
+                }
+            } else {
+                // 3 light taps through the cloud volume: self-shadowing.
+                float od = 0.f;
+                float stepL = rad * 0.26f;
+                float3 lp = rel;
+                for (int k = 0; k < 3; ++k) {
+                    lp += lightDir * stepL;
+                    od += cloudDensityAt(lp, nullptr, nullptr) * stepL;
+                    stepL *= 1.65f;
+                }
+                float sunVis = expf(-od * 1.65f);
+                float ms = expf(-od * 0.45f) * 0.30f;
+
+                // Ellipsoid normal + noise relief, lit by the real sun.
+                float epsN = 0.24f;
+                float nx = vnoise3(f3(rel.x, rel.y, rel.z) * (freq * fscale) + seedOff + f3(epsN, 0.f, 0.f)) - baseN;
+                float ny = vnoise3(f3(rel.x, rel.y, rel.z) * (freq * fscale) + seedOff + f3(0.f, epsN, 0.f)) - baseN;
+                float nz = vnoise3(f3(rel.x, rel.y, rel.z) * (freq * fscale) + seedOff + f3(0.f, 0.f, epsN)) - baseN;
+                float ry = rel.y / fmaxf(hl * 0.5f, 1e-3f);
+                float3 nrm = norm3(f3(rel.x / fmaxf(rad, 1e-3f), ry * 1.15f,
+                                      rel.z / fmaxf(rad, 1e-3f)) +
+                                   f3(nx, ny, nz) * 2.2f);
+                if (len3(nrm) < 1e-4f) nrm = f3(0.f, 1.f, 0.f);
+                float ndl = clampf(dot3(nrm, lightDir) * 0.68f + 0.32f, 0.f, 1.f);
+                float3 cloudTint = color;
+                if (subtype == VC_STORM) cloudTint = cloudTint * f3(0.82f, 0.87f, 0.97f);
+                float shadow = subtype == VC_STORM ? 0.82f : 1.f;
+                float lit = 0.42f + 0.58f * phase;
+                lighting = cloudTint * (
+                    lightCol * ((sunVis * ndl + ms) * lit * 1.85f * shadow) +
+                    ambient * ((0.50f + 0.35f * ndl) * 1.00f) * f3(0.82f, 0.91f, 1.0f));
+                lighting *= 0.78f + 0.22f * detailN;
+                if (dens > 1e-5f) {
+                    float sigma = dens * fmaxf(dt, 0.05f) * 0.23f;
+                    float stepT = expf(-sigma);
+                    outScatter += T * lighting * (1.f - stepT);
+                    T *= stepT;
+                }
+            }
+            if (T < 0.04f) break;
+            continue;
+        }
+
+        if (kind == VOLK_FOG) {
+            float3 np = rel * (0.085f * fmaxf(e.noiseScale, 0.05f)) +
+                        f3(sky.windTime * 0.012f, 0.f, sky.windTime * 0.006f) +
+                        f3(e.seed * 0.9f, e.seed * 0.3f, e.seed * 1.7f);
+            float n1 = vnoise3(np);
+            float n2 = vnoise3(np * 2.7f + f3(3.1f, 7.7f, 1.3f));
+            float n = 0.55f * n1 + 0.30f * clampf(n2 * 1.45f - 0.25f, 0.f, 1.f) + 0.15f;
+            float bank = smoothstepf(0.04f, 0.28f, hf) * (1.f - smoothstepf(0.50f, 0.90f, hf));
+            float wisp = smoothstepf(0.38f, 0.62f, n);
+            float dens = radialF * radialF * bank * (0.10f + 0.90f * wisp) *
+                         fmaxf(e.density, 0.f) * 0.95f;
+            if (dens > 1e-5f) {
+                float lit = 0.30f + 0.70f * phase;
+                float form = 0.72f + 0.28f * n1;
+                float3 lighting = color * form *
+                    (lightCol * (lit * 0.55f) + ambient * 1.20f);
+                float sigma = dens * fmaxf(dt, 0.05f) * 0.42f;
+                float stepT = expf(-sigma);
+                outScatter += T * lighting * (1.f - stepT);
+                T *= stepT;
+            }
+            if (T < 0.04f) break;
+            continue;
+        }
+
+        // VOLK_ATMOSPHERE
+        float3 np = rel * (0.055f * fmaxf(e.noiseScale, 0.05f)) +
+                    f3(e.seed * 0.7f, 0.f, e.seed * 1.3f);
+        float n = 0.65f + 0.35f * vnoise3(np);
+        float bank = smoothstepf(0.04f, 0.30f, hf) * (1.f - smoothstepf(0.65f, 1.f, hf));
+        float radial = smoothstepf(1.f, 0.25f, rnorm);
+        float dens = radial * bank * n * fmaxf(e.density, 0.f) * 0.18f;
+        if (dens > 1e-5f) {
+            float rayleigh = 0.05f * (1.f + SdotV * SdotV) * 3.2f;
+            float mie = phase;
+            float3 lighting = color * f3(0.54f, 0.70f, 1.0f) *
+                              (lightCol * (rayleigh + mie * 0.5f) + ambient * 0.65f);
+            float sigma = dens * fmaxf(dt, 0.05f) * 0.12f;
+            float stepT = expf(-sigma);
+            outScatter += T * lighting * (1.f - stepT);
+            T *= stepT;
+        }
+        if (T < 0.04f) break;
+    }
+    outTrans = T;
+}
+
+__device__ inline void integrateVolEntities(const WorldGPU& w, const SkyParams& sky,
+                                            const Ray& ray, float maxDist,
+                                            float3& scatter, float& transmittance) {
+    scatter = f3(0.f, 0.f, 0.f);
+    transmittance = 1.f;
+    if (!w.volEntities || w.numVolEntities <= 0) return;
+    float T = 1.f;
+    for (int i = 0; i < w.numVolEntities; ++i) {
+        if (T < 0.02f) break;
+        float3 es; float et;
+        volIntegrateOne(w.volEntities[i], w.volOffset, sky, ray.o, ray.d,
+                        maxDist, es, et);
+        scatter += T * es;
+        T *= et;
+    }
+    transmittance = T;
+}
+
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const SkyParams& sky, const RenderOpts& opts,
                             const WaterParams& wp,
@@ -3296,6 +3576,11 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 env = env * fogT + fogScatter;
                 env += eclipseRainbow(sky, ray.d, fmaxf(pathLimit, 1000.f));
             }
+            if (b == 0 && w.numVolEntities > 0) {
+                float3 es; float et;
+                integrateVolEntities(w, sky, ray, fmaxf(pathLimit, 1024.f), es, et);
+                env = env * et + es;
+            }
             L += T * env;
             if (first) { first = false; oAlbedo = f3(0, 0, 0); oNormal = f3(0, 0, 0); }
             flushProbe();
@@ -3339,6 +3624,12 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             // the camera and breaking overlay occlusion/reprojection.
             oPrimaryT = hitPathT;
             oPrimaryPos = hit.pos;
+        }
+        if (b == 0 && w.numVolEntities > 0 && !inWater) {
+            float3 es; float et;
+            integrateVolEntities(w, sky, ray, hit.t, es, et);
+            L += T * es;
+            T *= et;
         }
         if (first) {
             first = false;

@@ -20,6 +20,7 @@
 // Chunks are cubic: CHUNK x CHUNK x CHUNK large blocks (height == width).
 
 #include "core_types.h"
+#include "vol_entities.h"
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -187,6 +188,17 @@ public:
     bool                 windowDirty = true; // needs full rebuild + upload
 
     std::vector<SphereD> spheres;          // absolute coords
+
+    // Revelation atmospheric/volumetric entities (absolute coords, journalled
+    // via REC_ATMO_ADD/DEL and snapshotted in atmo.bin).
+    std::vector<VolEntityD> volEntities;
+    uint32_t nextVolEntityId = 1;
+    bool m_volDirty = true;
+    uint32_t addVolEntityAbs(const VolEntityD& e);    // assigns id when 0
+    bool removeVolEntityId(uint32_t id);
+    bool replaceVolEntity(const VolEntityD& e);       // by id
+    void clearVolEntities();
+    const VolEntityD* findVolEntity(uint32_t id) const;
 
     void init();
 

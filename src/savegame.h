@@ -5,12 +5,15 @@
 // Each scene is a directory  saves/<sceneName>/  containing:
 //   meta.bin    - 'VWM1' scene metadata (name, created/lastOpened time,
 //                 total play seconds)
-//   state.bin   - 'VWS5' world state: total open time, world clock, window
+//   state.bin   - 'VWS5' world state (total open time, world clock, window
 //                 origin (int64 chunk coords, incl. Y) + local player pos,
 //                 view/hotbar/backpack, etc. ('VWS4' files still load -
 //                 the backpack comes up empty)
 //   journal.bin - 'VWJ2' appended incremental edit journal (absolute int64
 //                 coordinate records)
+//   atmo.bin    - 'VAT1' optional Revelation atmospheric/volumetric entity
+//                 snapshot (world.volEntities; journal adds/removes replay
+//                 over it and save_flush rewrites it)
 //   set_<sx>_<sy>_<sz>.bin - 'VXS2' snapshot of one 64x64x64-block set
 //                 (self-contained: chunk presence bitmap + chunk cells with
 //                 inline sub-grid data + spheres inside the set bounds).
@@ -136,6 +139,12 @@ void save_journal_medium(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);
 void save_journal_water_source(int64_t x, int64_t y, int64_t z, bool add);
 void save_journal_sphere_add(const SphereD& s);
 void save_journal_sphere_remove(const SphereD& s); // matched by value
+// Revelation atmospheric / volumetric entities (persisted in journal and
+// snapshotted to atmo.bin on save_flush).
+void save_journal_atmo_add(const VolEntityD& e);
+void save_journal_atmo_remove(uint32_t id);
+bool save_vol_entities_load(World& w);
+bool save_vol_entities_write(World& w);
 
 // Read-only far-LOD snapshots: capture the directory on the main thread, then
 // decode coarse saved chunks in a worker without mutating the world cache.

@@ -7,6 +7,7 @@
 
 #include "core_types.h"
 #include "atmo.h"
+#include "vol_entities.h"
 
 struct CamParams {
     float3 pos, fwd, right, up;   // window-local camera frame
@@ -138,6 +139,12 @@ struct WorldGPU {
                                  // the sub-cell DDA skips empty groups
     const SphereObj* spheres;
     int              numSpheres;
+    // Revelation atmospheric / volumetric entities, window-local mirror.
+    // volOffset shifts the centers into a backend's tracing frame (0 for
+    // DDA/OptiX, windowOrigin for RT3's rebased world frame).
+    const VolEntityGPU* volEntities = nullptr;
+    int                 numVolEntities = 0;
+    float3              volOffset{};
     int              cX, cY, cZ; // window size in chunks
     // Origin of the fine window in the same coordinate space as the ray
     // origins: (0,0,0) for the window-local CUDA / OptiX paths, the absolute
@@ -262,6 +269,11 @@ void               rt_upload_chunk(int chunkIdx, const uint8_t* cells,
 void               rt_upload_pool_slot(int slot, const uint8_t* data,
                                       uint8_t mask);
 void               rt_upload_spheres(const SphereObj* s, int n);
+// Revelation atmospheric/volumetric entities: absolute double positions are
+// converted to window-local floats against the current window origin.
+void               rt_upload_vol_entities(const VolEntityD* list, int n,
+                                          double originX, double originY,
+                                          double originZ);
 // irradiance probe cache: upload the whole window grid or just the given
 // window chunk slots; rt_read_probes pulls the GPU-accumulated sums back
 // (used to persist probe progress across a window slide)

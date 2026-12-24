@@ -64,6 +64,7 @@
 #include "ui.h"
 #include "ui_engine.h"      // g_gameUiHidden (F1 hides the game hotbar)
 #include "tools.h"
+#include "vol_entities.h"
 #include "entities.h"
 #include "weather.h"
 #include "title_intro.h"   // startup title sequence clock
@@ -570,6 +571,7 @@ bool stepLoading() {
             // long phases - instead of only the window preparation.
             g_world.beginFarLOD();
             const bool fresh = !save_world_exists();
+            save_vol_entities_load(g_world);
             g_loadNeedDemo = fresh && g_loadPreset == SCENE_PRESET_DEMO;
             g_loadNeedVoid = fresh && g_loadPreset == SCENE_PRESET_VOID;
             const bool haveJournal = save_journal_begin(g_loadJournal);
@@ -3967,6 +3969,209 @@ void cmdWeather(int argc, char** argv) {
     consoleLogf(1, "weather: no such kind '%s' (try: weather list)", arg);
 }
 
+// ---- Revelation atmospheric / volumetric entities ---------------------------
+void atmoEntityDefaults(VolEntityD& e, int kind) {
+    e = VolEntityD{};
+    e.kind = (uint8_t)kind;
+    switch (kind) {
+        case VOLK_CLOUD:
+            e.radius = 40.f; e.height = 40.f; e.density = 1.f;
+            e.coverage = 0.6f; e.intensity = 1.f;
+            e.colorR = e.colorG = e.colorB = 1.f;
+            e.dirX = 0.f; e.dirY = 1.f; e.dirZ = 0.f;
+            e.noiseScale = 1.f; e.anisotropy = 0.65f;
+            e.subtype = VC_CUMULUS;
+            break;
+        case VOLK_FOG:
+            e.radius = 32.f; e.height = 24.f; e.density = 1.f;
+            e.coverage = 0.5f; e.intensity = 1.f;
+            e.colorR = 0.85f; e.colorG = 0.9f; e.colorB = 1.f;
+            e.dirX = 0.f; e.dirY = 1.f; e.dirZ = 0.f;
+            e.noiseScale = 1.f; e.anisotropy = 0.65f;
+            break;
+        case VOLK_LIGHT:
+            e.radius = 8.f; e.height = 64.f; e.density = 1.f;
+            e.coverage = 0.5f; e.intensity = 1.f;
+            e.colorR = 1.f; e.colorG = 0.92f; e.colorB = 0.75f;
+            e.dirX = 0.25f; e.dirY = 0.9f; e.dirZ = 0.2f;
+            e.noiseScale = 1.f; e.anisotropy = 0.7f;
+            break;
+        default: // atmosphere
+            e.radius = 48.f; e.height = 48.f; e.density = 1.f;
+            e.coverage = 0.5f; e.intensity = 1.f;
+            e.colorR = e.colorG = e.colorB = 1.f;
+            e.dirX = 0.f; e.dirY = 1.f; e.dirZ = 0.f;
+            e.noiseScale = 1.f; e.anisotropy = 0.65f;
+            break;
+    }
+}
+
+bool parseFloat3(const char* s, float& a, float& b, float& c) {
+    return sscanf(s, "%f,%f,%f", &a, &b, &c) == 3;
+}
+
+void cmdAtmo(int argc, char** argv) {
+    if (argc == 1 || (argc == 2 && !strcmp(argv[1], "list"))) {
+        consoleLogf(0, "atmo model %s   %d entities (max %d)",
+                    atmoModelName(g_cfg.atmoModel),
+                    (int)g_world.volEntities.size(), MAX_VOL_ENTITIES);
+        size_t shown = 0;
+        for (const VolEntityD& e : g_world.volEntities) {
+            if (shown++ >= 24) { consoleLog("  ...", 0); break; }
+            consoleLogf(0, "  [%u] %s%s at %.1f %.1f %.1f  r=%.1f h=%.1f d=%.2f cov=%.2f int=%.2f",
+                        e.id, volEntityKindName(e.kind),
+                        e.kind == VOLK_CLOUD ? volCloudTypeName(e.subtype) : "",
+                        e.x, e.y, e.z, e.radius, e.height, e.density,
+                        e.coverage, e.intensity);
+        }
+        return;
+    }
+    if (!strcmp(argv[1], "help")) {
+        consoleLog("atmo list | model [classic|eclipse|revelation] | spawn <kind> <x> <y> <z> [key=value..] | remove <id> | clear", 0);
+        consoleLog("kinds: cloud fog light atmosphere   keys: radius height density coverage intensity color=r,g,b dir=x,y,z noise anisotropy subtype=cumulus|cirrus|storm seed", 0);
+        return;
+    }
+    if (!strcmp(argv[1], "model") || !strcmp(argv[1], "mode")) {
+        if (argc >= 3) {
+            const char* m = argv[2];
+            int v = -1;
+            if (!strcmp(m, "classic") || !strcmp(m, "0")) v = ATMO_CLASSIC;
+            else if (!strcmp(m, "eclipse") || !strcmp(m, "1")) v = ATMO_ECLIPSE;
+            else if (!strcmp(m, "revelation") || !strcmp(m, "rev") || !strcmp(m, "2")) v = ATMO_REVELATION;
+            if (v < 0) {
+                consoleLogf(1, "atmo model: expected classic|eclipse|revelation, got '%s'", m);
+                return;
+            }
+            g_cfg.atmoModel = v;
+            config_save();
+            worldEdited(false);
+        }
+        consoleLogf(3, "atmo model %s", atmoModelName(g_cfg.atmoModel));
+        return;
+    }
+    if (!strcmp(argv[1], "remove") || !strcmp(argv[1], "del") ||
+        !strcmp(argv[1], "despawn")) {
+        if (argc != 3) { consoleLog("usage: atmo remove <id>", 1); return; }
+        uint32_t id = (uint32_t)strtoul(argv[2], nullptr, 0);
+        if (!g_world.removeVolEntityId(id)) {
+            consoleLogf(1, "atmo remove: no entity #%u", id);
+            return;
+        }
+        save_journal_atmo_remove(id);
+        worldEdited();
+        consoleLogf(3, "removed atmo entity #%u", id);
+        return;
+    }
+    if (!strcmp(argv[1], "clear")) {
+        std::vector<VolEntityD> old = g_world.volEntities;
+        for (const VolEntityD& e : old) save_journal_atmo_remove(e.id);
+        g_world.clearVolEntities();
+        worldEdited();
+        consoleLogf(3, "cleared %d atmo entities", (int)old.size());
+        return;
+    }
+    if (!strcmp(argv[1], "spawn") || !strcmp(argv[1], "add")) {
+        if (argc < 6) {
+            consoleLog("usage: atmo spawn <cloud|fog|light|atmosphere> <x> <y> <z> [radius=.. height=.. density=.. coverage=.. intensity=.. color=r,g,b dir=x,y,z noise=.. anisotropy=.. subtype=cumulus|cirrus|storm seed=..]", 1);
+            return;
+        }
+        int kind = volEntityKindFromName(argv[2]);
+        if (kind < 0) {
+            consoleLogf(1, "atmo spawn: unknown kind '%s' (cloud|fog|light|atmosphere)", argv[2]);
+            return;
+        }
+        int64_t cbx, cby, cbz;
+        gameAbsBlock(cbx, cby, cbz);
+        int64_t bx = 0, by = 0, bz = 0;
+        double fx = 0, fy = 0, fz = 0;
+        if (!consoleParseCoord(argv[3], cbx, bx, fx) ||
+            !consoleParseCoord(argv[4], cby, by, fy) ||
+            !consoleParseCoord(argv[5], cbz, bz, fz)) {
+            consoleLog("atmo spawn: bad coordinates (absolute blocks, or ~ relative)", 1);
+            return;
+        }
+        VolEntityD e;
+        atmoEntityDefaults(e, kind);
+        e.x = (double)bx + fx;
+        e.y = (double)by + fy;
+        e.z = (double)bz + fz;
+        for (int i = 6; i < argc; ++i) {
+            char tok[160];
+            snprintf(tok, sizeof(tok), "%s", argv[i]);
+            char* eq = strchr(tok, '=');
+            if (!eq) {
+                consoleLogf(1, "atmo spawn: expected key=value, got '%s'", argv[i]);
+                return;
+            }
+            *eq = 0;
+            const char* key = tok;
+            const char* val = eq + 1;
+            auto setf = [&](float& dst, float lo, float hi) {
+                dst = clampf((float)atof(val), lo, hi);
+            };
+            if (!strcmp(key, "radius") || !strcmp(key, "r")) setf(e.radius, 0.5f, 512.f);
+            else if (!strcmp(key, "height") || !strcmp(key, "h")) setf(e.height, 0.5f, 1024.f);
+            else if (!strcmp(key, "density") || !strcmp(key, "d")) setf(e.density, 0.f, 20.f);
+            else if (!strcmp(key, "coverage") || !strcmp(key, "cov")) setf(e.coverage, 0.f, 2.f);
+            else if (!strcmp(key, "intensity") || !strcmp(key, "int")) setf(e.intensity, 0.f, 50.f);
+            else if (!strcmp(key, "noise") || !strcmp(key, "noise_scale") || !strcmp(key, "noisescale"))
+                setf(e.noiseScale, 0.02f, 20.f);
+            else if (!strcmp(key, "anisotropy") || !strcmp(key, "phase"))
+                setf(e.anisotropy, -1.f, 1.f);
+            else if (!strcmp(key, "seed")) {
+                long v = strtol(val, nullptr, 0);
+                e.seed = (uint8_t)(v & 255);
+            } else if (!strcmp(key, "color") || !strcmp(key, "colour") || !strcmp(key, "rgb")) {
+                float r = e.colorR, g = e.colorG, b = e.colorB;
+                if (!parseFloat3(val, r, g, b)) {
+                    consoleLog("atmo spawn: color expects r,g,b", 1);
+                    return;
+                }
+                e.colorR = clampf(r, 0.f, 10.f);
+                e.colorG = clampf(g, 0.f, 10.f);
+                e.colorB = clampf(b, 0.f, 10.f);
+            } else if (!strcmp(key, "dir") || !strcmp(key, "direction")) {
+                float dx = e.dirX, dy = e.dirY, dz = e.dirZ;
+                if (!parseFloat3(val, dx, dy, dz)) {
+                    consoleLog("atmo spawn: dir expects x,y,z", 1);
+                    return;
+                }
+                e.dirX = dx; e.dirY = dy; e.dirZ = dz;
+            } else if (!strcmp(key, "subtype") || !strcmp(key, "type")) {
+                if (kind != VOLK_CLOUD) {
+                    consoleLog("atmo spawn: subtype only applies to cloud", 1);
+                    return;
+                }
+                int st = volCloudTypeFromName(val);
+                if (st < 0) {
+                    consoleLog("atmo spawn: subtype must be cumulus|cirrus|storm", 1);
+                    return;
+                }
+                e.subtype = (uint8_t)st;
+            } else {
+                consoleLogf(1, "atmo spawn: unknown parameter '%s'", key);
+                return;
+            }
+        }
+        uint32_t id = g_world.addVolEntityAbs(e);
+        if (id == 0) {
+            consoleLog("atmo spawn: failed (limit reached or invalid entity)", 1);
+            return;
+        }
+        for (const VolEntityD& got : g_world.volEntities)
+            if (got.id == id) {
+                save_journal_atmo_add(got);
+                break;
+            }
+        worldEdited();
+        consoleLogf(3, "spawned %s entity #%u at %.2f %.2f %.2f  r=%.1f h=%.1f d=%.2f cov=%.2f int=%.2f",
+                    volEntityKindName(kind), id, e.x, e.y, e.z,
+                    e.radius, e.height, e.density, e.coverage, e.intensity);
+        return;
+    }
+    consoleLog("usage: atmo [list|model <name>|spawn <kind> <x> <y> <z> [key=value..]|remove <id>|clear]", 1);
+}
+
 // ---- table-driven config commands -------------------------------------------
 // kind: 0 int, 1 float, 2 bool. Bare command prints the value; an argument
 // sets it (clamped). The frame loop applies render options live and resets
@@ -4446,6 +4651,8 @@ void registerConsoleCommands() {
     // time & weather
     reg("time", nullptr, "[set <v>] [speed <x>]", "query/set the world clock", cmdTime, completeTime);
     reg("weather", nullptr, "[<name>|<id>|auto|list|set <...>]", "pin or release the weather (names or 0..6)", cmdWeather, completeWeather);
+    reg("atmo", "vent", "[list|model <name>|spawn <kind> <x> <y> <z> [k=v..]|remove <id>|clear]",
+        "Revelation atmosphere/fog/light entities", cmdAtmo);
     // config (table-driven)
     for (int i = 0; i < CFG_COUNT; ++i)
         consoleAddCommand(CFGS[i].name, nullptr, CFGS[i].args, CFGS[i].help,

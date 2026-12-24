@@ -13,6 +13,10 @@
 
 namespace fs = std::filesystem;
 
+// fixed little-endian layout shared with tools/v2sl/codec.py
+void volEntityEncode(const VolEntityD& e, uint8_t* out);
+bool volEntityDecode(const uint8_t* p, size_t n, VolEntityD& e);
+
 namespace {
 
 const char* SAVE_ROOT = "saves";
@@ -28,7 +32,11 @@ const uint32_t META_MAGIC  = 0x314D5756; // 'VWM1'
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2, REC_SPH_DEL = 3,
                          REC_MEDIUM = 4,     // aligned 4x4x4 small-slot group
                          REC_WATER_SOURCE = 5, // a water source for the fluid
-                         REC_SUBDIV_CELL = 6 }; // whole 8x8x8 subdivided large cell
+                         REC_SUBDIV_CELL = 6,  // whole 8x8x8 subdivided large cell
+                         REC_ATMO_ADD = 7,     // Revelation atmospheric entity
+                         REC_ATMO_DEL = 8 };   // remove entity by id
+constexpr size_t ATMO_ENTITY_PAYLOAD = 88;
+const uint32_t ATMO_MAGIC = 0x31544156; // 'VAT1' scene entity snapshot
 
 const long JOURNAL_COMPACT_BYTES = 8L * 1024 * 1024;
 
@@ -340,6 +348,20 @@ bool truncateJournal() {
 size_t applyJournalRecord(World& w, uint8_t type, const uint8_t* p,
                           size_t remaining) {
     auto take = [&](size_t n) -> bool { return remaining >= n; };
+    if (type == REC_ATMO_ADD) {
+        if (!take(ATMO_ENTITY_PAYLOAD)) return 0;
+        VolEntityD e;
+        if (!volEntityDecode(p, ATMO_ENTITY_PAYLOAD, e)) return 0;
+        w.addVolEntityAbs(e);
+        return ATMO_ENTITY_PAYLOAD;
+    }
+    if (type == REC_ATMO_DEL) {
+        if (!take(4)) return 0;
+        uint32_t id = 0;
+        std::memcpy(&id, p, 4);
+        w.removeVolEntityId(id);
+        return 4;
+    }
     if (type == REC_LARGE || type == REC_SMALL || type == REC_MEDIUM) {
         if (!take(25)) return 0;
         int64_t x, y, z; uint8_t m;
@@ -399,6 +421,39 @@ void replayJournal(World& w) {
 }
 
 } // namespace
+
+void volEntityEncode(const VolEntityD& e, uint8_t* out) {
+    size_t o = 0;
+    auto u32 = [&](uint32_t v) { std::memcpy(out + o, &v, 4); o += 4; };
+    auto f32 = [&](float v) { std::memcpy(out + o, &v, 4); o += 4; };
+    auto f64 = [&](double v) { std::memcpy(out + o, &v, 8); o += 8; };
+    u32(e.id);
+    out[o++] = e.kind; out[o++] = e.subtype;
+    out[o++] = e.seed; out[o++] = e.flags;
+    f64(e.x); f64(e.y); f64(e.z);
+    f32(e.radius); f32(e.height);
+    f32(e.density); f32(e.coverage); f32(e.intensity);
+    f32(e.colorR); f32(e.colorG); f32(e.colorB);
+    f32(e.dirX); f32(e.dirY); f32(e.dirZ);
+    f32(e.noiseScale); f32(e.anisotropy); f32(0.f);
+}
+
+bool volEntityDecode(const uint8_t* p, size_t n, VolEntityD& e) {
+    if (!p || n < ATMO_ENTITY_PAYLOAD) return false;
+    e = VolEntityD{};
+    size_t o = 0;
+    std::memcpy(&e.id, p + o, 4); o += 4;
+    e.kind = p[o++]; e.subtype = p[o++]; e.seed = p[o++]; e.flags = p[o++];
+    std::memcpy(&e.x, p + o, 8); o += 8;
+    std::memcpy(&e.y, p + o, 8); o += 8;
+    std::memcpy(&e.z, p + o, 8); o += 8;
+    float* fs[] = { &e.radius, &e.height, &e.density, &e.coverage,
+                    &e.intensity, &e.colorR, &e.colorG, &e.colorB,
+                    &e.dirX, &e.dirY, &e.dirZ, &e.noiseScale, &e.anisotropy };
+    for (float* f : fs) { std::memcpy(f, p + o, 4); o += 4; }
+    if (e.kind < VOLK_CLOUD || e.kind > VOLK_ATMOSPHERE) return false;
+    return true;
+}
 
 // ------------------------------------------------------------- journal replay
 bool save_journal_begin(JournalReader& r) {
@@ -655,8 +710,53 @@ bool save_world_exists() {
 
 bool save_load_world(World& w) {
     if (!save_world_exists()) return false;
+    save_vol_entities_load(w);
     replayJournal(w);
     return true;
+}
+
+bool save_vol_entities_load(World& w) {
+    char path[320];
+    scenePath(path, sizeof(path), "atmo.bin");
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    uint32_t magic = 0, count = 0;
+    bool ok = fread(&magic, 4, 1, f) == 1 && magic == ATMO_MAGIC &&
+              fread(&count, 4, 1, f) == 1 && count <= (uint32_t)MAX_VOL_ENTITIES * 4;
+    for (uint32_t i = 0; i < count && ok; ++i) {
+        uint8_t payload[ATMO_ENTITY_PAYLOAD];
+        if (fread(payload, 1, ATMO_ENTITY_PAYLOAD, f) != ATMO_ENTITY_PAYLOAD) break;
+        VolEntityD e;
+        if (volEntityDecode(payload, ATMO_ENTITY_PAYLOAD, e))
+            w.addVolEntityAbs(e);
+    }
+    fclose(f);
+    return ok;
+}
+
+bool save_vol_entities_write(World& w) {
+    char path[320], tmp[352];
+    scenePath(path, sizeof(path), "atmo.bin");
+    snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", path, platPid());
+    FILE* f = fopen(tmp, "wb");
+    if (!f) return false;
+    uint32_t magic = ATMO_MAGIC;
+    uint32_t count = (uint32_t)std::min<size_t>(w.volEntities.size(), MAX_VOL_ENTITIES);
+    bool ok = fwrite(&magic, 4, 1, f) == 1 && fwrite(&count, 4, 1, f) == 1;
+    for (uint32_t i = 0; i < count && ok; ++i) {
+        uint8_t payload[ATMO_ENTITY_PAYLOAD];
+        volEntityEncode(w.volEntities[i], payload);
+        ok = fwrite(payload, 1, ATMO_ENTITY_PAYLOAD, f) == ATMO_ENTITY_PAYLOAD;
+    }
+    if (fflush(f) != 0) ok = false;
+    if (fclose(f) != 0) ok = false;
+    if (ok) {
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        ok = !ec;
+    }
+    if (!ok) { std::error_code ec; std::filesystem::remove(tmp, ec); }
+    return ok;
 }
 
 bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz) {
@@ -758,6 +858,7 @@ size_t save_preload_scene_chunks(World& w, void (*progress)(int,int)) {
 // so the in-game autosave can budget it across frames.
 static void flushStateJournal(World& w, const WorldState& s) {
     writeState(s);
+    save_vol_entities_write(w);
     SceneMeta m;
     if (readMetaFile(g_sceneDir, m)) {
         m.lastOpened = (int64_t)time(nullptr);
@@ -793,6 +894,7 @@ bool save_flush_pending_sets(World& w, double budgetMs) {
 
 void save_flush(World& w, const WorldState& s) {
     writeState(s);
+    save_vol_entities_write(w);
     // refresh scene metadata (last opened + total play time)
     SceneMeta m;
     if (readMetaFile(g_sceneDir, m)) {
@@ -858,6 +960,18 @@ void save_journal_sphere_add(const SphereD& s) {
 void save_journal_sphere_remove(const SphereD& s) {
     jput((uint8_t)REC_SPH_DEL);
     jput(s.x); jput(s.y); jput(s.z); jput(s.r); jput(s.mat);
+}
+
+void save_journal_atmo_add(const VolEntityD& e) {
+    jput((uint8_t)REC_ATMO_ADD);
+    uint8_t payload[ATMO_ENTITY_PAYLOAD];
+    volEntityEncode(e, payload);
+    g_journal.insert(g_journal.end(), payload, payload + ATMO_ENTITY_PAYLOAD);
+}
+
+void save_journal_atmo_remove(uint32_t id) {
+    jput((uint8_t)REC_ATMO_DEL);
+    jput(id);
 }
 
 std::string save_scene_directory(){return std::filesystem::absolute(g_sceneDir).string();}

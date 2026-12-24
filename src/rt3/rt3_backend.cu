@@ -1165,6 +1165,9 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     p.numSpheres = dev.sphereCount;
     p.world.spheres = p.spheres;
     p.world.numSpheres = (int)dev.sphereCount;
+    // atmospheric/volumetric entities are window-local in the mirror; RT3
+    // traces in the window-origin-shifted rebase frame
+    p.world.volOffset = p.world.windowOrigin;
     // streaming readiness: while cells are still building, traceFar fills
     // the unbuilt part of the fine window with far-LOD proxies
     p.world.cellReady = (const uint64_t*)dev.readyMask;

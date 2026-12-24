@@ -178,6 +178,7 @@ add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
 add_library(voxel_core STATIC
     src/materials.cpp
     src/world.cpp
+    src/vol_entities.cpp
     src/terrain.cpp
     src/savegame.cpp
     src/textures.cpp

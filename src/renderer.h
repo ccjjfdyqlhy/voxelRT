@@ -5,4 +5,5 @@
 
 #include "core_types.h"
 #include "atmo.h"
+#include "vol_entities.h"
 #include "rt_api.h"

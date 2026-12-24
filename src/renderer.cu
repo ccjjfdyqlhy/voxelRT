@@ -618,6 +618,9 @@ struct DevCtx {
     int       poolCap = 0;        // slots allocated in subpool/submask
     SphereObj* spheres = nullptr;
     int       numSpheres = 0;
+    VolEntityGPU* volEntities = nullptr;
+    int       numVolEntities = 0;
+    size_t    volCap = 0;
     // per-voxel texture table (RGBA8, one file per texture material)
     uchar4*   texData = nullptr;
     int*      texOffset = nullptr;   // MAX_TEX + 1 entries
@@ -732,6 +735,9 @@ bool devAllocWorld(DevCtx& d) {
     CUDA_CHECK(cudaMalloc(&d.submask, (size_t)g_poolSlots));
     d.poolCap = g_poolSlots;
     CUDA_CHECK(cudaMalloc(&d.spheres, MAX_SPHERES * sizeof(SphereObj)));
+    CUDA_CHECK(cudaMalloc(&d.volEntities, MAX_VOL_ENTITIES * sizeof(VolEntityGPU)));
+    d.numVolEntities = 0;
+    d.volCap = MAX_VOL_ENTITIES;
     CUDA_CHECK(cudaMalloc(&d.texOffset, (MAX_TEX + 1) * sizeof(int)));
     CUDA_CHECK(cudaMalloc(&d.texSize, MAX_TEX * sizeof(int)));
     // irradiance probe cache: 2x2x2 float4 per window chunk (grows with the
@@ -813,6 +819,7 @@ void devFreeWorld(DevCtx& d) {
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool); cudaFree(d.submask);
     cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);cudaFree(d.probeClearSlots);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.probeClearSlots=nullptr;d.chunkUpdateCap=d.poolUpdateCap=d.probeClearCap=0;
     cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);
+    cudaFree(d.volEntities);d.volEntities=nullptr;d.numVolEntities=0;d.volCap=0;
     for(int i=0;i<3;++i){cudaFree(d.farCells[i]);d.farCells[i]=nullptr;d.farCap[i]=0;d.farBands[i]=FarBandGPU{};}
     d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farBandCount=0;
     cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
@@ -1474,6 +1481,41 @@ void rt_upload_spheres(const SphereObj* input,int n) {
     }
 }
 
+void rt_upload_vol_entities(const VolEntityD* list, int n,
+                            double originX, double originY, double originZ) {
+    if (n < 0) n = 0;
+    if (n > MAX_VOL_ENTITIES) n = MAX_VOL_ENTITIES;
+    std::vector<VolEntityGPU> gpu((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        const VolEntityD& e = list[i];
+        VolEntityGPU& g = gpu[(size_t)i];
+        g.x = (float)(e.x - originX);
+        g.y = (float)(e.y - originY);
+        g.z = (float)(e.z - originZ);
+        g.radius = e.radius;
+        g.height = e.height;
+        g.density = e.density;
+        g.coverage = e.coverage;
+        g.intensity = e.intensity;
+        g.colorR = e.colorR; g.colorG = e.colorG; g.colorB = e.colorB;
+        g.dirX = e.dirX; g.dirY = e.dirY; g.dirZ = e.dirZ;
+        g.noiseScale = e.noiseScale;
+        g.anisotropy = e.anisotropy;
+        g.kind = (float)e.kind;
+        g.subtype = (float)e.subtype;
+        g.seed = (float)e.seed;
+        g.id = (float)e.id;
+    }
+    for (int i = 0; i < g_ndev; ++i) {
+        auto& d = g_devs[i];
+        cudaSetDevice(d.id);
+        if (n > 0 && d.volEntities)
+            cudaMemcpy(d.volEntities, gpu.data(), (size_t)n * sizeof(VolEntityGPU),
+                       cudaMemcpyHostToDevice);
+        d.numVolEntities = d.volEntities ? n : 0;
+    }
+}
+
 void rt_upload_textures(const unsigned char* data, const int* offset,
                         const int* size, int count) {
     if (count > MAX_TEX) count = MAX_TEX;
@@ -1510,7 +1552,9 @@ void gpuCheck(cudaError_t e,const char* operation) {
 }
 WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
     WorldGPU w{};w.large=d.large;w.subdivIdx=d.subdiv;w.subpool=d.subpool;w.submask=d.submask;
-    w.spheres=d.spheres;w.numSpheres=d.numSpheres;w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
+    w.spheres=d.spheres;w.numSpheres=d.numSpheres;
+    w.volEntities=d.volEntities;w.numVolEntities=d.numVolEntities;w.volOffset=f3(0,0,0);
+    w.texData=d.texData;w.texOffset=d.texOffset;w.texSize=d.texSize;w.texCount=d.texCount;
     w.mats=d.mats;
     static const bool noProbes=std::getenv("VOXELRT_NO_PROBES")!=nullptr;
     w.probes=(noProbes||!g_lightCache)?nullptr:d.probes;

@@ -194,10 +194,14 @@ void World::init() {
     winPoolFree.clear();
     winPoolNum = 0;
     winSpheres.clear();
+    volEntities.clear();
+    nextVolEntityId = 1;
+    m_volDirty = true;
     windowDirty = true;
     m_pendingChunks.clear();
     m_pendingSlots.clear();
     m_spheresDirty = true;
+    m_volDirty = true;
     spheres.clear();
     m_cache.clear();
     m_loadedSets.clear();
@@ -251,6 +255,9 @@ void World::unload() {
     m_pendingProbeClear.clear();
     winSpheres.clear();
     spheres.clear();
+    volEntities.clear();
+    nextVolEntityId = 1;
+    m_volDirty = true;
     waterSources.clear();
     m_edits.clear();
     m_lastChunk = nullptr;
@@ -692,6 +699,54 @@ bool World::removeSphereNear(const SphereD& s) {
     spheres.erase(spheres.begin() + best);
     m_spheresDirty = true;
     return true;
+}
+
+void World::clearVolEntities() {
+    volEntities.clear();
+    m_volDirty = true;
+}
+
+const VolEntityD* World::findVolEntity(uint32_t id) const {
+    for (const VolEntityD& e : volEntities)
+        if (e.id == id) return &e;
+    return nullptr;
+}
+
+bool World::replaceVolEntity(const VolEntityD& e) {
+    for (VolEntityD& cur : volEntities) {
+        if (cur.id == e.id) {
+            cur = e;
+            if (e.id >= nextVolEntityId) nextVolEntityId = e.id + 1;
+            m_volDirty = true;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t World::addVolEntityAbs(const VolEntityD& input) {
+    VolEntityD e = input;
+    if (e.id == 0) {
+        if (nextVolEntityId == 0) nextVolEntityId = 1;
+        e.id = nextVolEntityId++;
+    }
+    if (replaceVolEntity(e)) return e.id;
+    if ((int)volEntities.size() >= MAX_VOL_ENTITIES) return 0;
+    if (e.id >= nextVolEntityId) nextVolEntityId = e.id + 1;
+    volEntities.push_back(e);
+    m_volDirty = true;
+    return e.id;
+}
+
+bool World::removeVolEntityId(uint32_t id) {
+    for (size_t i = 0; i < volEntities.size(); ++i) {
+        if (volEntities[i].id == id) {
+            volEntities.erase(volEntities.begin() + (long)i);
+            m_volDirty = true;
+            return true;
+        }
+    }
+    return false;
 }
 
 void World::rebuildWindowSpheres() {
@@ -1896,6 +1951,12 @@ void World::syncGPU(bool stream) {
     if(reportSyncStats)backendMs=markPhase(phaseStart);
     if(m_spheresDirty||m_fullUpload) {
         rebuildWindowSpheres();rt_upload_spheres(winSpheres.data(),(int)winSpheres.size());
+    }
+    if(m_volDirty||m_fullUpload||switched) {
+        rt_upload_vol_entities(volEntities.empty()?nullptr:volEntities.data(),
+                               (int)volEntities.size(),
+                               originX(),originY(),originZ());
+        m_volDirty=false;
     }
     // stable light: the probe buffer is one device allocation shared by every
     // World -- after a switch the incoming world's lighting must be restored.
