@@ -76,6 +76,9 @@ struct Config {
     float windowChunksX;    // optional rectangular render window (chunks per
     float windowChunksY;    // axis); 0 on every axis keeps the cubic window
     float windowChunksZ;    // that renderDistChunks describes
+    float weatherLock;      // -1 = the biome picks the weather, 0..6 pins it
+                            // (0 = clear, 3 = rain, ...) so a scene keeps the
+                            // sky it was rendered with
     float lodStartChunks;   // full detail radius, then 2/4-unit chunk LOD
     float farDistChunks;    // outer coarse radius (0 disables all LOD)
     int   lodEnabled;       // master switch for the whole LOD system: off keeps

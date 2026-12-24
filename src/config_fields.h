@@ -29,6 +29,7 @@
     X(windowChunksX,        "window_chunks_x",        0.f,   0.f,      512.f,   "%.0f") \
     X(windowChunksY,        "window_chunks_y",        0.f,   0.f,      512.f,   "%.0f") \
     X(windowChunksZ,        "window_chunks_z",        0.f,   0.f,      512.f,   "%.0f") \
+    X(weatherLock,          "weather_lock",          -1.f,   -1.f,      6.f,    "%.0f") \
     X(lodStartChunks,       "lod_start_chunks",      12.f,   2.f,      128.f,   "%.0f") \
     X(farDistChunks,        "far_lod_radius",        96.f,   0.f,      1024.f,  "%.0f") \
     X(subdivPoolSlots,      "subdiv_pool_slots",  262144.f,  CFG_NO_F, CFG_NO_F, "%.0f") \

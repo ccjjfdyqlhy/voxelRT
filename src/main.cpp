@@ -3918,28 +3918,53 @@ void cmdWeather(int argc, char** argv) {
                     g_weather.windMul);
         return;
     }
-    if (!strcmp(argv[1], "list")) {
+    // Both `weather clear` and `weather set clear` are accepted; the latter
+    // mirrors `time set` and is a common spelling.
+    const char* arg = argv[1];
+    if (platCaseInsensitiveEqual(arg, "set")) {
+        if (argc != 3) {
+            consoleLog("usage: weather [<name>|<id>|auto|list]   |   weather set <name|id>", 1);
+            return;
+        }
+        arg = argv[2];
+    } else if (argc != 2) {
+        consoleLog("usage: weather [<name>|<id>|auto|list]   |   weather set <name|id>", 1);
+        return;
+    }
+    if (platCaseInsensitiveEqual(arg, "list")) {
         for (int i = 0; i < W_COUNT; ++i)
             consoleLogf(0, "  %d %s%s", i, weatherName(i),
                         i == g_weather.cur ? "  (current)" : "");
         return;
     }
-    if (!strcmp(argv[1], "auto")) {
+    if (platCaseInsensitiveEqual(arg, "auto")) {
         g_weather.hold = 0.5f;   // release the pin; the machine re-rolls soon
         consoleLog("weather released (the biome picks again)", 3);
         return;
     }
-    for (int i = 0; i < W_COUNT; ++i) {
-        if (!strcmp(argv[1], weatherName(i))) {
-            g_weather.cur = i;
-            g_weather.next = i;
-            g_weather.blend = 1.f;
-            g_weather.hold = 1e9f;    // pinned until `weather auto`
-            consoleLogf(3, "weather pinned: %s", weatherName(i));
-            return;
-        }
+    // Resolve a weather by name (case-insensitive) or by the id printed by
+    // `weather list`.  Accepting either keeps the listed ids meaningful.
+    int picked = -1;
+    char* end = nullptr;
+    const long id = strtol(arg, &end, 10);
+    if (end && end != arg && *end == '\0') {
+        if (id >= 0 && id < W_COUNT) picked = (int)id;
+    } else {
+        for (int i = 0; i < W_COUNT; ++i)
+            if (platCaseInsensitiveEqual(arg, weatherName(i))) {
+                picked = i;
+                break;
+            }
     }
-    consoleLogf(1, "weather: no such kind '%s' (try: weather list)", argv[1]);
+    if (picked >= 0) {
+        g_weather.cur = picked;
+        g_weather.next = picked;
+        g_weather.blend = 1.f;
+        g_weather.hold = 1e9f;    // pinned until `weather auto`
+        consoleLogf(3, "weather pinned: %s", weatherName(picked));
+        return;
+    }
+    consoleLogf(1, "weather: no such kind '%s' (try: weather list)", arg);
 }
 
 // ---- table-driven config commands -------------------------------------------
@@ -4420,7 +4445,7 @@ void registerConsoleCommands() {
     reg("sel", nullptr, "info|translate|rotate|mirror|scale|stamp|fill|clear", "selection transforms", cmdSel, completeSelSub);
     // time & weather
     reg("time", nullptr, "[set <v>] [speed <x>]", "query/set the world clock", cmdTime, completeTime);
-    reg("weather", nullptr, "[<name>|auto|list]", "pin or release the weather", cmdWeather, completeWeather);
+    reg("weather", nullptr, "[<name>|<id>|auto|list|set <...>]", "pin or release the weather (names or 0..6)", cmdWeather, completeWeather);
     // config (table-driven)
     for (int i = 0; i < CFG_COUNT; ++i)
         consoleAddCommand(CFGS[i].name, nullptr, CFGS[i].args, CFGS[i].help,
@@ -5219,6 +5244,18 @@ int main() {
                 int64_t abz = g_world.originBlockZ() +
                               (int64_t)floorf(g_player.pos.z);
                 g_weatherBiome = biomeAtColumn(abx, abz);
+            }
+            // a pinned weather (config: weather_lock) keeps the sky of a
+            // scene stable: the biome machine would otherwise roll rain or
+            // fog over a scene that was rendered under clear skies
+            if (g_cfg.weatherLock >= 0.0f) {
+                int locked = (int)g_cfg.weatherLock;
+                if (locked < W_COUNT) {
+                    g_weather.cur = locked;
+                    g_weather.next = locked;
+                    g_weather.blend = 1.f;
+                    g_weather.hold = 1e9f;
+                }
             }
             g_weather.update(g_weatherBiome, dt);
             weatherPrecip(dt);
