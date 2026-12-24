@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include <X11/Xlib.h>
+#include <X11/XKBlib.h>
 #include <X11/keysym.h>
 #include <X11/extensions/Xrandr.h>
 #include <GL/gl.h>
@@ -32,6 +33,15 @@ bool       g_fullscreen = false;
 int        g_swapInterval = -1;   // -1 = unknown / unsupported
 int        g_width = 0, g_height = 0;
 bool       g_shouldClose = false;
+// X11 auto-repeat: with detectable auto-repeat enabled the server sends a
+// KeyPress (and no KeyRelease) for every repeat. Track the physical key state
+// ourselves so one press yields one KeyDown, exactly like the Win32 backend;
+// the old peek-and-swallow hack could race and insert a character twice.
+bool       g_detectableRepeat = false;
+bool       g_keyDown[256] = {};
+bool       g_lastReleaseValid = false;
+unsigned char g_lastReleaseKey = 0;
+Time       g_lastReleaseTime = 0;
 
 using SwapIntervalEXT_t  = void (*)(Display*, GLXDrawable, int);
 using SwapIntervalMESA_t = int (*)(unsigned int);
@@ -52,6 +62,11 @@ int buttonIndex(unsigned int x11Button) {
 bool windowCreate(const char* title, int width, int height) {
     g_dpy = XOpenDisplay(nullptr);
     if (!g_dpy) { fprintf(stderr, "cannot open X display\n"); return false; }
+    Bool xkbSupported = False;
+    XkbSetDetectableAutoRepeat(g_dpy, True, &xkbSupported);
+    g_detectableRepeat = xkbSupported ? true : false;
+    memset(g_keyDown, 0, sizeof g_keyDown);
+    g_lastReleaseValid = false;
     const int screen = DefaultScreen(g_dpy);
 
     int attribs[] = { GLX_RGBA, GLX_DEPTH_SIZE, 24, GLX_DOUBLEBUFFER, None };
@@ -111,6 +126,21 @@ void windowPollEvents(std::vector<WindowEvent>& out) {
         XNextEvent(g_dpy, &ev);
         switch (ev.type) {
             case KeyPress: {
+                const unsigned kc = ev.xkey.keycode;
+                if (g_detectableRepeat) {
+                    // Repeated presses arrive while the key is already down.
+                    // Skip them so one physical press produces one character
+                    // (and no duplicate game action on a held hotkey).
+                    if (kc < 256 && g_keyDown[kc]) break;
+                    if (kc < 256) g_keyDown[kc] = true;
+                } else if (g_lastReleaseValid && g_lastReleaseKey == kc &&
+                           g_lastReleaseTime == ev.xkey.time) {
+                    // Fallback when detectable auto-repeat is unavailable:
+                    // drop a synthetic repeat press whose matching release
+                    // was processed in an earlier poll.
+                    g_lastReleaseValid = false;
+                    break;
+                }
                 WindowEvent e;
                 e.type = WindowEventType::KeyDown;
                 e.key = (KeyId)XLookupKeysym(&ev.xkey, 0);
@@ -123,19 +153,29 @@ void windowPollEvents(std::vector<WindowEvent>& out) {
                 break;
             }
             case KeyRelease: {
-                // The auto-repeat of X11 arrives as a press/release pair with
-                // the same timestamp: swallow the release (and the press
-                // behind it), so the key stays down until it is really
-                // released - otherwise every held key flickers.
-                if (XPending(g_dpy)) {
-                    XEvent next;
-                    XPeekEvent(g_dpy, &next);
-                    if (next.type == KeyPress &&
-                        next.xkey.time == ev.xkey.time &&
-                        next.xkey.keycode == ev.xkey.keycode) {
-                        XNextEvent(g_dpy, &next);
-                        break;
+                const unsigned kc = ev.xkey.keycode;
+                if (g_detectableRepeat) {
+                    if (kc < 256) {
+                        if (!g_keyDown[kc]) break;   // stray release
+                        g_keyDown[kc] = false;
                     }
+                } else {
+                    // Fallback: the synthetic auto-repeat release arrives
+                    // right before a press with the same timestamp. Swallow
+                    // both so the key stays down until it is really released.
+                    if (XPending(g_dpy)) {
+                        XEvent next;
+                        XPeekEvent(g_dpy, &next);
+                        if (next.type == KeyPress &&
+                            next.xkey.time == ev.xkey.time &&
+                            next.xkey.keycode == ev.xkey.keycode) {
+                            XNextEvent(g_dpy, &next);
+                            break;
+                        }
+                    }
+                    g_lastReleaseValid = true;
+                    g_lastReleaseKey = (unsigned char)kc;
+                    g_lastReleaseTime = ev.xkey.time;
                 }
                 WindowEvent e;
                 e.type = WindowEventType::KeyUp;
@@ -190,6 +230,8 @@ void windowPollEvents(std::vector<WindowEvent>& out) {
                 break;
             }
             case FocusOut: {
+                memset(g_keyDown, 0, sizeof g_keyDown);
+                g_lastReleaseValid = false;
                 WindowEvent e;
                 e.type = WindowEventType::FocusLost;
                 out.push_back(e);
