@@ -1195,6 +1195,10 @@ void maybeRecenter(bool syncGPU) {
     g_world.winCX = ncx;
     g_world.winCY = ncy;
     g_world.winCZ = ncz;
+    // The player local coordinates just changed with the window; refresh the
+    // exact eye before the slide's sync so the frustum test is in the new
+    // frame.
+    g_world.setViewPosition(g_player.pos + f3(0, Player::EYE, 0));
     g_world.windowDirty = true;
     if(syncGPU)g_world.syncGPU(true); // a recenter slides: stream it in
 }
@@ -5137,8 +5141,21 @@ int main() {
             return s ? fmaxf(1.f, atof(s)) : 5.f;
         }();
         if (smokeWalk) g_player.pos += playerForward(g_player) * (smokeWalkSpeed * dt);
+        // Publish the camera/motion before the recenter: maybeRecenter()
+        // calls syncGPU(true) itself, and the fast-movement chunk policy has
+        // to see the current velocity and frustum on that first slide too.
+        {
+            float3 streamVel = g_player.vel;
+            if (smokeWalk) streamVel = playerForward(g_player) * smokeWalkSpeed;
+            g_world.setViewVelocity(streamVel);
+            g_world.setViewFrustum(playerForward(g_player),
+                tanf(g_cfg.fov * 0.5f * 3.14159265f / 180.f),
+                (float)rt_width() / (float)std::max(1, rt_height()));
+        }
         // stream the render window along with the player (all three axes)
-        maybeRecenter();
+        // The apply block below calls syncGPU(true) once for this frame; do
+        // not run a second full slide sync here.
+        maybeRecenter(false);
 
         // the maps follow the player: exact absolute position (window origin
         // int64 + local float) for the markers and the resampling checks
@@ -5161,6 +5178,8 @@ int main() {
             }
             static uint64_t version=0;
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
+            // (velocity/frustum were published before maybeRecenter above;
+            // setViewPosition only refreshes the exact eye position)
             g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             g_world.syncGPU(true); // slides stream in, a frame slice at a time
             if(version!=g_world.renderVersion()){version=g_world.renderVersion();g_needReset=true;}

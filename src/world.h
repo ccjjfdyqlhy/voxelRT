@@ -326,6 +326,29 @@ public:
     void setLOD(bool enabled, int startChunks, int farRadiusChunks);
     int chunkLODLevel(int slot) const;
     void setViewPosition(float3 position);
+    // ---- fast-movement load policy
+    // The streaming scheduler normally rebuilds entering chunks in
+    // nearest-first order. While the view moves faster than the
+    // high-speed threshold it only rebuilds chunks inside the camera
+    // frustum and defers the rest; once the speed drops, the deferred
+    // chunks are released and streamed in aggressively. These calls
+    // are optional: without a frustum/velocity the old behaviour
+    // (load everything) is kept.
+    void setViewFrustum(float3 forward, float tanHalfFovY, float aspect);
+    void setViewVelocity(float3 velocity);
+    bool highSpeedStreaming() const { return m_highSpeed; }
+    size_t deferredChunkLoads() const; // live parked slots
+    size_t streamChunkLoads() const { return m_streamQueue.size(); }
+    bool windowSlotLoaded(int slot) const {
+        return slot >= 0 && slot < (int)m_slotNeedsLoad.size() &&
+               !m_slotNeedsLoad[slot];
+    }
+    bool setLoaded(int64_t sx, int64_t sy, int64_t sz) const {
+        return m_loadedSets.count(I64Key{sx, sy, sz}) != 0;
+    }
+    void markSetLoaded(int64_t sx, int64_t sy, int64_t sz) {
+        m_loadedSets.insert(I64Key{sx, sy, sz});
+    }
     bool lodEnabled() const { return m_lodEnabled; }
     bool viewChanged() const { return m_viewChanged; }
     void beginFarLOD(); // CPU-only prefetch; safe during background window preparation
@@ -389,10 +412,31 @@ private:
     // the not-yet-built part (the cellReady bitmap), so a slide never
     // stalls the frame on terrain generation
     std::vector<int> m_streamQueue;  // window slots waiting for a rebuild
+    std::vector<int> m_deferredQueue; // slots skipped while moving fast
+    std::vector<uint8_t> m_slotNeedsLoad; // per slot: mirror is empty
+    std::vector<uint8_t> m_slotDeferred;  // per slot: queued in deferred
     bool m_cellReadyOn = false;      // this world uploaded a readiness mask
+    bool m_cellReadyDirty = true;    // queue membership changed since last upload
     bool m_streamSorted = false;     // queue ordered near-the-view first
+    // view/camera state used by the fast-movement load policy
+    float3 m_viewEye{0,0,0};         // exact eye, window-local
+    float3 m_viewForward{0,0,-1};
+    float3 m_viewRight{1,0,0};
+    float3 m_viewUp{0,1,0};
+    float  m_viewTanHalfFovY = 0.7f;
+    float  m_viewAspect = 16.f/9.f;
+    bool   m_viewFrustumValid = false;
+    float3 m_viewVelocity{0,0,0};
+    bool   m_highSpeed = false;
+    bool   m_catchUp = false;
+    bool   m_deferredPromotePending = false; // view turned while fast
+    void releaseDeferredLoads();
+    void promoteVisibleDeferred();
+    void compactDeferredQueue();
+    bool slotVisible(int slot) const;
+    bool slotShouldStrongLoad(int slot) const;
     void clearWindowSlot(int slot);  // empty mirror + freed pool + dark probes
-    void streamWindow(float budgetMs);// rebuild queued slots within a budget
+    void streamWindow(float budgetMs, bool forceAll = false);// rebuild queued slots within a budget
     // (re)upload or clear the readiness mask; forceReplace on a world switch
     void updateCellReady(bool forceReplace = false);
     std::atomic<int> m_preparedChunks{0};

@@ -49,6 +49,16 @@ int Chunk::allocSlot() {
 
 void Chunk::freeSlot(int s) { subFree.push_back(s); }
 
+// High-speed streaming policy. Normal walking/flying keeps loading
+// every chunk in the window; faster motion (free fall, fast flight)
+// only uploads chunks the camera can actually see and parks the
+// rest until the speed drops again.
+constexpr float STREAM_HIGH_SPEED_ENTER = 16.f; // blocks/s
+constexpr float STREAM_HIGH_SPEED_EXIT  = 10.f; // hysteresis
+constexpr float STREAM_FAST_BUDGET_MS   = 1.5f;
+constexpr float STREAM_CATCHUP_BUDGET_MS= 4.f;
+constexpr float STREAM_NORMAL_BUDGET_MS = 5.f;
+
 uint8_t Chunk::smallAt(int slx, int sly, int slz) const {
     int ci = ((slz >> 3) * CHUNK + (sly >> 3)) * CHUNK + (slx >> 3);
     uint8_t m = cells[ci];
@@ -134,7 +144,11 @@ void World::init() {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
+    m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
+    m_streamQueue.clear(); m_deferredQueue.clear();
+    m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
     // The probe mirror is one float4 per large block: bounded so an extreme
@@ -187,6 +201,14 @@ void World::init() {
     // the pool boundary is unknown again: the next scan walks the window
     m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
     m_poolLodStart=-1;m_poolLodEnabled=false;
+    m_slotNeedsLoad.assign(winMeta.size(),0);
+    m_slotDeferred.assign(winMeta.size(),0);
+    m_deferredQueue.clear();
+    m_highSpeed=false;m_catchUp=false;m_viewFrustumValid=false;m_deferredPromotePending=false;
+    m_cellReadyDirty=true;
+    m_viewVelocity=f3(0,0,0);m_viewEye=m_viewPosition;
+    m_viewForward=f3(0,0,-1);m_viewRight=f3(1,0,0);m_viewUp=f3(0,1,0);
+    m_viewTanHalfFovY=0.7f;m_viewAspect=16.f/9.f;
 }
 
 // Release the world's memory. The chunk cache (with its sub-grids), the
@@ -225,11 +247,16 @@ void World::unload() {
     m_edits.clear();
     m_lastChunk = nullptr;
     m_cellReadyOn = false;
+    m_cellReadyDirty = true;
     m_probesUploaded = false;
     windowDirty = true;
     m_fullUpload = true;
     m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
     m_poolLodStart=-1;m_poolLodEnabled=false;
+    m_slotNeedsLoad.clear();m_slotDeferred.clear();m_probeInvalid.clear();m_deferredQueue.clear();
+    m_highSpeed=false;m_catchUp=false;m_viewFrustumValid=false;
+    m_viewVelocity=f3(0,0,0);m_viewForward=f3(0,0,-1);
+    m_viewRight=f3(1,0,0);m_viewUp=f3(0,1,0);
 }
 
 void World::setWindowChunks(int c) {
@@ -242,7 +269,11 @@ void World::setWindowChunks(int c) {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
+    m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
+    m_streamQueue.clear(); m_deferredQueue.clear();
+    m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
     // The probe mirror is one float4 per large block: bounded so an extreme
@@ -833,7 +864,11 @@ void World::updatePoolState(int slot) {
     m_slotPool[slot]=want?1:0;
     if(want) { // promote: queued like a slide -- the meta proxies the
                // chunk already renders with stay valid until then
+        if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
+            m_slotNeedsLoad[slot]=1;m_slotDeferred[slot]=0;
+        }
         m_streamQueue.push_back(slot);m_streamSorted=false;
+        m_cellReadyDirty=true;
     }
     else {
         freeSlotPool(slot);          // meta proxies stay valid (cache)
@@ -926,6 +961,10 @@ void World::rebuildWindowChunk(int slot) {
     // chunk streamed in on frames 1..N stay an empty BLAS / stale RT3 cell.
     m_pendingMesh.push_back(slot);
     m_forcedMesh.push_back(slot);
+    if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
+        m_slotNeedsLoad[slot]=0;m_slotDeferred[slot]=0;
+    }
+    m_cellReadyDirty=true;
     // stable light: the entering chunk loads its cached probes (a chunk
     // that left the window keeps its converged light in probeCache). The
     // cache is bounded by memory now that a chunk owns PROBES_PER_CHUNK
@@ -961,29 +1000,43 @@ void World::rebuildWindow() {
         m_viewPosition=m_viewPosition-f3((float)(dx*CHUNK),(float)(dy*CHUNK),(float)(dz*CHUNK));
     const bool slide=m_packed && (dx||dy||dz) && std::abs(dx)<winChunksX && std::abs(dy)<winChunksY && std::abs(dz)<winChunksZ;
     if(slide) {
+        if(m_highSpeed&&!m_deferredQueue.empty())compactDeferredQueue();
         if(m_farRefreshOnSlide)m_farDirty=true; // deferred near edits just left
         auto mod=[](int64_t v,int n){return (int)((v%n+n)%n);};
         ringX=mod(ringX+dx,winChunksX);ringY=mod(ringY+dy,winChunksY);ringZ=mod(ringZ+dz,winChunksZ);
         // stable light: pull the GPU-accumulated probe sums back (syncGPU
-        // waited for the render before rebuilding), then every ring slot
-        // writes its probes back to the cache under the chunk that LEAVES
-        // it. Entering chunks re-seed from the cache in rebuildWindowChunk.
-        if(m_probesUploaded && m_probesEnabled)
+        // waited for the render before rebuilding), then write the leaving
+        // chunks' probes into the persistence cache. During a fast slide
+        // that full-window D2H is a huge stall; the chunks being left are
+        // unlikely to be revisited soon, so drop the cache entries instead.
+        const bool persistProbes=!m_highSpeed;
+        if(persistProbes && m_probesUploaded && m_probesEnabled){
             rt_read_probes(winProbes.data(),(int)(winProbes.size()/PROBES_PER_CHUNK));
-        for(int z=0;z<winChunksZ;++z) for(int y=0;y<winChunksY;++y) for(int x=0;x<winChunksX;++x) {
+            m_probeInvalid.assign(m_probeInvalid.size(),0);
+        }
+        // Entering chunks are exactly the new-window slabs outside the old
+        // window. Computing these relative bounds once removes the per-slot
+        // mod/64-bit comparisons from the 32k-slot slide loop.
+        const int W=winChunksX,H=winChunksY,D=winChunksZ;
+        auto enterRange=[](int64_t d,int n,int& lo,int& hi){
+            if(d>0){lo=n-(int)d;hi=n;}
+            else if(d<0){lo=0;hi=(int)(-d);}
+            else lo=hi=0;
+        };
+        int exLo,exHi,eyLo,eyHi,ezLo,ezHi;
+        enterRange(dx,W,exLo,exHi);
+        enterRange(dy,H,eyLo,eyHi);
+        enterRange(dz,D,ezLo,ezHi);
+        for(int z=0;z<D;++z) for(int y=0;y<H;++y) for(int x=0;x<W;++x) {
             int64_t ax=winCX+x,ay=winCY+y,az=winCZ+z;
-            if (m_probesEnabled) {
+            if(m_probesEnabled && persistProbes) {
                 int slot=windowChunkIndex(x,y,z);
-                const int64_t oldAX=m_packedCX+mod(x+dx,winChunksX);
-                const int64_t oldAY=m_packedCY+mod(y+dy,winChunksY);
-                const int64_t oldAZ=m_packedCZ+mod(z+dz,winChunksZ);
-                // Only chunks that actually leave the window need to enter
-                // the persistence map. The old loop inserted every live
-                // chunk (up to 32768 entries, each 8 KB) on every one-chunk
-                // slide, then the cache cap threw most of it away.
-                const bool leaving = oldAX<winCX || oldAX>=winCX+winChunksX ||
-                                     oldAY<winCY || oldAY>=winCY+winChunksY ||
-                                     oldAZ<winCZ || oldAZ>=winCZ+winChunksZ;
+                const int64_t oldAX=m_packedCX+mod(x+dx,W);
+                const int64_t oldAY=m_packedCY+mod(y+dy,H);
+                const int64_t oldAZ=m_packedCZ+mod(z+dz,D);
+                const bool leaving = oldAX<winCX || oldAX>=winCX+W ||
+                                     oldAY<winCY || oldAY>=winCY+H ||
+                                     oldAZ<winCZ || oldAZ>=winCZ+D;
                 if (leaving) {
                     const I64Key oldKey{oldAX,oldAY,oldAZ};
                     std::array<float4,PROBES_PER_CHUNK>& c=probeCache[oldKey];
@@ -991,7 +1044,8 @@ void World::rebuildWindow() {
                                 PROBES_PER_CHUNK*sizeof(float4));
                 }
             }
-            if(ax<m_packedCX || ax>=m_packedCX+winChunksX || ay<m_packedCY || ay>=m_packedCY+winChunksY || az<m_packedCZ || az>=m_packedCZ+winChunksZ) {
+            const bool entering=(x>=exLo&&x<exHi)||(y>=eyLo&&y<eyHi)||(z>=ezLo&&z<ezHi);
+            if(entering) {
                 // entering chunk: clear the stale mirror NOW (the leaving
                 // chunk's voxels must not render at the new position) and
                 // queue it -- the stream fills it over the next frames while
@@ -1003,7 +1057,7 @@ void World::rebuildWindow() {
                 m_streamQueue.push_back(slot);m_streamSorted=false;
             } else if(x==0 || y==0 || z==0 || x==winChunksX-1 || y==winChunksY-1 || z==winChunksZ-1)
                 m_pendingMesh.push_back(windowChunkIndex(x,y,z));
-            if((x&31)==31)m_preparedChunks.store((z*winChunksY+y)*winChunksX+x+1,std::memory_order_relaxed);
+            if((x&31)==31)m_preparedChunks.store((z*H+y)*W+x+1,std::memory_order_relaxed);
         }
     } else {
         ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
@@ -1011,6 +1065,18 @@ void World::rebuildWindow() {
         m_slotHasSub.assign(m_slotHasSub.size(),0);
         m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();m_forcedMesh.clear();
         m_streamQueue.clear(); // a full rebuild fills everything synchronously
+        m_deferredQueue.clear();
+        m_slotNeedsLoad.assign(winMeta.size(),0);
+        m_slotDeferred.assign(winMeta.size(),0);
+        m_highSpeed=false;m_catchUp=false;m_cellReadyDirty=true;
+        if(m_probesEnabled&&m_probesUploaded){
+            // full reassignment: make the host mirror authoritative again
+            // and let syncGPU upload it in one pass
+            std::fill(winProbes.begin(),winProbes.end(),float4{0.f,0.f,0.f,0.f});
+            m_probeInvalid.assign(m_probeInvalid.size(),0);
+            m_pendingProbeSlots.clear();m_pendingProbeClear.clear();
+            m_probesUploaded=false;
+        }
         for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
             rebuildWindowChunk(i);m_pendingMesh.push_back(i);
             if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
@@ -1040,6 +1106,10 @@ void World::prepareWindow() {
 // ---- streaming window fill (slides): the entering chunks rebuild a slice
 // at a time while the far LOD covers the gap (see traceFar's cellReady path)
 void World::clearWindowSlot(int slot) {
+    if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
+        m_slotNeedsLoad[slot]=1;m_slotDeferred[slot]=0;
+    }
+    m_cellReadyDirty=true;
     if(slot<0||slot>=(int)m_slotHasSub.size()||m_slotHasSub[slot]) {
         freeSlotPool(slot); // return sub-grid pool slots, reset the subdiv table
         if(slot>=0&&slot<(int)m_slotHasSub.size())m_slotHasSub[slot]=0;
@@ -1056,39 +1126,168 @@ void World::clearWindowSlot(int slot) {
         // full upload; mark it invalid instead of paying a 16 MB memset for
         // every entering slab. The device probe is still zeroed in one
         // batched kernel at sync time.
+        if(m_highSpeed && slot>=0&&slot<(int)m_probeInvalid.size()) {
+            m_probeInvalid[slot]=1;
+        } else {
             std::fill(winProbes.begin()+(size_t)slot*PROBES_PER_CHUNK,
                       winProbes.begin()+(size_t)(slot+1)*PROBES_PER_CHUNK,
                       float4{0.f,0.f,0.f,0.f});
             if(slot>=0&&slot<(int)m_probeInvalid.size())m_probeInvalid[slot]=0;
+        }
         m_pendingProbeClear.push_back(slot);
     }
 }
-void World::streamWindow(float budgetMs) {
-    if(m_streamQueue.empty())return;
-    if(!m_streamSorted) { // near-the-view first: the player looks at closeby
+// ---- fast-movement streaming policy -------------------------------------
+// The chunk AABB is tested against the camera frustum (conservatively: an
+// AABB is visible when it is not entirely outside any frustum plane). This
+// is the same idea as surface/face culling, lifted to whole chunks: when the
+// view races through the world, chunks behind or beside the camera are
+// parked instead of being generated and uploaded just to be invisible.
+bool World::slotVisible(int slot) const {
+    if(!m_viewFrustumValid)return true;
+    int wx,wy,wz;windowChunkCoords(slot,wx,wy,wz);
+    const float3 mn=f3((float)(wx*CHUNK),(float)(wy*CHUNK),(float)(wz*CHUNK));
+    const float3 mx=mn+f3((float)CHUNK,(float)CHUNK,(float)CHUNK);
+    const float3 c=(mn+mx)*0.5f;
+    const float3 e=(mx-mn)*0.5f;
+    const float3 d=c-m_viewEye;
+    const float3 f=m_viewForward, r=m_viewRight, u=m_viewUp;
+    const float x=dot3(d,r), y=dot3(d,u), z=dot3(d,f);
+    const float ex=e.x*fabsf(r.x)+e.y*fabsf(r.y)+e.z*fabsf(r.z);
+    const float ey=e.x*fabsf(u.x)+e.y*fabsf(u.y)+e.z*fabsf(u.z);
+    const float ez=e.x*fabsf(f.x)+e.y*fabsf(f.y)+e.z*fabsf(f.z);
+    // entirely behind the eye
+    if(z+ez<=0.f)return false;
+    // side/top/bottom planes: x <= tanX*z, -x <= tanX*z, ...
+    const float tx=m_viewTanHalfFovY*m_viewAspect;
+    const float ty=m_viewTanHalfFovY;
+    if(x-tx*z-(ex+tx*ez)>0.f)return false;   // right
+    if(-x-tx*z-(ex+tx*ez)>0.f)return false;  // left
+    if(y-ty*z-(ey+ty*ez)>0.f)return false;   // top
+    if(-y-ty*z-(ey+ty*ez)>0.f)return false;  // bottom
+    return true;
+}
+bool World::slotShouldStrongLoad(int slot) const {
+    if(!m_highSpeed||!m_viewFrustumValid)return true;
+    // Always keep the chunk under the eye: the collision queries and the
+    // first visible voxels live there, and it is loaded exactly once.
+    int wx,wy,wz;windowChunkCoords(slot,wx,wy,wz);
+    const int ex=(int)floorf(m_viewEye.x/CHUNK);
+    const int ey=(int)floorf(m_viewEye.y/CHUNK);
+    const int ez=(int)floorf(m_viewEye.z/CHUNK);
+    if(wx==ex&&wy==ey&&wz==ez)return true;
+    return slotVisible(slot);
+}
+void World::compactDeferredQueue() {
+    if(m_deferredQueue.size()<2)return;
+    // Slots can be reused by ring rotation while an older deferred entry is
+    // still queued. Sort+unique collapses those stale duplicates cheaply;
+    // actual order does not matter because the stream re-sorts on release.
+    std::sort(m_deferredQueue.begin(),m_deferredQueue.end());
+    m_deferredQueue.erase(std::unique(m_deferredQueue.begin(),m_deferredQueue.end()),
+                          m_deferredQueue.end());
+    size_t w=0;
+    for(int slot:m_deferredQueue) {
+        if(slot<0||slot>=(int)m_slotDeferred.size())continue;
+        if(!m_slotDeferred[slot]||!m_slotNeedsLoad[slot])continue;
+        m_deferredQueue[w++]=slot;
+    }
+    m_deferredQueue.resize(w);
+}
+size_t World::deferredChunkLoads() const {
+    size_t n=0;
+    for(int slot:m_deferredQueue) {
+        if(slot<0||slot>=(int)m_slotDeferred.size())continue;
+        if(m_slotDeferred[slot]&&m_slotNeedsLoad[slot])++n;
+    }
+    return n;
+}
+void World::releaseDeferredLoads() {
+    if(m_deferredQueue.empty())return;
+    compactDeferredQueue();
+    for(int slot:m_deferredQueue) {
+        if(slot<0||slot>=(int)m_slotDeferred.size())continue;
+        if(!m_slotDeferred[slot]||!m_slotNeedsLoad[slot])continue;
+        m_slotDeferred[slot]=0;
+        m_streamQueue.push_back(slot);
+    }
+    m_deferredQueue.clear();
+    m_streamSorted=false;
+    m_cellReadyDirty=true;
+    if(!m_streamQueue.empty())m_catchUp=true;
+}
+void World::promoteVisibleDeferred() {
+    if(m_deferredQueue.empty())return;
+    if(!m_viewFrustumValid){compactDeferredQueue();return;}
+    size_t w=0;bool any=false;
+    for(int slot:m_deferredQueue) {
+        if(slot<0||slot>=(int)m_slotDeferred.size())continue;
+        if(!m_slotDeferred[slot]||!m_slotNeedsLoad[slot])continue;
+        if(slotShouldStrongLoad(slot)) {
+            m_slotDeferred[slot]=0;
+            m_streamQueue.push_back(slot);
+            any=true;
+        } else {
+            m_deferredQueue[w++]=slot;
+        }
+    }
+    m_deferredQueue.resize(w);
+    if(any){m_streamSorted=false;m_cellReadyDirty=true;}
+}
+void World::streamWindow(float budgetMs, bool forceAll) {
+    // A non-streaming sync (tests, offline renderers, load screen upload)
+    // always drains everything, regardless of the current velocity.
+    if(!m_deferredQueue.empty()) {
+        if(forceAll||!m_highSpeed) releaseDeferredLoads();
+        else if(m_deferredPromotePending) promoteVisibleDeferred();
+    }
+    m_deferredPromotePending=false;
+    if(m_streamQueue.empty()) {
+        if(m_deferredQueue.empty())m_catchUp=false;
+        return;
+    }
+    if(!m_streamSorted) { // visible and near-the-view first: pop_back() takes it
         const float vx=m_viewPosition.x/CHUNK,vy=m_viewPosition.y/CHUNK,vz=m_viewPosition.z/CHUNK;
         std::sort(m_streamQueue.begin(),m_streamQueue.end(),[&](int a,int b){
             int ax,ay,az,bx,by,bz;windowChunkCoords(a,ax,ay,az);windowChunkCoords(b,bx,by,bz);
             float da=(ax+0.5f-vx)*(ax+0.5f-vx)+(ay+0.5f-vy)*(ay+0.5f-vy)+(az+0.5f-vz)*(az+0.5f-vz);
             float db=(bx+0.5f-vx)*(bx+0.5f-vx)+(by+0.5f-vy)*(by+0.5f-vy)+(bz+0.5f-vz)*(bz+0.5f-vz);
-            return da>db; // descending: pop_back() takes the closest
+            // Make frustum-visible chunks sort as "closer" so pop_back()
+            // picks them first: the loader is not purely proximity-driven
+            // even at walking speed.
+            if(!forceAll&&m_viewFrustumValid) {
+                if(!slotVisible(a))da+=1e9f;
+                if(!slotVisible(b))db+=1e9f;
+            }
+            return da>db; // descending: pop_back() takes the most urgent
         });
         m_streamSorted=true;
     }
     auto t0=std::chrono::steady_clock::now();
     while(!m_streamQueue.empty()) {
         int slot=m_streamQueue.back();m_streamQueue.pop_back();
+        if(slot<0||slot>=(int)m_slotNeedsLoad.size())continue;
+        if(!m_slotNeedsLoad[slot]||m_slotDeferred[slot])continue;
+        if(!forceAll&&m_highSpeed&&!slotShouldStrongLoad(slot)) {
+            m_slotDeferred[slot]=1;
+            m_deferredQueue.push_back(slot);
+            m_cellReadyDirty=true;
+            continue;
+        }
         rebuildWindowChunk(slot);
         if(std::chrono::duration<double,std::milli>(
                std::chrono::steady_clock::now()-t0).count()>=budgetMs)break;
     }
+    if(m_streamQueue.empty()&&m_deferredQueue.empty())m_catchUp=false;
 }
 // one bit per 8x8x8-chunk acceleration cell of the window; 1 = the fine
 // geometry is built (traceFar skips the cell), 0 = render the far proxy.
 // Matches traceFar's addressing: (windowChunk + originMod) / span.
 void World::updateCellReady(bool forceReplace) {
-    if(m_streamQueue.empty()) {
+    if(!forceReplace&&!m_cellReadyDirty)return;
+    if(m_streamQueue.empty()&&m_deferredQueue.empty()) {
         if(m_cellReadyOn||forceReplace){rt_set_cell_ready(nullptr,0,0,0,0,nullptr);m_cellReadyOn=false;}
+        m_cellReadyDirty=false;
         return;
     }
     // Fine streaming readiness is per chunk. Reusing RT3's 8-chunk cell
@@ -1102,15 +1301,21 @@ void World::updateCellReady(bool forceReplace) {
                       (mod3[1]+winChunksY+span-1)/span,
                       (mod3[2]+winChunksZ+span-1)/span};
     std::vector<uint64_t> mask(((size_t)dim[0]*dim[1]*dim[2]+63)/64,~0ull);
-    for(int slot:m_streamQueue) {
+    auto markMissing=[&](int slot){
+        if(slot<0||slot>=(int)m_slotNeedsLoad.size()||!m_slotNeedsLoad[slot])return;
         int x,y,z;windowChunkCoords(slot,x,y,z);
         size_t bit=(((size_t)((mod3[2]+z)/span)*dim[1]+
                      (size_t)((mod3[1]+y)/span))*dim[0]+
                     (size_t)((mod3[0]+x)/span));
         mask[bit>>6]&=~(1ull<<(bit&63));
+    };
+    for(int slot:m_streamQueue) markMissing(slot);
+    for(int slot:m_deferredQueue) {
+        if(slot>=0&&slot<(int)m_slotDeferred.size()&&m_slotDeferred[slot])
+            markMissing(slot);
     }
     rt_set_cell_ready(mask.data(),dim[0],dim[1],dim[2],span,mod3);
-    m_cellReadyOn=true;
+    m_cellReadyOn=true;m_cellReadyDirty=false;
 }
 void World::setLOD(bool enabled,int start,int radius) {
     start=std::max(2,std::min(128,start));radius=std::max(16,std::min(1024,radius));
@@ -1124,8 +1329,36 @@ void World::setLOD(bool enabled,int start,int radius) {
 void World::setViewPosition(float3 position) {
     m_viewSpecified=true;
     m_viewWinCX=winCX;m_viewWinCY=winCY;m_viewWinCZ=winCZ;
+    m_viewEye=position; // exact eye for frustum culling (m_viewPosition is snapped)
     position=f3(floorf(position.x/CHUNK)*CHUNK+4,floorf(position.y/CHUNK)*CHUNK+4,floorf(position.z/CHUNK)*CHUNK+4);
-    if(len3(position-m_viewPosition)>.01f){m_viewPosition=position;m_viewChanged=true;}
+    if(len3(position-m_viewPosition)>.01f){m_viewPosition=position;m_viewChanged=true;m_streamSorted=false;}
+}
+void World::setViewFrustum(float3 forward, float tanHalfFovY, float aspect) {
+    if(len3(forward)>1e-6f) {
+        const float3 nf=norm3(forward);
+        if(len3(nf-m_viewForward)>1e-4f){
+            m_viewForward=nf;
+            float3 r=cross3(nf,f3(0,1,0));
+            if(len3(r)<1e-5f)r=f3(1,0,0);else r=norm3(r);
+            m_viewRight=r;
+            m_viewUp=norm3(cross3(r,nf));
+            m_streamSorted=false;
+            m_deferredPromotePending=true;
+        }
+    }
+    m_viewTanHalfFovY=std::max(0.01f,std::min(4.f,tanHalfFovY));
+    m_viewAspect=std::max(0.05f,std::min(16.f,aspect));
+    m_viewFrustumValid=true;
+}
+void World::setViewVelocity(float3 velocity) {
+    m_viewVelocity=velocity;
+    const float speed=len3(velocity);
+    if(!m_highSpeed) {
+        if(speed>STREAM_HIGH_SPEED_ENTER){m_highSpeed=true;probeCache.clear();}
+    } else if(speed<STREAM_HIGH_SPEED_EXIT) {
+        m_highSpeed=false;
+        releaseDeferredLoads();
+    }
 }
 int World::chunkLODLevel(int slot) const {
     if(!m_lodEnabled)return 0;
@@ -1434,7 +1667,10 @@ void World::syncGPU(bool stream) {
     // slides stream in: entering chunks rebuild a frame slice at a time in
     // the game (stream), or all at once for tests/offline renderers
     phaseStart=std::chrono::steady_clock::now();
-    streamWindow(stream ? 10.f : 1e9f);
+    const float streamBudget=!stream?1e9f:
+        (m_highSpeed?STREAM_FAST_BUDGET_MS:
+         (m_catchUp?STREAM_CATCHUP_BUDGET_MS:STREAM_NORMAL_BUDGET_MS));
+    streamWindow(streamBudget,!stream);
     if(reportSyncStats)streamMs=markPhase(phaseStart);
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
                   m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
