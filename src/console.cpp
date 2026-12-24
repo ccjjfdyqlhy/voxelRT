@@ -59,8 +59,9 @@ void logPush(const char* s, int kind) {
     l.kind = (unsigned char)kind;
     g_logNext = (g_logNext + 1) % LOG_CAP;
     if (g_logCount < LOG_CAP) ++g_logCount;
-    // a new line only matters when the view sticks to the newest; a scrolled
-    // -back log keeps its position (the content under it stays stable)
+    // A scrolled-back view follows the same lines: hide the newly arrived
+    // line as well so the content under the reader does not jump.
+    if (g_logScroll > 0) ++g_logScroll;
 }
 
 // ------------------------------------------------------------ registry
@@ -167,6 +168,7 @@ void cmdEcho(int argc, char** argv) {
 
 // ------------------------------------------------------------ execution
 void execute(char* line) {
+    g_logScroll = 0;               // Enter always snaps back to the newest
     logPush(line, 2);
     while (*line == '/') ++line;   // tolerate a leading slash
     char* argv[16];
@@ -174,7 +176,6 @@ void execute(char* line) {
     if (argc == 0) return;
     int idx = findCmd(argv[0]);
     if (idx >= 0) {
-        g_logScroll = 0;           // executed: back to the newest
         g_cmds[(size_t)idx].run(argc, argv);
         return;
     }
@@ -537,6 +538,10 @@ void consoleDraw() {
     int maxLines = (int)(((float)g_winH * 0.52f) / (float)lineH);
     if (maxLines < 4) maxLines = 4;
     if (maxLines > 18) maxLines = 18;
+    int maxScroll = g_logCount - maxLines;
+    if (maxScroll < 0) maxScroll = 0;
+    if (g_logScroll > maxScroll) g_logScroll = maxScroll;
+    if (g_logScroll < 0) g_logScroll = 0;
     const int hintH = lineH;
     const int inH = lineH + 12;
     // visible log lines: scrolled-back view shows a shorter window from an
@@ -571,7 +576,9 @@ void consoleDraw() {
         else if (l.kind == 2) { r = 0.55f; g = 0.85f; b = 0.78f; }
         else if (l.kind == 3) { r = 0.35f; g = 0.92f; b = 0.80f; }
         setCol(r, g, b, a);
-        drawText(x + 14.f, yLog + (float)(shown - 1 - i) * lineH + 3.f,
+        // i = 0 is the newest line and belongs at the bottom, just above
+        // the hint/input; older lines stack upward (GL y grows upward).
+        drawText(x + 14.f, yLog + (float)i * lineH + 3.f,
                  scale, l.s);
     }
 
