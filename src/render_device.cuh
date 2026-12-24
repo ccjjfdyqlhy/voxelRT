@@ -564,6 +564,7 @@ __device__ bool traceScene(const WorldGPU& w,const Ray& ray,Hit& hit,float maxDi
 
 __device__ inline float2 f2(float x, float y) { return make_float2(x, y); }
 __device__ inline float2 operator+(float2 a, float2 b) { return f2(a.x+b.x, a.y+b.y); }
+__device__ inline float2 operator-(float2 a, float2 b) { return f2(a.x-b.x, a.y-b.y); }
 __device__ inline float2 operator*(float2 a, float s) { return f2(a.x*s, a.y*s); }
 __device__ inline float  fract1(float x) { return x - floorf(x); }
 __device__ inline float3 fract3(float3 a) { return f3(fract1(a.x), fract1(a.y), fract1(a.z)); }
@@ -1187,7 +1188,159 @@ __device__ inline float3 eclipseDrawMoon(const SkyParams& s, float3 d,
     return s.moonCol * tint * (albedo * (phaseMask + earthshine) * sPow * 2.2f);
 }
 
-// ---------------- Classic + Eclipse skyGradient entry
+// ---------------- Revelation Shaders atmosphere (temp/shaders)
+// Direct port of lib/atmosphere/Common.glsl + program/atmosphere/SkyView.comp:
+// Preetham turbidity aerosols, exponential Rayleigh/Mie density, triangular
+// ozone layer, Hillaire-style multi-scattering approximation. The world uses
+// the existing planetary constants (blocks treated as metres) so the horizon
+// curvature and scale heights match the Eclipse model.
+
+__device__ inline float3 revMieScatteringCoeff(float turbidity) {
+    float t = exp2f(turbidity);
+    return f3(fmaxf(-7.67542206226e-6f + 7.71550875198e-6f * t, 0.f),
+              fmaxf(-8.22772032997e-6f + 8.27069152678e-6f * t, 0.f),
+              fmaxf(-1.21707541321e-5f + 1.22343187466e-5f * t, 0.f));
+}
+
+__device__ inline float3 revAtmoDensityAlt(float alt) {
+    float r = expf(-alt * (1.f / 8.0e3f));
+    float m = expf(-alt * (1.f / 1.4e3f));
+    float o = clampf(1.f - fabsf(alt - 2.5e4f) * (1.f / 1.5e4f), 0.f, 1.f);
+    return f3(r, m, o);
+}
+
+__device__ inline bool revRsiAlt(float alt, float3 dir, float sphereAlt,
+                                 float& t0, float& t1) {
+    float R = kAtmoPlanetR;
+    float b = (R + alt) * dir.y;
+    float diff = alt - sphereAlt;
+    float c = diff * (2.f * R + alt + sphereAlt);
+    float disc = b * b - c;
+    if (disc < 0.f) { t0 = t1 = -1.f; return false; }
+    float sd = sqrtf(disc);
+    t0 = -b - sd;
+    t1 = -b + sd;
+    return t1 >= 0.f;
+}
+
+__device__ inline float revAltAt(float alt0, float3 dir, float t) {
+    float r0 = kAtmoPlanetR + alt0;
+    float dy = 2.f * r0 * dir.y * t + t * t;
+    float r = sqrtf(fmaxf(r0 * r0 + dy, 1.f));
+    return alt0 + dy / (r + r0);
+}
+
+__device__ inline float3 revOpticalDepthAlt(float alt0, float3 dir,
+                                            const AtmoParams& a, int steps) {
+    float t0, t1;
+    if (!revRsiAlt(alt0, dir, a.revThickness, t0, t1) || t1 <= 0.f)
+        return f3(0.f, 0.f, 0.f);
+    float start = fmaxf(t0, 0.f);
+    float ds = (t1 - start) / (float)steps;
+    float3 air = f3(0.f, 0.f, 0.f);
+    for (int i = 0; i < steps; ++i) {
+        float alt = fmaxf(0.f, revAltAt(alt0, dir, start + ((float)i + 0.5f) * ds));
+        air += revAtmoDensityAlt(alt);
+    }
+    air *= ds;
+    const float3 kR = f3(8.059375432e-6f, 1.671209429e-5f, 4.080133294e-5f);
+    const float3 kM = revMieScatteringCoeff(a.revTurbidity);
+    const float3 kO = f3(8.304280072e-7f, 1.314911970e-6f, 5.440679729e-8f);
+    return kR * air.x + kM * air.y + kO * air.z;
+}
+
+__device__ inline float3 revTransmittanceAlt(float alt0, float3 dir,
+                                             const AtmoParams& a, int steps) {
+    float3 od = revOpticalDepthAlt(alt0, dir, a, steps);
+    return f3(expf(-od.x), expf(-od.y), expf(-od.z));
+}
+
+__device__ inline float3 revAtmosphere(const SkyParams& s, float3 d,
+                                       float jitter, float3& transOut) {
+    const AtmoParams& a = s.atmo;
+    float eyeAlt = fmaxf(0.f, s.eyeYAbs - 64.f);
+    const float3 kR = f3(8.059375432e-6f, 1.671209429e-5f, 4.080133294e-5f);
+    const float3 kM = revMieScatteringCoeff(a.revTurbidity) * 0.9f;
+    const float3 kO = f3(8.304280072e-7f, 1.314911970e-6f, 5.440679729e-8f);
+
+    float tA0, tA1;
+    if (!revRsiAlt(eyeAlt, d, a.revThickness, tA0, tA1)) {
+        transOut = f3(1.f, 1.f, 1.f);
+        return f3(0.f, 0.f, 0.f);
+    }
+    float sd0 = fmaxf(tA0, 0.f);
+    float sd1 = tA1;
+    bool groundHit = false;
+    float tP0, tP1;
+    if (revRsiAlt(eyeAlt, d, 0.f, tP0, tP1) && tP0 > 0.f) {
+        if (tP0 < sd1) { sd1 = tP0; groundHit = true; }
+    }
+    if (sd1 <= sd0) { transOut = f3(1.f, 1.f, 1.f); return f3(0.f, 0.f, 0.f); }
+
+    const int iSteps = max(4, min(a.skySteps, 24));
+    const int jSteps = 4;
+    float stepSize = (sd1 - sd0) / (float)iSteps;
+
+    float cosSun = dot3(d, s.sunDir);
+    float pSm = skyMiePhase(cosSun, a.mieAnisotropy);
+    float pR = 0.0596831f * (1.f + cosSun * cosSun); // 3/(16pi)*(1+mu^2)
+
+    float3 scatSun = f3(0.f, 0.f, 0.f);
+    float3 scatAmb = f3(0.f, 0.f, 0.f);
+    transOut = f3(1.f, 1.f, 1.f);
+    float3 ambCol = s.ambientSky;
+
+    for (int i = 0; i < iSteps; ++i) {
+        float t = sd0 + ((float)i + 0.34f * jitter) * stepSize;
+        float alt = fmaxf(0.f, revAltAt(eyeAlt, d, t));
+        float3 dens = revAtmoDensityAlt(alt);
+        float3 air = dens * stepSize;
+        float3 od = kR * air.x + kM * air.y + kO * air.z;
+        float3 stepT = f3(expf(-od.x), expf(-od.y), expf(-od.z));
+        float3 frac = f3(
+            od.x > 1e-6f ? (1.f - stepT.x) / od.x : 1.f,
+            od.y > 1e-6f ? (1.f - stepT.y) / od.y : 1.f,
+            od.z > 1e-6f ? (1.f - stepT.z) / od.z : 1.f);
+        float3 vis = transOut * frac;
+
+        float3 sunT = revTransmittanceAlt(alt, s.sunDir, a, jSteps);
+        float3 sScat = kR * (air.x * pR) + kM * (air.y * pSm);
+        // HaringPro/Hillaire multiple-scattering approximation: a second
+        // isotropic (uniform phase) order attenuated along the sun path.
+        float3 ms = (kR * air.x + kM * air.y) * (0.18f * (1.f - expf(-2.f * air.x - 1.5f * air.y)));
+        scatSun += (sScat * sunT + ms * ambCol) * vis;
+
+        float3 aScat = kR * air.x + kM * air.y;
+        scatAmb += aScat * vis;
+        transOut = transOut * stepT;
+    }
+
+    float sunEcl = a.customMoon
+        ? lerpf(1.f, s.eclipseFactor, smoothstepf(-1.f, 0.175f, d.y))
+        : 1.f;
+    float3 sunBase = blackbodyColor(a.sunTemp) * (28.f * sunEcl);
+    float3 col = scatSun * sunBase * a.skyBrightness +
+                 s.ambientSky * (0.48f * a.skyBrightness);
+
+    if (groundHit) {
+        float3 gcol = a.skyGround ? f3(0.08f, 0.09f, 0.10f) : f3(0.25f, 0.24f, 0.22f);
+        col += gcol * s.ambientSky * (0.65f * a.skyBrightness);
+    }
+
+    // Revelation overcast: flatten the sky and tint toward cloud grey.
+    if (s.overcast > 0.f) {
+        float lum = dot3(col, f3(0.299f, 0.587f, 0.114f));
+        float3 ov = f3(lum, lum, lum) * f3(0.82f, 0.85f, 0.92f) +
+                    s.sunCol * (s.daylight * 0.08f);
+        float w = clampf(s.overcast * (1.f - expf(-3.f * fmaxf(-d.y + 0.9f, 0.f))), 0.f, 1.f) * 0.85f;
+        col = lerp3(col, ov, w);
+    }
+    // Calibrated for VoxelRT2's fixed exposure (the shader's 128x sky scale
+    // is folded into the port; 0.38 keeps the horizon blue rather than clipped).
+    return col * 0.38f;
+}
+
+// ---------------- Classic + Eclipse + Revelation skyGradient entry
 __device__ float3 skyGradient(const SkyParams& s, float3 d, uint32_t* seedOpt = nullptr) {
     if (s.atmo.model == ATMO_CLASSIC) {
         float t = clampf(d.y * 0.5f + 0.5f, 0.f, 1.f);
@@ -1218,6 +1371,28 @@ __device__ float3 skyGradient(const SkyParams& s, float3 d, uint32_t* seedOpt = 
                 col += f3(1.f, 1.f, 1.f) * ((h - 0.9985f) / 0.0015f) *
                        (0.3f - s.daylight) * 2.2f;
         }
+        return col;
+    }
+
+    // ---- Revelation physical sky (direct port of temp/shaders)
+    if (s.atmo.model == ATMO_REVELATION) {
+        float jitter = seedOpt ? rnd(*seedOpt) : 0.5f;
+        float3 trans;
+        float3 col = revAtmosphere(s, d, jitter, trans);
+        float atmoGround = 1.f - exp2f(-50.f * powf(clampf(d.y + 0.025f, 0.f, 1.f), 2.f));
+        float clearVis = 1.f - s.overcast * 0.92f;
+        float3 celestial = f3(0.f, 0.f, 0.f);
+        float occludeStars = 1.f;
+        if (s.atmo.customMoon)
+            celestial += eclipseCorona(d, s.sunDir, s.moonDir, s.atmo.sunSize);
+        celestial += eclipseDrawSun(dot3(d, s.sunDir), s.sunCol * s.eclipseFactor, s.atmo.sunSize);
+        celestial += eclipseDrawMoon(s, d, occludeStars);
+        celestial += eclipseStars(s, d) * occludeStars;
+        // Use transmittance directly; the moon/stars are already trans-scaled
+        // by their own analytic attenuation in eclipseDrawMoon.
+        col += celestial * trans * (atmoGround * clearVis);
+        if (s.atmo.auroraMode != AURORA_OFF)
+            col += eclipseAurora(s, d, jitter);
         return col;
     }
 
@@ -1602,10 +1777,15 @@ __device__ inline float ecCumulonimbusShape(int lod, float3 pos, float minY, flo
     return fmaxf(sOut - erosion * 0.5f, 0.f);
 }
 
+__device__ inline float revCloudShadow(const SkyParams& s, float3 worldPos,
+                                       float density, float towers);
+
 // Fast 2D cloud shadow on terrain & volumetric fog (GetCloudShadow in volumetricClouds.glsl)
 __device__ inline float eclipseCloudShadow(const SkyParams& s, float3 worldPos,
                                            float cloudDensity,
                                            float cloudTowers) {
+    if (s.atmo.model == ATMO_REVELATION)
+        return revCloudShadow(s, worldPos, cloudDensity, cloudTowers);
     const AtmoParams& a = s.atmo;
     if (a.cloudShadowAmount <= 1e-4f) return 1.f;
     float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
@@ -1945,12 +2125,366 @@ __device__ void eclipseCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
     }
 }
 
+// ---------------- Revelation volumetric clouds (temp/shaders/lib/atmosphere/clouds)
+// Shape follows Shape.glsl: low-level cumulus density from a cloud map and
+// vertical gradient, high-level curl-noise cirrus/cirrocumulus, and
+// altostratus. Lighting follows Render.glsl: low-step sunlight optical depth,
+// HaringPro multiple-scattering approximation and dual-lobe phase.
+
+__device__ inline float revCumulusTop(const AtmoParams& a) {
+    return a.cloudL0Height + fmaxf(a.cloudL0Tallness, 1.f);
+}
+
+__device__ inline float revLayerDensity(int layer, float3 p, const SkyParams& s,
+                                        float densityScale, int lod, float towerBoost = 0.f) {
+    const AtmoParams& a = s.atmo;
+    float wind = s.windTime * 0.02f;
+
+    if (layer == 0 || layer == 1) {
+        bool low = (layer == 0);
+        float base = low ? a.cloudL0Height : a.cloudL1Height;
+        float thick = fmaxf(low ? a.cloudL0Tallness : a.cloudL1Tallness, 1.f);
+        float cov = (low ? a.cloudL0Coverage : a.cloudL1Coverage) +
+                    clampf(towerBoost, 0.f, 1.f) * 0.55f;
+        bool enabled = low ? (a.cloudL0Enabled != 0) : (a.cloudL1Enabled != 0);
+        if (!enabled || cov <= 1e-4f) return 0.f;
+        if (p.y < base || p.y > base + thick) return 0.f;
+        float sc = low ? a.cloudL0Scale : a.cloudL0Scale * 0.55f;
+        float ang = low ? 20.f : 40.f;
+        float ar = ang * 0.0174532925f;
+        float2 wo = f2(cosf(ar) * wind * (low ? 0.35f : 0.55f),
+                       sinf(ar) * wind * (low ? 0.35f : 0.55f));
+        float2 xz = f2(p.x, p.z) - wo;
+        float scale = 0.0020f * fmaxf(sc, 0.05f);
+        float n1 = vnoise2(xz * scale);
+        float n2 = vnoise2(f2(xz.x * scale * 2.45f + 13.7f,
+                             xz.y * scale * 2.45f + 7.1f));
+        float n3 = vnoise2(f2(xz.x * scale * 5.6f + 3.3f,
+                             xz.y * scale * 5.6f + 19.1f));
+        float warp = vnoise2(f2(xz.x * scale * 0.55f + 31.1f,
+                               xz.y * scale * 0.55f + 17.3f)) - 0.5f;
+        float field = n1 * 0.54f + n2 * 0.29f + n3 * 0.17f + warp * 0.20f;
+        float edge = 1.0f - clampf(cov, 0.f, 1.5f) * 0.72f;
+        float covMask = smoothstepf(edge, edge + 0.11f, field);
+        if (covMask <= 1e-4f) return 0.f;
+
+        float hf = clampf((p.y - base) / thick, 0.f, 1.f);
+        float type = vnoise2(f2(xz.x * scale * 0.55f + 5.2f,
+                               xz.y * scale * 0.55f + 9.4f));
+        float stratus = clampf(hf * 16.f, 0.f, 1.f) * (1.f - smoothstepf(0.08f, 0.20f, hf));
+        float stratocum = clampf(hf * 6.f, 0.f, 1.f) * (1.f - smoothstepf(0.20f, 0.60f, hf));
+        float cumulus = clampf(hf * 8.f, 0.f, 1.f) * (1.f - smoothstepf(0.68f, 1.0f, hf));
+        float vertical = lerpf(lerpf(stratus, stratocum, smoothstepf(0.f, 0.5f, type)),
+                               cumulus, smoothstepf(0.5f, 1.0f, type));
+        float dim = clampf(vertical * covMask * 1.35f, 0.f, 1.f);
+        if (dim <= 1e-3f) return 0.f;
+
+        float3 np = f3(p.x, p.y - hf * thick * 0.25f, p.z) *
+                    ((low ? 0.026f : 0.016f) * fmaxf(sc, 0.05f));
+        np = np + f3(wo.x, 0.f, wo.y) * 0.25f;
+        if (lod >= 1) {
+            float3 curl = f3(vnoise3(np * 1.9f) - 0.5f,
+                             vnoise3(np * 1.9f + f3(7.1f, 3.3f, 1.9f)) - 0.5f,
+                             vnoise3(np * 1.9f + f3(2.3f, 8.7f, 4.1f)) - 0.5f);
+            np = np + curl * (0.42f * covMask);
+        }
+        float bn = fbm3(np, 3);
+        float det = vnoise3(np * 3.7f + f3(11.3f, 4.7f, 8.9f));
+        float d = dim * 1.05f + (bn - 0.40f) * 1.15f -
+                  (1.0f - det) * 0.30f * (1.0f - dim);
+        if (d <= 0.001f) return 0.f;
+        // Crisp silhouette instead of a soft Gaussian smear: the detail
+        // erosion pushes the cloud boundary from ~0 to full density fast.
+        float shape = smoothstepf(0.015f, 0.21f, d);
+        float hfFade = smoothstepf(0.12f, 0.55f, hf);
+        float prof = lerpf(0.18f, 1.0f, hfFade);
+        float dens = shape * prof * (low ? 0.58f : 0.42f) *
+                     fmaxf(densityScale, 0.f) * clampf(cov, 0.f, 1.f);
+        return clampf(dens, 0.f, 1.f);
+    }
+
+    if (layer == 3) {
+        // Cirrus + cirrocumulus high planar sheet.
+        if (!a.cloudL3Enabled) return 0.f;
+        float cov = clampf(a.cloudL3Coverage, 0.f, 1.2f);
+        if (cov <= 1e-4f) return 0.f;
+        float layerH = a.cloudL3Height;
+        if (p.y < layerH - 4.f || p.y > layerH + 4.f) return 0.f;
+        float ar = 70.f * 0.0174532925f;
+        float2 wo = f2(cosf(ar) * wind * 0.9f, sinf(ar) * wind * 0.9f);
+        float2 q = f2(p.x, p.z) - wo;
+        float2 pos = q * 0.00034f;
+        float2 cw = f2(vnoise2(pos * 1.6f + f2(3.1f, 7.7f)),
+                       vnoise2(pos * 1.6f + f2(11.3f, 5.9f))) - f2(0.5f, 0.5f);
+        pos = pos + cw * 0.72f;
+        float n = vnoise2(pos) * 0.46f + vnoise2(pos * 2.6f + f2(1.7f, 4.1f)) * 0.32f +
+                  vnoise2(pos * 6.3f + f2(8.3f, 2.9f)) * 0.22f;
+        float th = 1.0f - cov * 0.95f;
+        float mask = smoothstepf(th, th + 0.11f, n);
+        float wisp = 0.42f + 0.58f * fabsf(sinf((n * 11.f + pos.x * 4.f)));
+        return mask * wisp * 0.72f * fmaxf(densityScale, 0.f);
+    }
+
+    if (layer == 2) {
+        // Altostratus sheet.
+        if (!a.cloudL2Enabled) return 0.f;
+        float cov = clampf(a.cloudL2Coverage + s.atmo.rainStrength * 0.25f, 0.f, 1.5f);
+        if (cov <= 1e-4f) return 0.f;
+        float layerH = a.cloudL2Height;
+        if (p.y < layerH - 3.f || p.y > layerH + 3.f) return 0.f;
+        float ar = 40.f * 0.0174532925f;
+        float2 q = f2(p.x, p.z) - f2(cosf(ar), sinf(ar)) * (wind * 0.55f);
+        float2 pos = q * 0.0011f;
+        float n = vnoise2(pos) * 0.55f + vnoise2(pos * 3.3f + f2(5.1f, 1.7f)) * 0.30f +
+                  vnoise2(pos * 7.1f + f2(2.3f, 6.9f)) * 0.15f;
+        float th = 1.0f - cov * 0.85f;
+        float mask = smoothstepf(th, th + 0.14f, n);
+        return mask * 0.30f * fmaxf(densityScale, 0.f);
+    }
+    return 0.f;
+}
+
+__device__ inline float revCloudShadow(const SkyParams& s, float3 worldPos,
+                                       float density, float towers) {
+    const AtmoParams& a = s.atmo;
+    if (a.cloudShadowAmount <= 1e-4f) return 1.f;
+    float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
+    if (lightDir.y <= 0.04f) return 1.f;
+    float od = 0.f;
+    // Low cumulus + large cumulus contributions at the height the sun ray
+    // crosses the layer mid-plane.
+    for (int layer = 0; layer < 2; ++layer) {
+        float base = layer == 0 ? a.cloudL0Height : a.cloudL1Height;
+        float thick = layer == 0 ? a.cloudL0Tallness : a.cloudL1Tallness;
+        if (base <= 0.f) continue;
+        float mid = base + thick * 0.4f;
+        float t = (mid - worldPos.y) / lightDir.y;
+        if (t <= 0.f || t > 900.f) continue;
+        float3 p = worldPos + lightDir * t;
+        od += revLayerDensity(layer, p, s, density, 0, towers) * (layer == 0 ? 1.7f : 1.2f);
+    }
+    if (a.cloudL3Enabled && a.cloudL3Coverage > 0.02f) {
+        float t = (a.cloudL3Height - worldPos.y) / lightDir.y;
+        if (t > 0.f && t < 1500.f) {
+            float3 p = worldPos + lightDir * t;
+            od += revLayerDensity(3, p, s, density, 0) * 0.9f;
+        }
+    }
+    if (a.cloudL2Enabled && a.cloudL2Coverage > 0.02f) {
+        float t = (a.cloudL2Height - worldPos.y) / lightDir.y;
+        if (t > 0.f && t < 1200.f) {
+            float3 p = worldPos + lightDir * t;
+            od += revLayerDensity(2, p, s, density, 0) * 0.8f;
+        }
+    }
+    float trans = expf(-od * 2.1f);
+    float strength = clampf(a.cloudShadowAmount, 0.f, 1.f);
+    return lerpf(1.f, trans, strength);
+}
+
+__device__ inline void revMarchCloudSlab(int layer, const SkyParams& s,
+                                         float3 ro, float3 rd, float tMax,
+                                         uint32_t& seed, float density,
+                                         float3 sunScat, float3 skyScat,
+                                         float3 hazeCol, float phase,
+                                         float3& outL, float& outT, float towers = 0.f) {
+    outL = f3(0.f, 0.f, 0.f);
+    outT = 1.f;
+    const AtmoParams& a = s.atmo;
+    float base = layer == 0 ? a.cloudL0Height : a.cloudL1Height;
+    float thick = fmaxf(layer == 0 ? a.cloudL0Tallness : a.cloudL1Tallness, 1.f);
+    float minY = base, maxY = base + thick;
+    float roy = ro.y + s.originY;
+    float tA, tB;
+    if (fabsf(rd.y) < 1e-4f) {
+        if (roy < minY || roy > maxY) return;
+        tA = 0.f; tB = tMax;
+    } else {
+        tA = (minY - roy) / rd.y;
+        tB = (maxY - roy) / rd.y;
+        if (tA > tB) { float tmp = tA; tA = tB; tB = tmp; }
+        tA = fmaxf(tA, 0.f);
+        tB = fminf(tB, tMax);
+        if (tA >= tB) return;
+    }
+    const int steps = 12;
+    float stepLen = (tB - tA) / (float)steps;
+    float jitter = rnd(seed);
+    float lightJ = rnd(seed);
+    float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
+    float LdotV = dot3(rd, lightDir);
+    float backPhase = eclipseCloudPhase(-LdotV, a.cloudPhase, 0.25f) * 0.55f;
+    float3 aurora = f3(0.f, 0.f, 0.f);
+    float T = 1.f;
+    float3 L = f3(0.f, 0.f, 0.f);
+    for (int i = 0; i < steps; ++i) {
+        float t = tA + ((float)i + jitter) * stepLen;
+        float3 p = f3(ro.x + rd.x * t + s.originX,
+                      ro.y + rd.y * t + s.originY,
+                      ro.z + rd.z * t + s.originZ);
+        float dens = revLayerDensity(layer, p, s, density, 1, towers);
+        if (dens <= 1e-4f) continue;
+
+        // Short sun optical depth (3 light taps, exponentially expanding).
+        float odSun = 0.f;
+        float3 lp = p;
+        float ls = 5.f;
+        for (int k = 0; k < 3; ++k) {
+            ls *= 1.65f;
+            lp += lightDir * ls;
+            odSun += revLayerDensity(layer, lp, s, density, 0, towers) * ls;
+        }
+        odSun *= 0.42f;
+        float sunShadow = expf(-odSun * 1.8f) * phase * 2.2f +
+                          expf(-odSun * 0.45f) * 0.50f +
+                          expf(-odSun * 0.12f) * 0.22f;
+        float skyAtt = expf(-dens * 1.2f) * 0.50f + 0.50f;
+        float3 lighting = sunScat * (sunShadow * 0.95f) + skyScat * (skyAtt * 0.55f);
+        lighting += sunScat * (backPhase * expf(-odSun * 0.7f) * 0.40f);
+        lighting += aurora;
+
+        float hf = clampf((p.y - minY) / thick, 0.f, 1.f);
+        float bottomDark = lerpf(0.80f, 1.06f, smoothstepf(0.0f, 0.50f, hf));
+        lighting = lighting * lerp3(hazeCol, f3(1.f, 1.f, 1.f) * bottomDark,
+                                    expf(-0.0009f * t * fmaxf(a.hazeAmount, 0.15f)));
+
+        float sigma = dens * stepLen * 0.085f;
+        float stepT = expf(-sigma);
+        L += T * lighting * (1.f - stepT);
+        T *= stepT;
+        if (T < 0.025f) { T = 0.f; break; }
+    }
+    outL = L;
+    outT = T;
+}
+
+__device__ inline void revPlanarCloudLayer(int layer, const SkyParams& s,
+                                           float3 ro, float3 rd, float tMax,
+                                           float density, float3 sunScat,
+                                           float3 skyScat, float phase,
+                                           float3& outL, float& outT) {
+    outL = f3(0.f, 0.f, 0.f);
+    outT = 1.f;
+    const AtmoParams& a = s.atmo;
+    float layerH = (layer == 3) ? a.cloudL3Height : a.cloudL2Height;
+    if (fabsf(rd.y) < 0.008f) return;
+    float t = (layerH - (ro.y + s.originY)) / rd.y;
+    if (t <= 0.f || t > tMax) return;
+    float3 p = f3(ro.x + rd.x * t + s.originX, layerH,
+                  ro.z + rd.z * t + s.originZ);
+    float dens = revLayerDensity(layer, p, s, density, 0);
+    if (dens <= 1e-4f) return;
+    float sigma = dens * 1.35f;
+    float T = expf(-sigma);
+    float shadow = expf(-dens * 0.75f) * (0.65f + 0.35f * fabsf(a.mieAnisotropy));
+    float3 lighting = sunScat * ((0.25f + phase * 0.85f) * shadow) +
+                      skyScat * (0.55f + 0.25f * dens);
+    float3 hazeMix = expf(-0.00035f * t * fmaxf(a.hazeAmount, 0.2f)) * f3(1.f, 1.f, 1.f);
+    lighting = lighting * hazeMix;
+    outL = lighting * (1.f - T);
+    outT = T;
+}
+
+__device__ void revCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
+                                 float tMax, uint32_t& seed, float density,
+                                 float towers, int quality,
+                                 float3& Lout, float& Tout) {
+    (void)tMax;
+    Lout = f3(0.f, 0.f, 0.f);
+    Tout = 1.f;
+    const AtmoParams& a = s.atmo;
+    float SdotV = dot3(s.sunDir, rd);
+    float phase = 0.f;
+    if (s.sunI > 1e-4f) {
+        phase = eclipseCloudPhase(SdotV, a.cloudPhase, 0.65f) * 2.4f +
+                0.45f * eclipseCloudPhase(SdotV, a.cloudPhase, -0.3f);
+    } else if (s.moonI > 1e-4f) {
+        phase = eclipseCloudPhase(dot3(s.moonDir, rd), a.cloudPhase, 0.65f) * 1.8f;
+    } else {
+        phase = 0.3f;
+    }
+    float3 lightDir = (s.sunDir.y > -0.02f) ? s.sunDir : s.moonDir;
+    // Weather tower development thickens the low cumulus deck and adds storm
+    // anvil density, so the cached cloud map refreshes with the weather.
+    float towerMul = 1.f + 1.35f * clampf(towers, 0.f, 1.f);
+    float densityEff = density * towerMul;
+    float3 sunScat = lightDir.y > -0.02f
+        ? s.sunCol * (s.sunI * 2.15f)
+        : s.moonCol * (s.moonI * 1.55f);
+    float3 skyScat = s.ambientSky * (1.35f + 0.50f * s.daylight);
+    float3 hazeCol = s.ambientSky * 0.72f;
+    float camY = ro.y + s.originY;
+
+    // Front-to-back layer order. Layers are [0 small cumulus, 1 large
+    // cumulus, 2 altostratus, 3 cirrus]. Blend nearest-first based on camera
+    // height (mirrors the Eclipse cloud stack).
+    int order[4];
+    if (camY < a.cloudL1Height) {
+        order[0] = 0; order[1] = 1; order[2] = 2; order[3] = 3;
+    } else if (camY < a.cloudL2Height) {
+        order[0] = 1; order[1] = 0; order[2] = 2; order[3] = 3;
+    } else if (camY < a.cloudL3Height) {
+        order[0] = 2; order[1] = 1; order[2] = 0; order[3] = 3;
+    } else {
+        order[0] = 3; order[1] = 2; order[2] = 1; order[3] = 0;
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        if (Tout < 0.025f) break;
+        int layer = order[k];
+        if (layer == 0 || layer == 1) {
+            bool enabled = layer == 0 ? (a.cloudL0Enabled != 0) : (a.cloudL1Enabled != 0);
+            if (!enabled) continue;
+            float3 L; float T = 1.f;
+            if (quality >= 2) {
+                revMarchCloudSlab(layer, s, ro, rd, 2600.f, seed, densityEff,
+                                  sunScat, skyScat, hazeCol, phase, L, T, towers);
+            } else {
+                // Planar quality: one thin sheet at the layer's mid altitude.
+                float base = layer == 0 ? a.cloudL0Height : a.cloudL1Height;
+                float tall = layer == 0 ? a.cloudL0Tallness : a.cloudL1Tallness;
+                float mid = base + tall * 0.5f;
+                if (fabsf(rd.y) >= 0.008f) {
+                    float t = (mid - (ro.y + s.originY)) / rd.y;
+                    if (t > 0.f && t < 2600.f) {
+                        float3 p = f3(ro.x + rd.x * t + s.originX, mid,
+                                      ro.z + rd.z * t + s.originZ);
+                        float dens = revLayerDensity(layer, p, s, densityEff, 0, towers);
+                        if (dens > 1e-4f) {
+                            T = expf(-dens * 1.8f);
+                            L = (sunScat * (phase * 0.6f) + skyScat * 0.45f) * (1.f - T);
+                        }
+                    }
+                }
+            }
+            Lout += Tout * L;
+            Tout *= T;
+        } else if (layer == 2) {
+            if (!a.cloudL2Enabled) continue;
+            float3 L; float T = 1.f;
+            revPlanarCloudLayer(2, s, ro, rd, 2600.f, densityEff,
+                                sunScat, skyScat, phase, L, T);
+            Lout += Tout * L;
+            Tout *= T;
+        } else if (layer == 3) {
+            if (!a.cloudL3Enabled) continue;
+            float3 L; float T = 1.f;
+            revPlanarCloudLayer(3, s, ro, rd, 2600.f, densityEff,
+                                sunScat, skyScat, phase, L, T);
+            Lout += Tout * L;
+            Tout *= T;
+        }
+    }
+}
+
 __device__ void cloudSegment(const SkyParams& s, float3 ro, float3 rd,
                              float tMax, uint32_t& seed, float density,
                              float towers,
                              float3& Lout, float& Tout, int quality = 2) {
     if (s.atmo.model == ATMO_CLASSIC) {
         classicCloudSegment(s, ro, rd, tMax, seed, density, towers, Lout, Tout);
+    } else if (s.atmo.model == ATMO_REVELATION) {
+        revCloudsSegment(s, ro, rd, tMax, seed, density, towers, quality, Lout, Tout);
     } else {
         eclipseCloudsSegment(s, ro, rd, tMax, seed, density, towers, quality, Lout, Tout);
     }
@@ -1969,6 +2503,12 @@ __device__ float3 volClouds(const SkyParams& s, float3 ro, float3 rd,
 
 __device__ float3 flatClouds(const SkyParams& s, float3 ro, float3 d,
                              float3 base) {
+    if (s.atmo.model == ATMO_REVELATION) {
+        float3 L; float T;
+        uint32_t tmpSeed = 1u;
+        revCloudsSegment(s, ro, d, 2600.f, tmpSeed, 1.f, 0.f, 1, L, T);
+        return base * T + L;
+    }
     if (s.atmo.model != ATMO_CLASSIC) {
         float3 L; float T;
         uint32_t tmpSeed = 1u;
@@ -2412,6 +2952,136 @@ __device__ void integrateAerialFog(const WorldGPU& w, const SkyParams& sky,
         return;
     }
 
+    // ---- Revelation volumetric fog & light shafts (AtmosphericFog.glsl)
+    if (sky.atmo.model == ATMO_REVELATION) {
+        const AtmoParams& a = sky.atmo;
+        float maxLen = isSky ? fminf(distance, 280.f) : distance;
+        if (maxLen <= 0.1f) return;
+        float3 lightDir = (sky.sunDir.y > -0.02f) ? sky.sunDir : sky.moonDir;
+        float3 lightCol = (sky.sunDir.y > -0.02f) ? sky.sunCol * sky.sunI
+                                                  : sky.moonCol * sky.moonI;
+        float SdotV = dot3(lightDir, ray.d);
+        float airPhase = 0.0596831f * (1.f + SdotV * SdotV);
+        float miePhase = skyMiePhase(SdotV, a.mieAnisotropy);
+        float uniformPhase = 0.07957747f;
+
+        if (!a.vlFogEnabled) {
+            // Still apply the direct config fog density as a plain haze.
+            float d = opts.fogDensity;
+            if (d > 1e-5f) {
+                float T = expf(-d * maxLen);
+                scatter = (sky.ambientSky * 0.8f + lightCol * 0.15f) * (1.f - T);
+                transmittance = T;
+            }
+            return;
+        }
+
+        const float3 kR = f3(8.059375432e-6f, 1.671209429e-5f, 4.080133294e-5f);
+        const float3 kM = revMieScatteringCoeff(a.revTurbidity) * 0.9f;
+        float3 rayleighCoef = kR * (a.revFogRayleigh * 16.f);
+        float mieMult = a.revFogMie * 500.f *
+                        (1.f + a.rainStrength * a.revFogRainMult);
+        float3 fogExtCoef = rayleighCoef + kM * mieMult;
+        float3 extraExt = f3(opts.fogDensity * 0.75f, opts.fogDensity * 0.75f,
+                             opts.fogDensity * 0.75f);
+        float3 extraScat = extraExt * (sky.ambientSky * 0.85f + lightCol * 0.12f);
+
+        float cumulusBottom = a.cloudL0Height;
+        float cumulusTop = revCumulusTop(a);
+        float uniformFog = (16.f + a.rainStrength * a.revFogRainMult * 16.f) / maxLen;
+
+        auto revFogDensity = [&](float3 absPos, float& dR, float& dM) {
+            float y = absPos.y;
+            float dy = fabsf(y - a.fogStartHeight);
+            float below = (y <= a.fogStartHeight) ? 0.5f : 0.f;
+            float densR = exp2f(dy * below * (-1.f / 32.f));
+            float densM = exp2f(dy * below * (-1.f / 12.f));
+            // Pseudo-3D wind noise from AtmosphericFog.glsl
+            float3 np = f3(absPos.x * 0.03f - sky.windTime * 0.015f,
+                           absPos.y * 0.045f,
+                           absPos.z * 0.03f - sky.windTime * 0.010f);
+            float n = vnoise3(np) * 1.25f - vnoise3(np * 4.f) * 0.5f;
+            n = clampf(n + 0.35f, 0.f, 1.f);
+            densM *= n * n * (2.f + a.sandStorm * 8.f + a.snowStorm * 4.f);
+            float mask = clampf((cumulusTop - y) / fmaxf(cumulusTop - cumulusBottom, 1.f),
+                                0.f, 1.f);
+            dR = (densR + uniformFog) * mask;
+            dM = (densM + uniformFog) * mask;
+        };
+
+        const int steps = max(2, min(a.revFogSteps, 32));
+        float jitter = opts.deterministic ? 0.5f : rnd(seed);
+        float prevD = 0.f;
+        float3 trans = f3(1.f, 1.f, 1.f);
+        float3 scatSun = f3(0.f, 0.f, 0.f);
+        float3 scatSky = f3(0.f, 0.f, 0.f);
+
+        // Representative terrain shadow for the light shafts.
+        bool terrainVis = true;
+        if (opts.shadows && lightDir.y > 0.02f) {
+            float3 sp = ray.o + ray.d * (maxLen * 0.35f);
+            Hit sh;
+            terrainVis = !traceScene(w, Ray{sp + lightDir * 0.05f, lightDir}, sh, 96.f);
+        }
+
+        for (int i = 0; i < steps; ++i) {
+            float u = ((float)i + jitter) / (float)steps;
+            // Exponential distance distribution keeps near fog detailed.
+            float dNorm = (expf(4.0f * u) - 1.f) / (expf(4.0f) - 1.f);
+            float dist = dNorm * maxLen;
+            float dt = fmaxf(dist - prevD, 0.02f);
+            prevD = dist;
+            float3 p = ray.o + ray.d * dist;
+            float3 absP = p + f3(sky.originX, sky.originY, sky.originZ);
+
+            float dR, dM;
+            revFogDensity(absP, dR, dM);
+            if (dR + dM < 1e-6f) continue;
+
+            // 3-sample sun optical depth (AtmosphericFog.glsl)
+            float3 lightPos = absP;
+            float stepSize = 4.f;
+            float odR = 0.f, odM = 0.f;
+            for (int k = 0; k < 3; ++k) {
+                stepSize *= 1.5f;
+                lightPos += lightDir * stepSize;
+                float lr, lm;
+                revFogDensity(lightPos, lr, lm);
+                odR += lr * stepSize;
+                odM += lm * stepSize;
+            }
+            // HaringPro multiple-scattering approximation (oms(x) = 1 - x)
+            float vR = 0.9f * (1.f - expf(-8.f * dR));
+            float vM = 0.9f * (1.f - expf(-8.f * dM));
+            float eR = airPhase * expf(-odR) +
+                       uniformPhase * (vR / fmaxf(1.f - vR, 1e-3f)) /
+                       (1.f + odR * 0.25f);
+            float eM = miePhase * expf(-odM) +
+                       uniformPhase * (vM / fmaxf(1.f - vM, 1e-3f)) /
+                       (1.f + odM * 0.25f);
+
+            float3 ext = rayleighCoef * dR + kM * (mieMult * dM) + extraExt;
+            float3 scatCoef = (rayleighCoef * dR) * eR + (kM * (mieMult * dM)) * eM;
+            float cloudSh = opts.cloudQuality >= 1
+                ? revCloudShadow(sky, absP, opts.cloudDensity, opts.cloudTowers) : 1.f;
+            float sunSh = cloudSh * (terrainVis ? 1.f : 0.f);
+            float3 stepExt = ext * dt;
+            float3 stepT = f3(expf(-stepExt.x), expf(-stepExt.y), expf(-stepExt.z));
+            float3 integral = f3(
+                stepExt.x > 1e-6f ? (1.f - stepT.x) / stepExt.x : dt,
+                stepExt.y > 1e-6f ? (1.f - stepT.y) / stepExt.y : dt,
+                stepExt.z > 1e-6f ? (1.f - stepT.z) / stepExt.z : dt);
+            float3 vis = trans * integral;
+            scatSun += scatCoef * (lightCol * sunSh) * vis;
+            scatSky += (rayleighCoef * dR + kM * (mieMult * dM) + extraScat) * vis;
+            trans = trans * stepT;
+            if (trans.x + trans.y + trans.z < 0.003f) { trans = f3(0.f, 0.f, 0.f); break; }
+        }
+        scatter = scatSun + scatSky * (uniformPhase * (1.f + 2.f * airPhase) * sky.ambientSky);
+        transmittance = (trans.x + trans.y + trans.z) / 3.f;
+        return;
+    }
+
     // ---- Eclipse Volumetric Fog & Atmospheric Haze (overworld_fog.glsl)
     const AtmoParams& a = sky.atmo;
     float maxLen = isSky ? fminf(distance, 280.f) : distance;
@@ -2816,7 +3486,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         float ndl = dot3(nl, sky.sunDir);
         float3 direct = f3(0, 0, 0); // live direct sun, collected for the probe
         if (ndl > 0.f && sky.sunI > 0.01f) {
-            float cSh = (sky.atmo.model == ATMO_ECLIPSE && opts.cloudQuality >= 1)
+            float cSh = (sky.atmo.model != ATMO_CLASSIC && opts.cloudQuality >= 1)
                 ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
                                      opts.cloudDensity, opts.cloudTowers)
                 : 1.f;
@@ -2888,7 +3558,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             }
         }
         // Direct moonlight at night (when sun is below horizon so no extra shadow ray is paid)
-        if (sky.atmo.model == ATMO_ECLIPSE && sky.sunI <= 0.01f && sky.moonI > 0.01f) {
+        if (sky.atmo.model != ATMO_CLASSIC && sky.sunI <= 0.01f && sky.moonI > 0.01f) {
             float mndl = dot3(nl, sky.moonDir);
             if (mndl > 0.f) {
                 float mcSh = (opts.cloudQuality >= 1)
@@ -2939,7 +3609,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 }
             }
         }
-        float3 amb = (sky.atmo.model == ATMO_ECLIPSE)
+        float3 amb = (sky.atmo.model != ATMO_CLASSIC)
             ? sky.ambientSky
             : lerp3(f3(0.05f, 0.06f, 0.10f), f3(0.30f, 0.36f, 0.46f), sky.daylight);
         if (opts.lowSpec) {

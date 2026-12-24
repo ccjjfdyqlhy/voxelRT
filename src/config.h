@@ -203,6 +203,13 @@ struct Config {
     int   atmoRainbowMode;       // 0 Off / 1 After Rain / 2 Always
     float atmoRainbowBright;     // 0.0..3.0
     float atmoRainbowDist;       // 50..1000
+    // ---- Revelation Shaders (temp/shaders) atmosphere/fog tuning
+    float atmoRevTurbidity;      // 0..5, Preetham aerosol turbidity
+    float atmoRevThickness;      // 10000..200000, atmosphere shell thickness (m)
+    float atmoRevFogMie;         // 0..10, volumetric fog Mie density
+    float atmoRevFogRayleigh;    // 0..10, volumetric fog Rayleigh density
+    float atmoRevFogRainMult;    // 0..10, rain Mie density multiplier
+    int   atmoRevFogSteps;       // 2..32, volumetric fog march samples
     // ---- Infra (hardware / multi-GPU strategy)
     int   gpuMode;          // 0 = single GPU0, 1 = single GPU1, 2 = dual split
     float gpuSplit;         // dual: fraction of frame rows rendered by GPU0

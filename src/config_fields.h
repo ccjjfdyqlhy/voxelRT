@@ -79,16 +79,16 @@
     X(atmoAuroraG,          "atmo_aurora_g",         -0.5f,  -3.f,     5.f,     "%.2f") \
     X(atmoAuroraB,          "atmo_aurora_b",          1.2f,  -3.f,     5.f,     "%.2f") \
     X(atmoCloudShadows,     "atmo_cloud_shadows",     1.f,   0.f,      1.f,     "%.2f") \
-    X(atmoCloudL0Cov,       "atmo_cloud_l0_cov",      1.f,   0.f,      2.f,     "%.2f") \
-    X(atmoCloudL0Height,    "atmo_cloud_l0_height", 128.f,   80.f,     500.f,   "%.0f") \
-    X(atmoCloudL0Tall,      "atmo_cloud_l0_tall",    36.f,   10.f,     200.f,   "%.0f") \
+    X(atmoCloudL0Cov,        "atmo_cloud_l0_cov",      0.55f,   0.f,      2.f,     "%.2f") \
+    X(atmoCloudL0Height,     "atmo_cloud_l0_height", 140.f,   80.f,     500.f,   "%.0f") \
+    X(atmoCloudL0Tall,       "atmo_cloud_l0_tall",    50.f,   10.f,     200.f,   "%.0f") \
     X(atmoCloudL0Scale,     "atmo_cloud_l0_scale",    1.f,   0.2f,     3.f,     "%.2f") \
-    X(atmoCloudL1Cov,       "atmo_cloud_l1_cov",     0.85f,  0.f,      2.f,     "%.2f") \
-    X(atmoCloudL1Height,    "atmo_cloud_l1_height", 210.f,   120.f,    800.f,   "%.0f") \
-    X(atmoCloudL1Tall,      "atmo_cloud_l1_tall",    80.f,   20.f,     300.f,   "%.0f") \
-    X(atmoCloudL2Cov,       "atmo_cloud_l2_cov",     0.5f,   0.f,      2.f,     "%.2f") \
+    X(atmoCloudL1Cov,        "atmo_cloud_l1_cov",     0.30f,  0.f,      2.f,     "%.2f") \
+    X(atmoCloudL1Height,     "atmo_cloud_l1_height", 230.f,   120.f,    800.f,   "%.0f") \
+    X(atmoCloudL1Tall,       "atmo_cloud_l1_tall",    65.f,   20.f,     300.f,   "%.0f") \
+    X(atmoCloudL2Cov,        "atmo_cloud_l2_cov",     0.25f,   0.f,      2.f,     "%.2f") \
     X(atmoCloudL2Height,    "atmo_cloud_l2_height", 380.f,   200.f,    1200.f,  "%.0f") \
-    X(atmoCloudL3Cov,       "atmo_cloud_l3_cov",     0.15f,  0.f,      1.f,     "%.2f") \
+    X(atmoCloudL3Cov,        "atmo_cloud_l3_cov",     0.40f,  0.f,      1.f,     "%.2f") \
     X(atmoCloudL3Height,    "atmo_cloud_l3_height", 560.f,   300.f,    2000.f,  "%.0f") \
     X(atmoLightningBright,  "atmo_lightning_bright",  1.f,   0.f,      3.f,     "%.2f") \
     X(atmoHaze,             "atmo_haze",              1.f,   0.f,      5.f,     "%.2f") \
@@ -104,6 +104,12 @@
     X(atmoFogMieB,          "atmo_fog_mie_b",         3.f,   0.f,      12.f,    "%.2f") \
     X(atmoRainbowBright,    "atmo_rainbow_bright",    1.f,   0.f,      3.f,     "%.2f") \
     X(atmoRainbowDist,      "atmo_rainbow_dist",    220.f,   50.f,     1000.f,  "%.0f") \
+    /* Revelation Shaders atmosphere / clouds / volumetric fog */              \
+    X(atmoRevTurbidity,     "atmo_rev_turbidity",      1.f,   0.f,      5.f,     "%.2f") \
+    X(atmoRevThickness,     "atmo_rev_thickness", 100000.f, 10000.f, 200000.f,   "%.0f") \
+    X(atmoRevFogMie,         "atmo_rev_fog_mie",        0.35f,   0.f,      10.f,    "%.2f") \
+    X(atmoRevFogRayleigh,    "atmo_rev_fog_rayleigh",   0.40f,   0.f,      10.f,    "%.2f") \
+    X(atmoRevFogRainMult,   "atmo_rev_fog_rain_mult",  2.f,   0.f,      10.f,    "%.2f") \
     /* Infra */                                                               \
     X(gpuSplit,             "gpu_split",             0.5f,   CFG_NO_F, CFG_NO_F, "%.2f")
 
@@ -137,7 +143,7 @@
     X(renderBurst,          "render_burst",         256,    CFG_NO_I, CFG_NO_I, "%d") \
     X(renderFreeze,         "render_freeze",          1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(cleanMode,            "clean_mode",           1,    CFG_NO_I, CFG_NO_I, "%d") \
-    X(atmoModel,            "atmo_model",             1,    0,        1,       "%d") \
+    X(atmoModel,            "atmo_model",             2,    0,        2,       "%d") \
     X(atmoSkyGround,        "atmo_sky_ground",        1,    0,        1,       "%d") \
     X(atmoSkySteps,         "atmo_sky_steps",        10,    4,        24,      "%d") \
     X(atmoCustomMoon,       "atmo_custom_moon",       1,    0,        1,       "%d") \
@@ -156,6 +162,7 @@
     X(atmoVlFog,            "atmo_vl_fog",            1,    0,        1,       "%d") \
     X(atmoTodFog,           "atmo_tod_fog",           1,    0,        1,       "%d") \
     X(atmoRainbowMode,      "atmo_rainbow",           1,    0,        2,       "%d") \
+    X(atmoRevFogSteps,      "atmo_rev_fog_steps",     8,    2,        32,      "%d") \
     X(gpuMode,              "gpu_mode",               0,    CFG_NO_I, CFG_NO_I, "%d")
 
 // ---- Unsigned keys

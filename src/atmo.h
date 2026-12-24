@@ -6,9 +6,11 @@
 // without pulling the renderer.
 
 // ---- Eclipse atmosphere parameters (ported from tempate_shader/)
+//      + Revelation Shaders (temp/shaders) atmosphere/cloud/fog parameters.
 enum AtmoModel {
     ATMO_CLASSIC = 0, // original VoxelRT analytic sky + clouds
     ATMO_ECLIPSE,     // Eclipse physical atmosphere (Rayleigh + Mie + Ozone)
+    ATMO_REVELATION,  // Revelation physical atmosphere, clouds, fog & light
     ATMO_COUNT
 };
 enum StarMode {
@@ -44,7 +46,7 @@ enum RainbowMode {
 
 struct AtmoParams {
     // ---- physical sky scattering (lib/ROBOBO_sky.glsl)
-    int   model         = ATMO_ECLIPSE;
+    int   model         = ATMO_REVELATION;
     float skyBrightness = 1.0f;
     float rayleighR     = 5.8f;
     float rayleighG     = 1.35f;
@@ -85,19 +87,19 @@ struct AtmoParams {
     int   cloudPhase          = CP_HGDRAINE;
     float cloudShadowAmount   = 1.0f;
     int   cloudL0Enabled      = 1;
-    float cloudL0Coverage     = 1.0f;
-    float cloudL0Height       = 128.0f;
-    float cloudL0Tallness     = 36.0f;
+    float cloudL0Coverage     = 0.55f;
+    float cloudL0Height       = 140.0f;
+    float cloudL0Tallness     = 50.0f;
     float cloudL0Scale        = 1.0f;
     int   cloudL1Enabled      = 1;
-    float cloudL1Coverage     = 0.85f;
-    float cloudL1Height       = 210.0f;
-    float cloudL1Tallness     = 80.0f;
+    float cloudL1Coverage     = 0.30f;
+    float cloudL1Height       = 230.0f;
+    float cloudL1Tallness     = 65.0f;
     int   cloudL2Enabled      = 1;
-    float cloudL2Coverage     = 0.50f;
+    float cloudL2Coverage     = 0.25f;
     float cloudL2Height       = 380.0f;
     int   cloudL3Enabled      = 1;
-    float cloudL3Coverage     = 0.15f;
+    float cloudL3Coverage     = 0.40f;
     float cloudL3Height       = 560.0f;
     int   cumulonimbusMode    = CB_WEATHER;
     int   lightningEnabled    = 1;
@@ -122,6 +124,14 @@ struct AtmoParams {
     int   rainbowMode       = RB_RAIN;
     float rainbowBrightness = 1.0f;
     float rainbowDistance   = 220.0f;
+
+    // ---- Revelation atmosphere / cloud / fog parameters (temp/shaders)
+    float revTurbidity   = 1.0f;    // ATMOSPHERE_TURBIDITY (Preetham aerosol)
+    float revThickness   = 100000.f;// ATMOSPHERE_THICKNESS (m)
+    float revFogMie      = 0.35f;   // VF_MIE_DENSITY (calibrated for V2RT exposure)
+    float revFogRayleigh = 0.40f;   // VF_RAYLEIGH_DENSITY
+    float revFogRainMult = 2.0f;    // VF_MIE_DENSITY_RAIN_MULT
+    int   revFogSteps    = 8;       // VF_MAX_SAMPLES (adaptive cap)
 
     // ---- per-frame climate/weather state (driven by host WeatherSystem)
     float rainStrength    = 0.0f;

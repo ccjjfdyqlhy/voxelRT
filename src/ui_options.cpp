@@ -199,7 +199,7 @@ static const RowDef RENDER_ROWS[] = {
     // ---- sky and clouds
     { RK_HDR,       "SKY & CLOUDS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
     { RK_CYCLE,     "ATMOS MODEL",         &g_cfg.atmoModel, 0,0,0, nullptr, ATMO_COUNT, atmoModelName,
-      "Eclipse physical Rayleigh+Mie+Ozone atmosphere vs the Classic analytic sky" },
+      "Classic analytic sky / Eclipse physical sky / Revelation (temp/shaders) port" },
     { RK_SLIDER_I,  "SKY STEPS",           &g_cfg.atmoSkySteps, 4, 24, 1, "%.0f", 0, nullptr,
       "Ray-march steps through the planetary atmosphere" },
     { RK_SLIDER_F,  "SKY BRIGHTNESS",      &g_cfg.atmoSkyBrightness, 0.2f, 4.f, 0.05f, "%.2fX", 0, nullptr,
@@ -344,6 +344,18 @@ static const RowDef RENDER_ROWS[] = {
       "Rainbow arc intensity" },
     { RK_SLIDER_F,  "RAINBOW DIST",        &g_cfg.atmoRainbowDist, 50.f, 1000.f, 10.f, "%.0f", 0, nullptr,
       "Distance threshold for the rainbow" },
+    { RK_SLIDER_F,  "REV TURBIDITY",       &g_cfg.atmoRevTurbidity, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Revelation Preetham aerosol turbidity" },
+    { RK_SLIDER_F,  "REV SHELL",           &g_cfg.atmoRevThickness, 10000.f, 200000.f, 1000.f, "%.0f", 0, nullptr,
+      "Revelation atmosphere shell thickness (m)" },
+    { RK_SLIDER_F,  "REV FOG MIE",         &g_cfg.atmoRevFogMie, 0.f, 10.f, 0.05f, "%.2f", 0, nullptr,
+      "Revelation volumetric fog Mie density" },
+    { RK_SLIDER_F,  "REV FOG RAYLEIGH",    &g_cfg.atmoRevFogRayleigh, 0.f, 10.f, 0.05f, "%.2f", 0, nullptr,
+      "Revelation volumetric fog Rayleigh density" },
+    { RK_SLIDER_F,  "REV FOG RAIN MULT",   &g_cfg.atmoRevFogRainMult, 0.f, 10.f, 0.1f, "%.1fX", 0, nullptr,
+      "Revelation volumetric fog rain density multiplier" },
+    { RK_SLIDER_I,  "REV FOG STEPS",       &g_cfg.atmoRevFogSteps, 2, 32, 1, "%.0f", 0, nullptr,
+      "Revelation volumetric fog march steps" },
 
     // ---- world geometry and output
     { RK_HDR,       "WORLD & GEOMETRY", nullptr, 0,0,0, nullptr, 0, nullptr, "" },

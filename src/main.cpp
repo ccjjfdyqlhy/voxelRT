@@ -257,6 +257,13 @@ static AtmoParams buildAtmoFromConfig(bool withWeather) {
     a.rainbowBrightness = g_cfg.atmoRainbowBright;
     a.rainbowDistance = g_cfg.atmoRainbowDist;
 
+    a.revTurbidity = g_cfg.atmoRevTurbidity;
+    a.revThickness = g_cfg.atmoRevThickness;
+    a.revFogMie = g_cfg.atmoRevFogMie;
+    a.revFogRayleigh = g_cfg.atmoRevFogRayleigh;
+    a.revFogRainMult = g_cfg.atmoRevFogRainMult;
+    a.revFogSteps = g_cfg.atmoRevFogSteps;
+
     if (withWeather) {
         a.rainStrength = (g_weather.precip == 1)
             ? clampf(g_weather.precipRate / 200.f, 0.f, 1.f) : 0.f;

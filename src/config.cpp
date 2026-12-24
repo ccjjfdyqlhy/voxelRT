@@ -253,6 +253,7 @@ const char* atmoModelName(int m) {
     switch (m) {
         case 0:  return "CLASSIC";
         case 1:  return "ECLIPSE";
+        case 2:  return "REVELATION";
         default: return "?";
     }
 }
