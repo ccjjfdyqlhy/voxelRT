@@ -49,6 +49,12 @@ int Chunk::allocSlot() {
 
 void Chunk::freeSlot(int s) { subFree.push_back(s); }
 
+bool Chunk::isEmpty() const {
+    for (int i = 0; i < CHUNK_CELLS; ++i)
+        if (cells[i] != MAT_EMPTY) return false;
+    return true;
+}
+
 // High-speed streaming policy. Normal walking/flying keeps loading
 // every chunk in the window; faster motion (free fall, fast flight)
 // only uploads chunks the camera can actually see and parks the
@@ -373,13 +379,20 @@ Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
     }
     auto ch = std::make_unique<Chunk>();
     if (m_terrainEnabled) {
-        const auto genBegin = std::chrono::steady_clock::now();
-        terrainGenerateChunk(cx, cy, cz, *ch);
-        if (g_prepareBreakdown.enabled) {
-            ++g_prepareBreakdown.generated;
-            g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-genBegin).count();
+        // Entirely empty vertical bands are free: do not spend a generator
+        // call on them and do not mark them as explored (saving empty air
+        // chunks is what inflated both loads and save files).
+        if (!terrainChunkGuaranteedEmpty(cx, cy, cz)) {
+            const auto genBegin = std::chrono::steady_clock::now();
+            terrainGenerateChunk(cx, cy, cz, *ch);
+            if (g_prepareBreakdown.enabled) {
+                ++g_prepareBreakdown.generated;
+                g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-genBegin).count();
+            }
         }
-        touchedSets.insert(set); // explored -> persist on flush (linear growth)
+        // Only chunks that actually carry something need to be persisted.
+        // A player edit sets touchedSets separately in set*Abs().
+        if (!ch->isEmpty()) touchedSets.insert(set);
     }
     Chunk* p = ch.get();
     m_cache.emplace(I64Key{cx, cy, cz}, std::move(ch));
@@ -927,9 +940,24 @@ void World::refreshLODPools() {
     m_poolViewX=vx;m_poolViewY=vy;m_poolViewZ=vz;
     m_poolLodStart=m_lodStart;m_poolLodEnabled=m_lodEnabled;
 }
+bool World::chunkIsKnownEmpty(int64_t cx,int64_t cy,int64_t cz) {
+    if(Chunk* c=findChunk(cx,cy,cz)) return c->isEmpty();
+    const int64_t sx=floorDiv(cx,SET_CHUNKS),sy=floorDiv(cy,SET_CHUNKS),
+                  sz=floorDiv(cz,SET_CHUNKS);
+    I64Key set{sx,sy,sz};
+    if(!m_loadedSets.count(set)) {
+        // consult the save once for this set: a saved chunk may exist in a
+        // vertical band that the procedural generator would call empty
+        m_loadedSets.insert(set);
+        save_set_load_into(*this,sx,sy,sz);
+        if(Chunk* c=findChunk(cx,cy,cz)) return c->isEmpty();
+    }
+    if(!m_terrainEnabled) return true;
+    return terrainChunkGuaranteedEmpty(cx,cy,cz);
+}
 void World::rebuildWindowChunk(int slot) {
     int wx,wy,wz; windowChunkCoords(slot,wx,wy,wz);
-    Chunk* c=ensureChunk(winCX+wx,winCY+wy,winCZ+wz);
+    const int64_t acx=winCX+wx, acy=winCY+wy, acz=winCZ+wz;
     const bool wantPool=slotWantsPool(slot);
     auto* dstCells=&winLarge[(size_t)slot*CHUNK_CELLS];
     auto* dstSub=&winSubdiv[(size_t)slot*CHUNK_CELLS];
@@ -937,6 +965,25 @@ void World::rebuildWindowChunk(int slot) {
         if(dstSub[i]>=0){winSubMask[dstSub[i]]=0;winPoolFree.push_back(dstSub[i]);}
         dstSub[i]=-1;
     }
+    auto finishEmpty=[&]() {
+        // The ring slot was just cleared (slide) or starts zeroed (full
+        // build), so an empty chunk needs no cache entry, generator call,
+        // buildMeta or probe seeding: only the device clear is uploaded.
+        std::fill(dstCells,dstCells+CHUNK_CELLS,MAT_EMPTY);
+        m_slotPool[slot]=wantPool?1:0;
+        winMeta[slot]=ChunkMeta{};
+        if(m_probesEnabled&&m_probesUploaded)m_pendingProbeClear.push_back(slot);
+        m_pendingChunks.push_back(slot);
+        m_pendingMesh.push_back(slot);
+        m_forcedMesh.push_back(slot);
+        if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
+            m_slotNeedsLoad[slot]=0;m_slotDeferred[slot]=0;
+        }
+        m_cellReadyDirty=true;
+    };
+    if(chunkIsKnownEmpty(acx,acy,acz)) { finishEmpty(); return; }
+    Chunk* c=ensureChunk(acx,acy,acz);
+    if(c->isEmpty()) { finishEmpty(); return; }
     std::memcpy(dstCells,c->cells,CHUNK_CELLS);
     for(int i=0;i<CHUNK_CELLS;++i) if(c->cells[i]==MAT_SUBDIV && c->subdiv[i]>=0) {
         if(!wantPool) continue; // proxy-only chunk: no fine data in the pool
@@ -1054,8 +1101,24 @@ void World::rebuildWindow() {
                 clearWindowSlot(slot);
                 m_pendingChunks.push_back(slot);
                 m_pendingMesh.push_back(slot);
-                m_streamQueue.push_back(slot);m_streamSorted=false;
-            } else if(x==0 || y==0 || z==0 || x==winChunksX-1 || y==winChunksY-1 || z==winChunksZ-1)
+                // Empty chunks are already represented by the cleared slot:
+                // do not cache them, mark them missing, or stream them.
+                if(chunkIsKnownEmpty(ax,ay,az)){
+                    if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
+                        m_slotNeedsLoad[slot]=0;m_slotDeferred[slot]=0;
+                    }
+                } else if(m_highSpeed&&m_viewFrustumValid&&!slotShouldStrongLoad(slot)) {
+                    // Park non-visible chunks immediately instead of sorting
+                    // a multi-thousand-slot queue every slide. They are
+                    // released as soon as the camera slows down or turns.
+                    if(slot>=0&&slot<(int)m_slotDeferred.size()){
+                        m_slotNeedsLoad[slot]=1;m_slotDeferred[slot]=1;
+                    }
+                    m_deferredQueue.push_back(slot);
+                } else {
+                    m_streamQueue.push_back(slot);m_streamSorted=false;
+                }
+            } else if(x==0 || y==0 || z==0 || x==W-1 || y==H-1 || z==D-1)
                 m_pendingMesh.push_back(windowChunkIndex(x,y,z));
             if((x&31)==31)m_preparedChunks.store((z*H+y)*W+x+1,std::memory_order_relaxed);
         }

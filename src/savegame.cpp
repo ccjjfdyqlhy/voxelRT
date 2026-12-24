@@ -255,6 +255,11 @@ bool writeSetMerged(World& w, int64_t sx, int64_t sy, int64_t sz) {
             for (int lx = 0; lx < SET_CHUNKS; ++lx) {
                 Chunk* c = w.findChunk(cx0 + lx, cy0 + ly, cz0 + lz);
                 if (!c) continue;
+                // Pure procedural empty chunks (generated air/sky bands that
+                // the player never touched) carry no information: do not
+                // write them back. A dirty empty chunk is a deliberate edit
+                // and a snapshot empty chunk is already in data.blobs.
+                if (c->isEmpty() && !c->dirty) continue;
                 serializeChunk(*c, data.blobs[(lz * SET_CHUNKS + ly) * SET_CHUNKS + lx]);
             }
 

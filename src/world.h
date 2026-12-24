@@ -68,6 +68,7 @@ struct Chunk {
     Chunk();
     int     allocSlot();
     void    freeSlot(int s);
+    bool    isEmpty() const; // no material at all (cheap preload/render guard)
     uint8_t smallAt(int slx, int sly, int slz) const; // chunk-local small (0..63)
     bool    setSmall(int slx, int sly, int slz, uint8_t m);
     bool    setLargeCell(int lx, int ly, int lz, uint8_t m);
@@ -448,6 +449,11 @@ private:
     int  m_poolLodStart=-1;
     bool m_poolLodEnabled=false;
     void updatePoolState(int slot);
+    // true when the chunk is known to hold no material at all: cached
+    // empty, empty saved snapshot, void world, or a guaranteed-empty
+    // procedural band. Loads the owning set once so saved content is
+    // never mistaken for procedural air.
+    bool chunkIsKnownEmpty(int64_t cx,int64_t cy,int64_t cz);
     float3 m_pendingGpuShift{};
     bool m_packed = false;
     int64_t m_packedCX = 0, m_packedCY = 0, m_packedCZ = 0;

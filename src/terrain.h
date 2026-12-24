@@ -22,6 +22,11 @@ struct Chunk;
 // inside [GEN_MIN_Y, GEN_MAX_Y] are written, everything else stays empty.
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch);
 
+// True when the procedural generator is guaranteed to leave this chunk
+// empty (no terrain, sky band or tree can reach it). Used by the cache
+// preloader to avoid allocating and visiting empty air/rock chunks.
+bool terrainChunkGuaranteedEmpty(int64_t cx, int64_t cy, int64_t cz);
+
 // Coarse distant terrain column; no full chunks are generated or cached.
 void terrainLODColumn(int64_t bx, int64_t bz, int& top, uint8_t& surface, bool& water);
 

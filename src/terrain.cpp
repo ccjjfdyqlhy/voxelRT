@@ -947,6 +947,7 @@ uint8_t skyBlock(const SkyCol& /*sc*/, int band, float slabTop, int depth,
 
 void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     const int64_t c0x = cx * CHUNK, c0y = cy * CHUNK, c0z = cz * CHUNK;
+    if (c0y >= SKY_TOP_Y) return; // nothing above the highest sky band
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
             int64_t ax = c0x + lx, az = c0z + lz;
@@ -1053,6 +1054,9 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     // Avoid evaluating the full 2D/3D terrain noise for these guaranteed-empty
     // vertical bands; sky chunks are handled by the separate path above.
     if (cy <= -17 || (cy >= 17 && cy < SKY_CHUNK)) return;
+    // The cached column bound also catches the all-air bands just above a
+    // low terrain surface (cy 5..16) before computing the shape ring.
+    if (terrainChunkGuaranteedEmpty(cx, cy, cz)) return;
 
     // Keep the hot surface pass on a compact direct-index ring. Tree anchors
     // need samples out to +/-5 columns; cache those lazily so surviving tree
@@ -1078,6 +1082,19 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
         }
         return treeShapeCache[ix][iz];
     };
+
+    // Air layers above the water line are the common case while falling or
+    // flying: a conservative height/tree bound can prove the whole chunk
+    // empty before evaluating the 3D noise and biome stack. The margin
+    // matches the tree-anchor loop below (canopies can reach across chunk
+    // borders), and the +16 covers the tallest tree plus leaves.
+    if (c0y > SEA_LEVEL - 1) {
+        int maxTop = c0y - 1;
+        for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
+            for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz)
+                maxTop = std::max(maxTop, (int)floorf(treeShapeAt(lx, lz).h) - 1);
+        if (c0y > maxTop + 16) return;
+    }
 
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
@@ -1265,6 +1282,52 @@ int biomeAtColumn(int64_t bx, int64_t bz) {
 
 void terrainGenerateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     generateChunk(cx, cy, cz, ch);
+}
+
+// Conservative max terrain top for one XZ chunk column, including the
+// tree-anchor margin around it. A 4-way memo is essential during a vertical
+// fall: the same XZ columns recur for every chunk layer, so the expensive
+// shape evaluation happens once per column instead of once per chunk-y.
+static int terrainChunkColumnMaxTop(int64_t cx, int64_t cz) {
+    struct Entry { int64_t x=0, z=0; int maxTop=0; bool valid=false; };
+    constexpr size_t kWays=4, kBuckets=1u<<14;
+    thread_local std::unique_ptr<Entry[]> cache;
+    if(!cache) cache=std::make_unique<Entry[]>(kWays*kBuckets);
+    const uint64_t h=ihash2(cx,cz);
+    Entry* bucket=&cache[(size_t)(h&(kBuckets-1))*kWays];
+    for(size_t way=0;way<kWays;++way){
+        const Entry& e=bucket[way];
+        if(e.valid&&e.x==cx&&e.z==cz)return e.maxTop;
+    }
+    constexpr int TREE_MARGIN=3;
+    const int64_t c0x=cx*CHUNK, c0z=cz*CHUNK;
+    int maxTop=INT_MIN;
+    for(int lx=-TREE_MARGIN;lx<CHUNK+TREE_MARGIN;++lx)
+        for(int lz=-TREE_MARGIN;lz<CHUNK+TREE_MARGIN;++lz) {
+            const int top=(int)floorf(blendedShape(c0x+lx,c0z+lz).h)-1;
+            if(top>maxTop)maxTop=top;
+        }
+    Entry& victim=bucket[(h>>32)&(kWays-1)];
+    victim.x=cx;victim.z=cz;victim.maxTop=maxTop;victim.valid=true;
+    return maxTop;
+}
+
+bool terrainChunkGuaranteedEmpty(int64_t cx, int64_t cy, int64_t cz) {
+    // Overworld: the generator early-outs below GEN_MIN_Y, above the
+    // clamped heightfield, and in the vertical gap before the sky layer.
+    if (cy <= -17 || (cy >= 17 && cy < SKY_CHUNK)) return true;
+    // Sky: the highest band ends below SKY_TOP_Y (1712), so every chunk
+    // starting at or above it is empty.
+    if (cy * CHUNK >= SKY_TOP_Y) return true;
+    // Above the water line an overworld chunk can only receive solid
+    // terrain, trees, boulders or plants up to its local height/tree bound.
+    // Once that bound (including the tree margin and the tallest canopy)
+    // lies below the chunk, the whole chunk is provably empty.
+    if (cy > 0 && cy < SKY_CHUNK && (int64_t)cy * CHUNK > SEA_LEVEL - 1) {
+        const int maxTop=terrainChunkColumnMaxTop(cx,cz);
+        if ((int64_t)cy * CHUNK > (int64_t)maxTop + 16) return true;
+    }
+    return false;
 }
 
 // coarse spans of one sky column for the far-LOD grid (2D only, no carving)
