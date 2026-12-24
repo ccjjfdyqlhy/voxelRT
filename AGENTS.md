@@ -37,7 +37,8 @@ The same core is exposed as an MCP server (`v2sl mcp`) with the tools
 `set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
 `rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
 `select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
-`run_build_script`, `render_view`.
+`run_build_script`, `render_view`, `spawn_atmo_entity`,
+`spawn_volumetric_entity`, `list_atmo_entities`, `remove_atmo_entity`.
 
 ### Coordinates - the one thing to get right
 

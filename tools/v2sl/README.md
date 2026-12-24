@@ -116,6 +116,8 @@ saves/<scene>/
   state.bin           world state (player, window origin, hotbar,
                       backpack, clock)
   journal.bin         append-only log of every edit ever made
+  atmo.bin            optional 'VAT1' snapshot of Revelation atmospheric
+                      / volumetric entities (cloud, fog, light, atmosphere)
   set_<sx>_<sy>_<sz>.bin   snapshot of one 64x64x64-block set
 ```
 
@@ -309,8 +311,9 @@ Rules that keep it safe:
 * only chunks that are **already stored** are baked — writing a chunk that
   only exists in the journal would replace procedurally generated terrain
   with empty blocks, so those records stay in the journal;
-* water-source records have no home in the set files, so they always stay
-  in the journal;
+* water-source, atmospheric-entity add/remove records have no home in the
+  set files, so they always stay in the journal (the game snapshots live
+  entities to `atmo.bin` on save);
 * sphere records are folded into the set files' sphere lists;
 * the set files are written **first** and the journal **last**. Replaying a
   record twice writes the same value again, so a crash in the middle stays
@@ -417,6 +420,11 @@ v2sl set X Y Z MATERIAL           write one voxel
 v2sl fill --x --y --z --size N M  write a cubic block
 v2sl sphere --x --y --z --radius R M [--remove]
 v2sl water --x --y --z [--remove] add/remove a water source
+v2sl atmo-spawn KIND X Y Z [--radius --height --density --coverage
+    --intensity --color r g b --dir x y z --noise-scale --anisotropy
+    --subtype cumulus|cirrus|storm --seed N] [--dry-run] [--force]
+v2sl atmo-list                    list atmospheric / volumetric entities
+v2sl atmo-remove ID               remove an atmospheric entity
 v2sl state [--set key=value]      read or patch state.bin
 v2sl bake [--dry-run]             compact the journal
 v2sl doctor                       check the environment
@@ -502,9 +510,32 @@ Tools: `list_scenes`, `create_scene`, `delete_scene`, `rename_scene`,
 `get_section`, `edit_terrain`, `terrain_diff`, `materialize_site`,
 `check_terrain`, `find_material`,
 `set_voxel`, `fill_voxels`, `fill_shape`, `list_journal`,
-`rollback_journal`, `place_sphere`, `set_water_source`, `get_state`,
+`rollback_journal`, `place_sphere`, `set_water_source`,
+`spawn_atmo_entity`, `spawn_volumetric_entity`, `list_atmo_entities`,
+`remove_atmo_entity`, `get_state`,
 `select_voxels`, `transform_voxels`, `measure_points`, `check_alignment`,
 `run_build_script`, `render_view`.
+
+### Atmosphere / volumetric entities
+
+The Revelation Shaders port adds four persisted atmospheric entity kinds,
+spawnable at any absolute position with explicit parameters:
+
+| kind | effect |
+|---|---|
+| `cloud` | local volumetric cumulus / cirrus / storm cloud (`subtype`) |
+| `fog` | local volumetric fog / haze volume |
+| `light` | volumetric light shaft / god ray (`dir`, `radius`, `height`) |
+| `atmosphere` | local physical Rayleigh/Mie scattering bubble |
+
+`v2sl atmo-spawn cloud 55 40 30 --radius 18 --height 20 --density 1.5
+--coverage 0.9 --color 1 0.8 0.7 --subtype storm` appends a `REC_ATMO_ADD`
+record; the game replays it on load and saves the entity into `atmo.bin`.
+The MCP equivalents are `spawn_atmo_entity` (alias
+`spawn_volumetric_entity`), `list_atmo_entities` and `remove_atmo_entity`.
+Inside the game the console command is `atmo spawn <kind> <x> <y> <z>
+[key=value ...]`, with `atmo list`, `atmo remove <id>`, `atmo clear` and
+`atmo model classic|eclipse|revelation`.
 
 Resources: `v2sl://guide` (coordinate + workflow guide), `v2sl://materials`
 (material table), `v2sl://scene/<name>/info` (scene summary).
