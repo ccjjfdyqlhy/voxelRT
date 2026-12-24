@@ -919,11 +919,32 @@ class MCPServer:
                                   "height": {"type": "integer", "default": 540},
                                   "frames": {"type": "integer", "default": 64},
                                   "spp": {"type": "integer", "default": 1},
-                                  "dist": {"type": "integer", "default": 32},
+                                  "dist": {"oneOf": [
+                                      {"type": "integer", "default": 32},
+                                      {"type": "array", "minItems": 3,
+                                       "maxItems": 3,
+                                       "items": {"type": "integer"}}],
+                                      "description": "render window: a cubic chunk size, or [cx,cy,cz] chunk sizes for a rectangular window"},
+                                  "win_origin": {"oneOf": [
+                                      {"type": "array", "minItems": 3,
+                                       "maxItems": 3,
+                                       "items": {"type": "integer"}},
+                                      {"type": "string"}],
+                                      "description": "optional window chunk origin [cx,cy,cz] (default: centred on the camera)"},
                                   "fov": {"type": "number", "default": 70},
                                   "exposure": {"type": "number"},
                                   "contrast": {"type": "number"},
                                   "daytime": {"type": "number"},
+                                  "trace_dist": {"type": "number",
+                                                 "description": "GPU ray trace distance in blocks (default 2048 in voxelshot)"},
+                                  "cloud_cover": {"type": "number",
+                                                  "description": "multiplier for sky cloud layer coverage"},
+                                  "cloud_towers": {"type": "number",
+                                                   "description": "cumulonimbus tower amount 0..1"},
+                                  "cloud_density": {"type": "number"},
+                                  "cloud_height": {"type": "number",
+                                                   "description": "multiplier for sky cloud layer heights"},
+                                  "overcast": {"type": "number"},
                                   "backend": {"type": "string",
                                               "enum": ["dda", "optix", "rt3"]},
                                   "png": {"type": "boolean", "default": True},
@@ -1534,17 +1555,32 @@ class MCPServer:
             if not camera:
                 raise ValueError("render needs pos+target, player, bounds or shot")
             out = args.get("out") or self._render_out(scene.name)
+            raw_dist = args.get("dist", 32)
+            if isinstance(raw_dist, (list, tuple)):
+                dist_val = [int(v) for v in raw_dist]
+            elif isinstance(raw_dist, str) and "," in raw_dist:
+                dist_val = raw_dist
+            else:
+                dist_val = int(raw_dist)
+            win_origin = args.get("win_origin")
             return render.render(
                 self.root, scene.name, camera, out=out,
                 width=int(args.get("width", 960)),
                 height=int(args.get("height", 540)),
                 frames=int(args.get("frames", 64)),
                 spp=int(args.get("spp", 1)),
-                dist=int(args.get("dist", 32)),
+                dist=dist_val,
+                win_origin=win_origin,
                 fov=float(args.get("fov", 70)),
                 exposure=args.get("exposure"),
                 contrast=args.get("contrast"),
                 daytime=args.get("daytime"),
+                trace_dist=args.get("trace_dist"),
+                cloud_cover=args.get("cloud_cover"),
+                cloud_towers=args.get("cloud_towers"),
+                cloud_density=args.get("cloud_density"),
+                cloud_height=args.get("cloud_height"),
+                overcast=args.get("overcast"),
                 backend=args.get("backend"),
                 png=bool(args.get("png", True)),
                 auto_build=bool(args.get("auto_build", False)))

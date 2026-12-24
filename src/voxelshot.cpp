@@ -94,7 +94,14 @@ int main(int argc, char** argv) {
     bool materialize = false;
     int64_t matBox[6] = {0, 0, 0, 0, 0, 0};
     int width = 960, height = 540, frames = 64, spp = 1, dist = 32;
+    int winX = 0, winY = 0, winZ = 0;
+    bool hasWindow = false;
+    int64_t winOX = 0, winOY = 0, winOZ = 0;
+    bool hasWindowOrigin = false;
     float fov = 70.f, exposure = 1.15f, contrast = 1.2f;
+    float traceDist = 2048.f;
+    float cloudCover = -1.f, cloudTowers = -1.f, overcast = -1.f, cloudDensity = -1.f;
+    float cloudHeight = -1.f;
     float daytime = 210.f;
     bool daytimeSet = false;
     int backend = RT_BACKEND_DDA;
@@ -144,8 +151,32 @@ int main(int argc, char** argv) {
         else if (!strcmp(key, "--spp")) spp = atoi(need("--spp"));
         else if (!strcmp(key, "--lowspec")) lowSpec = atoi(need("--lowspec"));
         else if (!strcmp(key, "--dist")) dist = atoi(need("--dist"));
+        else if (!strcmp(key, "--win-chunks")) {
+            const char* spec = need("--win-chunks");
+            if (sscanf(spec, "%d,%d,%d", &winX, &winY, &winZ) != 3) {
+                fprintf(stderr, "bad --win-chunks (want CX,CY,CZ)\n");
+                return 2;
+            }
+            hasWindow = true;
+        }
+        else if (!strcmp(key, "--win-origin")) {
+            const char* spec = need("--win-origin");
+            long long a = 0, b = 0, c = 0;
+            if (sscanf(spec, "%lld,%lld,%lld", &a, &b, &c) != 3) {
+                fprintf(stderr, "bad --win-origin (want CX,CY,CZ)\n");
+                return 2;
+            }
+            winOX = a; winOY = b; winOZ = c;
+            hasWindowOrigin = true;
+        }
         else if (!strcmp(key, "--exposure")) exposure = float(atof(need("--exposure")));
         else if (!strcmp(key, "--contrast")) contrast = float(atof(need("--contrast")));
+        else if (!strcmp(key, "--trace-dist")) traceDist = float(atof(need("--trace-dist")));
+        else if (!strcmp(key, "--cloud-cover")) cloudCover = float(atof(need("--cloud-cover")));
+        else if (!strcmp(key, "--cloud-towers")) cloudTowers = float(atof(need("--cloud-towers")));
+        else if (!strcmp(key, "--cloud-density")) cloudDensity = float(atof(need("--cloud-density")));
+        else if (!strcmp(key, "--cloud-height")) cloudHeight = float(atof(need("--cloud-height")));
+        else if (!strcmp(key, "--overcast")) overcast = float(atof(need("--overcast")));
         else if (!strcmp(key, "--daytime")) { daytime = float(atof(need("--daytime"))); daytimeSet = true; }
         else if (!strcmp(key, "--backend")) {
             const char* b = need("--backend");
@@ -248,6 +279,7 @@ int main(int argc, char** argv) {
     materials_load();   // keep the offline renderer on the game's table
     rt_set_backend(backend);
     if (!rt_init(width, height)) { fprintf(stderr, "rt_init failed\n"); return 1; }
+    rt_set_trace_dist(traceDist);
 
     // save_set_scene() refreshes the scene's lastOpened stamp; a render
     // must not change the save, so the meta file is restored afterwards.
@@ -277,15 +309,31 @@ int main(int argc, char** argv) {
     w.init();
     const int preset = save_scene_preset(scene.c_str());
     w.setTerrainEnabled(preset != SCENE_PRESET_VOID);
-    w.setWindowChunks(dist);
+    if (hasWindow) w.setWindowChunks3(winX, winY, winZ);
+    else w.setWindowChunks(dist);
+    // an explicit window origin has to be set before the save is replayed:
+    // the first window pack then maps every chunk of the save to its slot
+    // directly (a later origin change would rotate the ring step by step)
+    if (hasWindowOrigin) {
+        w.winCX = winOX; w.winCY = winOY; w.winCZ = winOZ;
+        w.windowDirty = true;
+    }
 
     // the journal is replayed over the set snapshots, exactly like a load
-    if (save_world_exists())
+    if (save_world_exists()) {
         save_load_world(w);
-    else if (preset == SCENE_PRESET_VOID)
-        w.setLargeAbs(0, 0, 0, MAT_LIGHT);
-    else if (preset == SCENE_PRESET_DEMO)
-        w.buildDemo();
+    } else {
+        if (preset == SCENE_PRESET_VOID) w.setLargeAbs(0, 0, 0, MAT_LIGHT);
+        else if (preset == SCENE_PRESET_DEMO) w.buildDemo();
+        // A fresh demo/void scene may still carry MCP edits (atmo entities,
+        // blocks): seed first, then replay the journal over it.
+        save_vol_entities_load(w);
+        JournalReader jr;
+        if (save_journal_begin(jr)) {
+            bool done = false;
+            while (!done) save_journal_step(w, jr, (size_t)1 << 20, done);
+        }
+    }
 
     // the world state carries the player position and the world clock
     WorldState st;
@@ -368,6 +416,11 @@ int main(int argc, char** argv) {
         w.winCX = camCX - w.winChunksX / 2;
         w.winCY = camCY - w.winChunksY / 2;
         w.winCZ = camCZ - w.winChunksZ / 2;
+        if (hasWindowOrigin) {
+            w.winCX = winOX;
+            w.winCY = winOY;
+            w.winCZ = winOZ;
+        }
         w.windowDirty = true;
     }
     w.setLOD(true, 12, 96);
@@ -435,6 +488,21 @@ int main(int argc, char** argv) {
         cam.shadows = 1;
         cam.cloudQuality = 2;
         cam.tonemapCurve = 0;
+        if (cloudCover >= 0.f) {
+            cam.atmo.cloudL0Coverage *= cloudCover;
+            cam.atmo.cloudL1Coverage *= cloudCover;
+            cam.atmo.cloudL2Coverage *= cloudCover;
+            cam.atmo.cloudL3Coverage *= cloudCover;
+        }
+        if (cloudTowers >= 0.f) cam.cloudTowers = cloudTowers;
+        if (overcast >= 0.f) cam.overcast = overcast;
+        if (cloudDensity >= 0.f) cam.cloudDensity = cloudDensity;
+        if (cloudHeight > 0.f) {
+            cam.atmo.cloudL0Height *= cloudHeight;
+            cam.atmo.cloudL1Height *= cloudHeight;
+            cam.atmo.cloudL2Height *= cloudHeight;
+            cam.atmo.cloudL3Height *= cloudHeight;
+        }
         cam.rngSeed = 123;
         cam.frame = 1;
         if (lowSpec) {
@@ -447,6 +515,7 @@ int main(int argc, char** argv) {
         for (int f = 1; f <= frames; ++f) {
             cam.frame = f;
             cam.blend = lowSpec ? 1.f : 1.f / float(f);
+            cam.accumSamples = lowSpec ? 1.f : float(f);
             rt_render(cam);
         }
 

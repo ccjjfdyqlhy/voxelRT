@@ -117,7 +117,9 @@ def build_voxelshot(build_dir=None, jobs=4):
 def render(scene_dir, scene, camera, out=None, width=960, height=540,
            frames=64, spp=1, dist=32, fov=70.0, exposure=None, contrast=None,
            daytime=None, backend=None, png=True, build_dir=None,
-           auto_build=False):
+           auto_build=False, win_origin=None, trace_dist=None,
+           cloud_cover=None, cloud_towers=None, cloud_density=None, overcast=None,
+           cloud_height=None):
     # Render one or more views of a scene.
     #
     #   camera: a dict with
@@ -144,14 +146,37 @@ def render(scene_dir, scene, camera, out=None, width=960, height=540,
             "that way); got %s" % scene_dir)
     args = [binary, "--scene", scene, "--saves", scene_dir,
             "--width", str(width), "--height", str(height),
-            "--frames", str(frames), "--spp", str(spp), "--dist", str(dist),
+            "--frames", str(frames), "--spp", str(spp),
             "--fov", str(fov), "--out", out]
+    if isinstance(dist, (list, tuple)) and len(dist) == 3:
+        args += ["--win-chunks", "%d,%d,%d" % (int(dist[0]), int(dist[1]), int(dist[2]))]
+    elif isinstance(dist, str) and "," in dist:
+        args += ["--win-chunks", dist.strip()]
+    else:
+        args += ["--dist", str(int(dist))]
+    if win_origin is not None:
+        if isinstance(win_origin, (list, tuple)) and len(win_origin) == 3:
+            args += ["--win-origin", "%d,%d,%d" % (int(win_origin[0]), int(win_origin[1]), int(win_origin[2]))]
+        elif isinstance(win_origin, str) and "," in win_origin:
+            args += ["--win-origin", win_origin.strip()]
     if exposure is not None:
         args += ["--exposure", str(exposure)]
     if contrast is not None:
         args += ["--contrast", str(contrast)]
     if daytime is not None:
         args += ["--daytime", str(daytime)]
+    if trace_dist is not None:
+        args += ["--trace-dist", str(trace_dist)]
+    if cloud_cover is not None:
+        args += ["--cloud-cover", str(cloud_cover)]
+    if cloud_towers is not None:
+        args += ["--cloud-towers", str(cloud_towers)]
+    if cloud_density is not None:
+        args += ["--cloud-density", str(cloud_density)]
+    if overcast is not None:
+        args += ["--overcast", str(overcast)]
+    if cloud_height is not None:
+        args += ["--cloud-height", str(cloud_height)]
     if backend:
         args += ["--backend", backend]
     pos = camera.get("pos")
