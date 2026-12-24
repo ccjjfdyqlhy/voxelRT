@@ -319,6 +319,58 @@ void World::setWindowChunks(int c) {
     m_dirtyChunks.clear(); m_pendingMesh.clear(); m_forcedMesh.clear();
 }
 
+void World::setWindowChunks3(int cx, int cy, int cz) {
+    if (cx < 1) cx = 1;
+    if (cy < 1) cy = 1;
+    if (cz < 1) cz = 1;
+    if (cx > MAX_CHUNKS_XZ) cx = MAX_CHUNKS_XZ;
+    if (cy > MAX_CHUNKS_XZ) cy = MAX_CHUNKS_XZ;
+    if (cz > MAX_CHUNKS_XZ) cz = MAX_CHUNKS_XZ;
+    if (cx == winChunksX && cy == winChunksY && cz == winChunksZ) return;
+    if (!m_viewSpecified)
+        m_viewPosition = f3(cx * CHUNK * .5f, cy * CHUNK * .5f, cz * CHUNK * .5f);
+    winChunksX = cx; winChunksY = cy; winChunksZ = cz;
+    size_t cells = (size_t)cx * cy * cz * CHUNK_CELLS;
+    winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
+    m_slotPool.assign(cells / CHUNK_CELLS, 1);
+    m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
+    m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
+    m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
+    m_streamQueue.clear(); m_deferredQueue.clear();
+    m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
+    winLarge.assign(cells, MAT_EMPTY);
+    winSubdiv.assign(cells, -1);
+    {
+        size_t chunkCount = cells / CHUNK_CELLS;
+        constexpr size_t PROBE_MIRROR_BUDGET = (size_t)256 << 20;
+        m_probesEnabled = chunkCount * PROBES_PER_CHUNK * sizeof(float4)
+                          <= PROBE_MIRROR_BUDGET;
+        if (m_probesEnabled)
+            winProbes.assign(chunkCount * PROBES_PER_CHUNK,
+                             float4{0.f, 0.f, 0.f, 0.f});
+        else {
+            winProbes.clear(); winProbes.shrink_to_fit();
+            probeCache.clear();
+            fprintf(stderr, "world: %lld-chunk window exceeds the probe-cache "
+                            "budget; the stable-light cache is disabled\n",
+                    (long long)chunkCount);
+        }
+    }
+    if (m_poolSlots != rt_pool_slots()) {
+        m_poolSlots = rt_pool_slots();
+        winPool.assign((size_t)m_poolSlots * SUB_CELLS, MAT_EMPTY);
+        winSubMask.assign((size_t)m_poolSlots, 0);
+    }
+    m_probesUploaded = false;
+    windowDirty = true;
+    m_packed = false; m_fullUpload = true;
+    m_preparedChunks.store(0, std::memory_order_relaxed);
+    m_pendingGpuShift = f3(0, 0, 0);
+    ringX = ringY = ringZ = 0;
+    m_dirtyChunks.clear(); m_pendingMesh.clear(); m_forcedMesh.clear();
+}
+
 // Resize the host side of the sub-grid pool (the device side reallocates
 // inside rt_set_pool_slots). Everything in flight is dropped: the caller
 // follows with a full window rebuild through windowDirty.

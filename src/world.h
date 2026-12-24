@@ -200,6 +200,9 @@ public:
     // render distance: set the cubic window size in chunks (clamped to
     // [8, MAX_CHUNKS_XZ]); triggers a full window rebuild + upload
     void setWindowChunks(int c);
+    // rectangular render window (chunks per axis); used by voxelshot for
+    // large scenes that do not fit in a cubic window
+    void setWindowChunks3(int cx, int cy, int cz);
 
     // ---- sub-grid pool capacity (subdiv_pool_slots, live)
     int  poolSlots() const { return m_poolSlots; }

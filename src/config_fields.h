@@ -26,6 +26,9 @@
     X(renderScale,          "render_scale",           1.f,   0.35f,    1.5f,    "%.3f") \
     X(resMultiplier,        "resolution_multiplier",  1.f,   0.5f,     1.0f,    "%.3f") \
     X(renderDistChunks,     "render_distance",       32.f,   8.f,      128.f,   "%.1f") \
+    X(windowChunksX,        "window_chunks_x",        0.f,   0.f,      512.f,   "%.0f") \
+    X(windowChunksY,        "window_chunks_y",        0.f,   0.f,      512.f,   "%.0f") \
+    X(windowChunksZ,        "window_chunks_z",        0.f,   0.f,      512.f,   "%.0f") \
     X(lodStartChunks,       "lod_start_chunks",      12.f,   2.f,      128.f,   "%.0f") \
     X(farDistChunks,        "far_lod_radius",        96.f,   0.f,      1024.f,  "%.0f") \
     X(subdivPoolSlots,      "subdiv_pool_slots",  262144.f,  CFG_NO_F, CFG_NO_F, "%.0f") \

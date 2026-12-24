@@ -359,6 +359,19 @@ void applyState(const WorldState& ws) {
 }
 
 // ------------------------------------------------------------------ app flow
+// The render window: a cube of renderDistChunks chunks around the player, or
+// - when window_chunks_x/y/z are set - a rectangular window. A scene that
+// reaches far in one direction (a valley seen from its edge, a coastline)
+// needs a window that is wide in X and deep in Z instead of a cube: the
+// cube would have to grow to the far corner and blow up the memory.
+void applyRenderWindow(World& w) {
+    int cx = (int)g_cfg.windowChunksX;
+    int cy = (int)g_cfg.windowChunksY;
+    int cz = (int)g_cfg.windowChunksZ;
+    if (cx > 0 && cy > 0 && cz > 0) w.setWindowChunks3(cx, cy, cz);
+    else w.setWindowChunks((int)g_cfg.renderDistChunks);
+}
+
 // main-menu background: a static demo world rendered behind the menu,
 // built once at startup (before any scene dir is active)
 void ensureMenuWorld() {
@@ -459,7 +472,7 @@ bool stepLoading() {
             g_physics.clear();
             g_grabBody = -1;
             g_worldReady = true;
-            g_world.setWindowChunks((int)g_cfg.renderDistChunks);
+            applyRenderWindow(g_world);
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
             g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             const bool fresh = !save_world_exists();
@@ -5168,8 +5181,15 @@ int main() {
         // apply render-distance changes live
         {
             int rd = (int)g_cfg.renderDistChunks;
-            if (rd != g_world.winChunksX) {
-                g_world.setWindowChunks(rd);
+            int wx = (int)g_cfg.windowChunksX;
+            int wy = (int)g_cfg.windowChunksY;
+            int wz = (int)g_cfg.windowChunksZ;
+            int cw = (wx > 0 && wy > 0 && wz > 0) ? wx : rd;
+            int ch = (wx > 0 && wy > 0 && wz > 0) ? wy : rd;
+            int cd = (wx > 0 && wy > 0 && wz > 0) ? wz : rd;
+            if (cw != g_world.winChunksX || ch != g_world.winChunksY ||
+                cd != g_world.winChunksZ) {
+                applyRenderWindow(g_world);
                 g_needReset = true;
             }
             if (g_world.poolSlots() != (int)g_cfg.subdivPoolSlots) {
