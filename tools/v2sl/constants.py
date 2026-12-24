@@ -125,6 +125,16 @@ REC_SPH_DEL = 3        # remove a sphere
 REC_MEDIUM = 4         # aligned 4x4x4 small-slot group
 REC_WATER_SOURCE = 5   # add/remove a water source
 REC_SUBDIV_CELL = 6    # whole subdivided large cell (512-byte subgrid)
+REC_ATMO_ADD = 7       # Revelation atmospheric/volumetric entity
+REC_ATMO_DEL = 8       # remove entity by id
+ATMO_MAGIC = 0x31544156  # 'VAT1' scene entity snapshot
+
+VOLK_CLOUD = 1
+VOLK_FOG = 2
+VOLK_LIGHT = 3
+VOLK_ATMOSPHERE = 4
+VOL_KINDS = ("cloud", "fog", "light", "atmosphere")
+VOL_CLOUD_TYPES = ("cumulus", "cirrus", "storm")
 
 RECORD_NAMES = {
     REC_LARGE: "large",
@@ -134,6 +144,8 @@ RECORD_NAMES = {
     REC_MEDIUM: "medium",
     REC_WATER_SOURCE: "water_source",
     REC_SUBDIV_CELL: "subdiv_cell",
+    REC_ATMO_ADD: "atmo_add",
+    REC_ATMO_DEL: "atmo_del",
 }
 
 # payload size in bytes of each record type (type byte excluded)
@@ -145,6 +157,8 @@ RECORD_PAYLOAD = {
     REC_SPH_DEL: 32,
     REC_WATER_SOURCE: 25,  # i64 x, i64 y, i64 z, u8 add
     REC_SUBDIV_CELL: 536,  # i64 cell x, y, z + 512 small-block materials
+    REC_ATMO_ADD: 88,      # entity payload (see codec._ATMO_FMT)
+    REC_ATMO_DEL: 4,       # u32 id
 }
 
 # ---------------------------------------------------------------- limits

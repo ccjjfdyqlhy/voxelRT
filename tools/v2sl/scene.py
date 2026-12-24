@@ -115,6 +115,7 @@ class Scene:
         self._records_by_chunk = {}
         self._live_spheres = None
         self._water_sources = None
+        self._live_atmo = None
         self._disk_sig = None
         self.reload()
 
@@ -166,6 +167,7 @@ class Scene:
         self._chunk_coords = None
         self._live_spheres = None
         self._water_sources = None
+        self._live_atmo = None
         self.meta = codec.read_meta(self.meta_path)
         self.state = codec.read_state(self.state_path)
         self._load_journal()
@@ -178,7 +180,8 @@ class Scene:
         # being created or atomically replaced, the file stats catch journal
         # appends and state/meta updates.
         sig = []
-        for path in (self.dir, self.journal_path, self.meta_path, self.state_path):
+        for path in (self.dir, self.journal_path, self.meta_path, self.state_path,
+                     self.path("atmo.bin")):
             try:
                 st = os.stat(path)
                 sig.append((st.st_mtime_ns, st.st_size))
@@ -539,6 +542,26 @@ class Scene:
                     out.discard((rec.x, rec.y, rec.z))
         self._water_sources = out
         return out
+    def live_atmo_entities(self):
+        # Revelation atmospheric/volumetric entities: the game's atmo.bin
+        # snapshot overlaid with the journal's add/remove records.
+        if self._live_atmo is not None:
+            return self._live_atmo
+        ents = {}
+        for e in codec.read_atmo_file(self.path("atmo.bin")):
+            ents[int(e["id"])] = dict(e)
+        for rec in self._records:
+            if rec.type == C.REC_ATMO_ADD and rec.entity is not None:
+                e = dict(rec.entity)
+                ents[int(e["id"])] = e
+            elif rec.type == C.REC_ATMO_DEL:
+                ents.pop(int(rec.atmo_id), None)
+        self._live_atmo = [ents[k] for k in sorted(ents)]
+        return self._live_atmo
+
+    def next_atmo_id(self):
+        ids = [int(e["id"]) for e in self.live_atmo_entities()]
+        return (max(ids) + 1) if ids else 1
 
     # -- summary -------------------------------------------------------
     def info(self):
@@ -600,6 +623,8 @@ class Scene:
             },
             "spheres": len(self.live_spheres()),
             "water_sources": len(self.water_sources()),
+            "atmo_entities": len(self.live_atmo_entities()),
+            "atmo_entity_list": self.live_atmo_entities(),
         }
 
     # -- editing -------------------------------------------------------
@@ -668,6 +693,14 @@ class Scene:
 
     def plan_water_source(self, x, y, z, add):
         return [codec.encode_record(C.REC_WATER_SOURCE, x=x, y=y, z=z, flag=1 if add else 0)], 1, []
+    def plan_atmo_add(self, entity):
+        ent = dict(entity)
+        if not ent.get("id"):
+            ent["id"] = self.next_atmo_id()
+        return [codec.encode_record(C.REC_ATMO_ADD, entity=ent)], 1, []
+
+    def plan_atmo_remove(self, entity_id):
+        return [codec.encode_record(C.REC_ATMO_DEL, atmo_id=int(entity_id))], 1, []
 
     # -- appending -----------------------------------------------------
     def append_records(self, records, force=False):
@@ -695,6 +728,7 @@ class Scene:
         self._chunks = {}
         self._live_spheres = None
         self._water_sources = None
+        self._live_atmo = None
         self._load_journal()
         self._disk_sig = self._disk_signature()
         return {"appended": len(records), "bytes": total,
@@ -751,6 +785,7 @@ class Scene:
             self._chunks = {}
             self._live_spheres = None
             self._water_sources = None
+            self._live_atmo = None
             self._load_journal()
             self._disk_sig = self._disk_signature()
         return {"removed_bytes": len(data) - target,
@@ -809,7 +844,7 @@ class Scene:
         kept = []
         baked_sets = set()
         for rec in self._records:
-            if rec.type == C.REC_WATER_SOURCE:
+            if rec.type in (C.REC_WATER_SOURCE, C.REC_ATMO_ADD, C.REC_ATMO_DEL):
                 kept.append(rec)
                 continue
             if rec.type in (C.REC_SPH_ADD, C.REC_SPH_DEL):
@@ -861,10 +896,15 @@ class Scene:
         blob = bytearray()
         blob += struct.pack("<I", C.JRN_MAGIC)
         for rec in kept:
-            blob += codec.encode_record(
-                rec.type, x=rec.x, y=rec.y, z=rec.z, mat=rec.mat,
-                rx=rec.rx, ry=rec.ry, rz=rec.rz, rr=rec.rr, rmat=rec.rmat,
-                flag=rec.flag)
+            if rec.type == C.REC_ATMO_ADD:
+                blob += codec.encode_record(rec.type, entity=rec.entity)
+            elif rec.type == C.REC_ATMO_DEL:
+                blob += codec.encode_record(rec.type, atmo_id=rec.atmo_id)
+            else:
+                blob += codec.encode_record(
+                    rec.type, x=rec.x, y=rec.y, z=rec.z, mat=rec.mat,
+                    rx=rec.rx, ry=rec.ry, rz=rec.rz, rr=rec.rr, rmat=rec.rmat,
+                    flag=rec.flag)
         tmp = self.journal_path + ".tmp.%d" % os.getpid()
         with open(tmp, "wb") as f:
             f.write(bytes(blob))

@@ -25,7 +25,9 @@ import os
 import sys
 import time
 
+from . import atmo as atmo_mod
 from . import builder as builder_mod
+from . import codec
 from . import constants as C
 from . import edit
 from . import materials_cfg
@@ -98,6 +100,17 @@ High-resolution terrain:
     voxel writes in the same script.
   * `check_terrain` reports slope histogram and isolated holes; use
     `get_section` for a vertical material profile.
+
+Atmosphere & volumetric entities (Revelation Shaders):
+  * `spawn_atmo_entity(kind, x, y, z, ...)` (alias `spawn_volumetric_entity`)
+    places a persistent atmospheric entity at absolute block coordinates:
+    kind = cloud | fog | light | atmosphere.
+    Keys: radius, height, density, coverage, intensity, color=[r,g,b],
+    dir=[x,y,z], noise_scale, anisotropy, subtype=cumulus|cirrus|storm, seed.
+    Written as REC_ATMO_ADD journal records; the game replays them on load.
+  * `list_atmo_entities` returns the live atmo.bin + journal entities.
+  * `remove_atmo_entity(id)` appends REC_ATMO_DEL.
+  * The in-game equivalent is `atmo spawn ...`, `atmo list`, `atmo remove`.
 
 Materials:
   * `list_materials` / `define_material` / `delete_material` edit the game's
@@ -670,6 +683,79 @@ class MCPServer:
                                              "remove": {"type": "boolean", "default": False},
                                              "dry_run": {"type": "boolean", "default": False},
                                              "scene": scene_prop}}},
+            {"name": "spawn_atmo_entity",
+             "description": "Spawn a Revelation atmospheric / volumetric entity "
+                            "(REC_ATMO_ADD) at absolute block coordinates. "
+                            "kind='cloud' (local cumulus/cirrus/storm volume), "
+                            "'fog' (volumetric fog volume), 'light' (volumetric "
+                            "god-ray/light shaft) or 'atmosphere' (local "
+                            "physical haze bubble). Parameters: radius, height, "
+                            "density, coverage, intensity, color=[r,g,b], "
+                            "dir=[x,y,z], noise_scale, anisotropy, subtype, seed. "
+                            "The game applies it on its next load.",
+             "inputSchema": {"type": "object",
+                             "required": ["kind", "x", "y", "z"],
+                             "properties": {
+                                 "kind": {"type": "string",
+                                          "description": "cloud|fog|light|atmosphere (aliases accepted)"},
+                                 "x": {"type": "number"},
+                                 "y": {"type": "number"},
+                                 "z": {"type": "number"},
+                                 "radius": {"type": "number"},
+                                 "height": {"type": "number"},
+                                 "density": {"type": "number"},
+                                 "coverage": {"type": "number"},
+                                 "intensity": {"type": "number"},
+                                 "color": {"oneOf": [vector3_prop,
+                                                     {"type": "string"}]},
+                                 "dir": {"oneOf": [vector3_prop,
+                                                   {"type": "string"}]},
+                                 "direction": {"oneOf": [vector3_prop,
+                                                         {"type": "string"}]},
+                                 "noise_scale": {"type": "number"},
+                                 "anisotropy": {"type": "number"},
+                                 "subtype": {"type": "string",
+                                             "description": "cumulus|cirrus|storm (cloud only)"},
+                                 "seed": {"type": "integer"},
+                                 "id": {"type": "integer"},
+                                 "dry_run": {"type": "boolean", "default": False},
+                                 "scene": scene_prop}}},
+            {"name": "spawn_volumetric_entity",
+             "description": "Alias of spawn_atmo_entity: spawn a cloud/fog/light/"
+                            "atmosphere volumetric entity at the given position.",
+             "inputSchema": {"type": "object",
+                             "required": ["kind", "x", "y", "z"],
+                             "properties": {
+                                 "kind": {"type": "string"},
+                                 "x": {"type": "number"},
+                                 "y": {"type": "number"},
+                                 "z": {"type": "number"},
+                                 "radius": {"type": "number"},
+                                 "height": {"type": "number"},
+                                 "density": {"type": "number"},
+                                 "coverage": {"type": "number"},
+                                 "intensity": {"type": "number"},
+                                 "color": {"oneOf": [vector3_prop, {"type": "string"}]},
+                                 "dir": {"oneOf": [vector3_prop, {"type": "string"}]},
+                                 "noise_scale": {"type": "number"},
+                                 "anisotropy": {"type": "number"},
+                                 "subtype": {"type": "string"},
+                                 "seed": {"type": "integer"},
+                                 "dry_run": {"type": "boolean", "default": False},
+                                 "scene": scene_prop}}},
+            {"name": "list_atmo_entities",
+             "description": "List the atmospheric / volumetric entities of a "
+                            "scene (atmo.bin snapshot + journal records).",
+             "inputSchema": {"type": "object",
+                             "properties": {"scene": scene_prop}}},
+            {"name": "remove_atmo_entity",
+             "description": "Remove an atmospheric entity by id (REC_ATMO_DEL).",
+             "inputSchema": {"type": "object",
+                             "required": ["id"],
+                             "properties": {
+                                 "id": {"type": "integer"},
+                                 "dry_run": {"type": "boolean", "default": False},
+                                 "scene": scene_prop}}},
             {"name": "get_state",
              "description": "Read the world state (player position, window origin, "
                             "hotbar, backpack, world clock).",
@@ -1289,6 +1375,47 @@ class MCPServer:
                 int(args["x"]), int(args["y"]), int(args["z"]),
                 not args.get("remove"))
             result = {"applied": applied, "skipped": skipped}
+            if args.get("dry_run"):
+                result["dry_run"] = True
+                return result
+            result.update(scene.append_records(records))
+            return result
+        if name in ("spawn_atmo_entity", "spawn_volumetric_entity"):
+            scene = self.scene(scene_name)
+            pos = args.get("position", args.get("pos"))
+            if pos is not None and not all(k in args for k in ("x", "y", "z")):
+                if not isinstance(pos, (list, tuple)) or len(pos) != 3:
+                    raise ValueError("position must be [x, y, z]")
+                x, y, z = pos
+            else:
+                x, y, z = args["x"], args["y"], args["z"]
+            merged = dict(args.get("params") or {})
+            merged.update({k: v for k, v in args.items()
+                           if k not in ("kind", "x", "y", "z", "pos",
+                                        "position", "params", "scene",
+                                        "dry_run", "force")})
+            ent = atmo_mod.make_entity(args["kind"], x, y, z, **merged)
+            ent["id"] = scene.next_atmo_id()
+            records, applied, skipped = scene.plan_atmo_add(ent)
+            result = {"entity": ent, "applied": applied, "skipped": skipped}
+            if args.get("dry_run"):
+                result["dry_run"] = True
+                return result
+            result.update(scene.append_records(records))
+            return result
+        if name == "list_atmo_entities":
+            scene = self.scene(scene_name)
+            ents = scene.live_atmo_entities()
+            return {"count": len(ents), "entities": ents}
+        if name == "remove_atmo_entity":
+            scene = self.scene(scene_name)
+            eid = int(args["id"])
+            present = any(int(e.get("id", 0)) == eid
+                          for e in scene.live_atmo_entities())
+            if not present:
+                raise ValueError("no atmo entity with id %d" % eid)
+            records, applied, skipped = scene.plan_atmo_remove(eid)
+            result = {"id": eid, "applied": applied, "skipped": skipped}
             if args.get("dry_run"):
                 result["dry_run"] = True
                 return result

@@ -10,6 +10,7 @@ import os
 import re
 import sys
 
+from . import atmo as atmo_mod
 from . import commands
 from . import constants as C
 from . import codec
@@ -501,6 +502,81 @@ def cmd_water(args):
     return 0
 
 
+def cmd_atmo_spawn(args):
+    _root, scene = resolve_scene(args)
+    params = {
+        "radius": args.radius, "height": args.height,
+        "density": args.density, "coverage": args.coverage,
+        "intensity": args.intensity, "color": args.color,
+        "dir": args.dir, "noise_scale": args.noise_scale,
+        "anisotropy": args.anisotropy, "subtype": args.subtype,
+        "seed": args.seed,
+    }
+    try:
+        ent = atmo_mod.make_entity(args.kind, args.x, args.y, args.z,
+                                   **{k: v for k, v in params.items() if v is not None})
+    except ValueError as exc:
+        return fail(str(exc))
+    ent["id"] = scene.next_atmo_id()
+    records, applied, skipped = scene.plan_atmo_add(ent)
+    payload = {"entity": ent, "applied": applied, "skipped": skipped,
+               "dry_run": bool(args.dry_run)}
+    if args.dry_run:
+        emit(payload)
+        return 0
+    try:
+        result = scene.append_records(records, force=args.force)
+    except EditRefused as exc:
+        payload["refused"] = exc.problems
+        emit(payload)
+        sys.stderr.write("refused: %s\n" % exc)
+        return 2
+    payload.update(result)
+    emit(payload)
+    return 0
+
+
+def cmd_atmo_list(args):
+    _root, scene = resolve_scene(args)
+    entities = scene.live_atmo_entities()
+    payload = {"scene": scene.name, "count": len(entities), "entities": entities}
+    if args.text:
+        lines = ["scene %s: %d atmo entities" % (scene.name, len(entities))]
+        for e in entities:
+            lines.append("  [%s] %s at %.2f %.2f %.2f r=%.1f h=%.1f d=%.2f cov=%.2f" % (
+                e.get("id"), e.get("kind"), e.get("x", 0), e.get("y", 0),
+                e.get("z", 0), e.get("radius", 0), e.get("height", 0),
+                e.get("density", 0), e.get("coverage", 0)))
+        emit(payload, True, chr(10).join(lines))
+    else:
+        emit(payload)
+    return 0
+
+
+def cmd_atmo_remove(args):
+    _root, scene = resolve_scene(args)
+    present = any(int(e.get("id", 0)) == int(args.id)
+                  for e in scene.live_atmo_entities())
+    if not present:
+        return fail("no atmo entity with id %s" % args.id)
+    records, applied, skipped = scene.plan_atmo_remove(args.id)
+    payload = {"id": int(args.id), "applied": applied, "skipped": skipped,
+               "dry_run": bool(args.dry_run)}
+    if args.dry_run:
+        emit(payload)
+        return 0
+    try:
+        result = scene.append_records(records, force=args.force)
+    except EditRefused as exc:
+        payload["refused"] = exc.problems
+        emit(payload)
+        sys.stderr.write("refused: %s\n" % exc)
+        return 2
+    payload.update(result)
+    emit(payload)
+    return 0
+
+
 def cmd_state(args):
     _root, scene = resolve_scene(args)
     if not args.set:
@@ -766,6 +842,42 @@ examples
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--force", action="store_true")
     s.set_defaults(func=cmd_water)
+
+    s = sub.add_parser("atmo-spawn",
+                       help="spawn a Revelation cloud/fog/light/atmosphere entity",
+                       parents=[common])
+    s.add_argument("kind", help="cloud | fog | light | atmosphere")
+    s.add_argument("x", type=float)
+    s.add_argument("y", type=float)
+    s.add_argument("z", type=float)
+    s.add_argument("--radius", type=float, default=None)
+    s.add_argument("--height", type=float, default=None)
+    s.add_argument("--density", type=float, default=None)
+    s.add_argument("--coverage", type=float, default=None)
+    s.add_argument("--intensity", type=float, default=None)
+    s.add_argument("--color", nargs="+", default=None,
+                   help="r g b or r,g,b")
+    s.add_argument("--dir", nargs="+", default=None,
+                   help="direction x y z or x,y,z")
+    s.add_argument("--noise-scale", dest="noise_scale", type=float, default=None)
+    s.add_argument("--anisotropy", type=float, default=None)
+    s.add_argument("--subtype", default=None,
+                   help="cloud subtype: cumulus | cirrus | storm")
+    s.add_argument("--seed", type=int, default=None)
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_atmo_spawn)
+
+    s = sub.add_parser("atmo-list", help="list atmospheric entities",
+                       parents=[common])
+    s.set_defaults(func=cmd_atmo_list)
+
+    s = sub.add_parser("atmo-remove", help="remove an atmospheric entity by id",
+                       parents=[common])
+    s.add_argument("id", type=int)
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--force", action="store_true")
+    s.set_defaults(func=cmd_atmo_remove)
 
     s = sub.add_parser("state", help="read or patch state.bin", parents=[common])
     s.add_argument("--set", action="append", metavar="KEY=VALUE")

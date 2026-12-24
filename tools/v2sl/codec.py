@@ -91,6 +91,101 @@ def write_meta(path, meta):
     os.replace(tmp, path)
 
 
+_ATMO_FMT = "<IBBBBddd13fI"
+_ATMO_SIZE = struct.calcsize(_ATMO_FMT)               # 88
+_ATMO_FIELD_NAMES = (
+    "radius", "height", "density", "coverage", "intensity",
+    "colorR", "colorG", "colorB",
+    "dirX", "dirY", "dirZ", "noiseScale", "anisotropy",
+)
+
+
+def _entity_payload(entity):
+    # Canonical 88-byte little-endian entity layout shared with savegame.cpp.
+    color = entity.get("color", (1.0, 1.0, 1.0))
+    direction = entity.get("dir", entity.get("direction", (0.0, 1.0, 0.0)))
+    if isinstance(color, str):
+        color = tuple(float(v) for v in color.replace(";", ",").split(","))
+    if isinstance(direction, str):
+        direction = tuple(float(v) for v in direction.replace(";", ",").split(","))
+    kind = entity.get("kind", entity.get("kind_id", 1))
+    if isinstance(kind, str):
+        kind_id = {name: i + 1 for i, name in enumerate(C.VOL_KINDS)}.get(kind.lower(), 1)
+    else:
+        kind_id = int(kind)
+    subtype = entity.get("subtype", entity.get("subtype_id", 0))
+    if isinstance(subtype, str):
+        subtype_id = {name: i for i, name in enumerate(C.VOL_CLOUD_TYPES)}.get(subtype.lower(), 0)
+    else:
+        subtype_id = int(subtype)
+    values = [
+        int(entity.get("id", 0)) & 0xFFFFFFFF,
+        kind_id & 0xFF,
+        subtype_id & 0xFF,
+        int(entity.get("seed", 0)) & 0xFF,
+        int(entity.get("flags", 0)) & 0xFF,
+        float(entity.get("x", 0.0)), float(entity.get("y", 0.0)),
+        float(entity.get("z", 0.0)),
+        float(entity.get("radius", 32.0)), float(entity.get("height", 32.0)),
+        float(entity.get("density", 1.0)), float(entity.get("coverage", 0.5)),
+        float(entity.get("intensity", 1.0)),
+        float(color[0]), float(color[1]), float(color[2]),
+        float(direction[0]), float(direction[1]), float(direction[2]),
+        float(entity.get("noiseScale", entity.get("noise_scale", 1.0))),
+        float(entity.get("anisotropy", 0.6)),
+        0,
+    ]
+    return struct.pack(_ATMO_FMT, *values)
+
+
+def _decode_entity_payload(data, offset=0):
+    vals = struct.unpack_from(_ATMO_FMT, data, offset)
+    ent = {
+        "id": vals[0],
+        "kind_id": vals[1],
+        "subtype_id": vals[2],
+        "seed": vals[3],
+        "flags": vals[4],
+        "x": vals[5], "y": vals[6], "z": vals[7],
+        "radius": vals[8], "height": vals[9],
+        "density": vals[10], "coverage": vals[11], "intensity": vals[12],
+        "color": [vals[13], vals[14], vals[15]],
+        "dir": [vals[16], vals[17], vals[18]],
+        "noiseScale": vals[19], "anisotropy": vals[20],
+    }
+    kinds = {C.VOLK_CLOUD: "cloud", C.VOLK_FOG: "fog",
+             C.VOLK_LIGHT: "light", C.VOLK_ATMOSPHERE: "atmosphere"}
+    ent["kind"] = kinds.get(ent["kind_id"], "unknown")
+    cloud_types = {0: "cumulus", 1: "cirrus", 2: "storm"}
+    if ent["kind_id"] == C.VOLK_CLOUD:
+        ent["subtype"] = cloud_types.get(ent["subtype_id"], "cumulus")
+    else:
+        ent["subtype"] = ent["subtype_id"]
+    return ent
+
+
+def read_atmo_file(path):
+    # Optional scene snapshot written by the game (magic 'VAT1').
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return []
+    if len(data) < 8:
+        return []
+    magic, count = struct.unpack_from("<II", data, 0)
+    if magic != C.ATMO_MAGIC or count > 4096:
+        return []
+    out = []
+    pos = 8
+    for _ in range(count):
+        if pos + _ATMO_SIZE > len(data):
+            break
+        out.append(_decode_entity_payload(data, pos))
+        pos += _ATMO_SIZE
+    return out
+
+
 # -------------------------------------------------------------- state.bin
 # Mirrors "struct WorldState" in src/savegame.h.  The C++ struct is written
 # raw, so the exact byte layout (including the trailing pad bytes that
@@ -373,7 +468,8 @@ class Record:
     __slots__ = ("type", "index", "offset",
                  "x", "y", "z", "mat",
                  "sx", "sy", "sz",
-                 "rx", "ry", "rz", "rr", "rmat", "flag", "sub")
+                 "rx", "ry", "rz", "rr", "rmat", "flag", "sub",
+                 "atmo_id", "entity")
 
     def __init__(self, type_, index, offset):
         self.type = type_
@@ -387,6 +483,8 @@ class Record:
         self.rmat = 0
         self.flag = 0
         self.sub = b""
+        self.atmo_id = 0
+        self.entity = None
 
     def to_dict(self):
         kind = C.RECORD_NAMES.get(self.type, "unknown")
@@ -402,6 +500,12 @@ class Record:
             return {"index": self.index, "type": kind,
                     "x": self.x, "y": self.y, "z": self.z,
                     "subdiv_cell": True}
+        if self.type == C.REC_ATMO_ADD:
+            out = {"index": self.index, "type": kind}
+            out.update(self.entity or {})
+            return out
+        if self.type == C.REC_ATMO_DEL:
+            return {"index": self.index, "type": kind, "id": self.atmo_id}
         return {"index": self.index, "type": kind,
                 "x": self.x, "y": self.y, "z": self.z, "material": self.mat}
 
@@ -442,6 +546,11 @@ def parse_journal(data):
         elif rtype == C.REC_SUBDIV_CELL:
             rec.x, rec.y, rec.z = struct.unpack_from("<qqq", data, body)
             rec.sub = bytes(data[body + 24:body + 24 + C.SUB_CELLS])
+        elif rtype == C.REC_ATMO_ADD:
+            rec.entity = _decode_entity_payload(data, body)
+            rec.atmo_id = rec.entity["id"]
+        elif rtype == C.REC_ATMO_DEL:
+            rec.atmo_id = struct.unpack_from("<I", data, body)[0]
         records.append(rec)
         pos += 1 + payload
         index += 1
@@ -449,7 +558,8 @@ def parse_journal(data):
 
 
 def encode_record(rtype, x=0, y=0, z=0, mat=0,
-                  rx=0.0, ry=0.0, rz=0.0, rr=0.0, rmat=0, flag=0, sub=None):
+                  rx=0.0, ry=0.0, rz=0.0, rr=0.0, rmat=0, flag=0, sub=None,
+                  entity=None, atmo_id=0):
     out = bytearray()
     out.append(rtype)
     if rtype == C.REC_SUBDIV_CELL:
@@ -463,4 +573,10 @@ def encode_record(rtype, x=0, y=0, z=0, mat=0,
         out += struct.pack("<ddd f i", rx, ry, rz, rr, rmat)
     elif rtype == C.REC_WATER_SOURCE:
         out += struct.pack("<qqqB", x, y, z, 1 if flag else 0)
+    elif rtype == C.REC_ATMO_ADD:
+        if entity is None:
+            raise ValueError("REC_ATMO_ADD needs entity dict")
+        out += _entity_payload(entity)
+    elif rtype == C.REC_ATMO_DEL:
+        out += struct.pack("<I", int(atmo_id) & 0xFFFFFFFF)
     return bytes(out)

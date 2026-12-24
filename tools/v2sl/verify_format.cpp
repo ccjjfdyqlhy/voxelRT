@@ -41,7 +41,8 @@ const uint8_t MAT_SUBDIV = 10;
 
 enum RecType : uint8_t { REC_LARGE = 0, REC_SMALL = 1, REC_SPH_ADD = 2,
                          REC_SPH_DEL = 3, REC_MEDIUM = 4, REC_WATER_SOURCE = 5,
-                         REC_SUBDIV_CELL = 6 };
+                         REC_SUBDIV_CELL = 6, REC_ATMO_ADD = 7,
+                         REC_ATMO_DEL = 8 };
 
 inline int64_t floorDivS(int64_t v, int64_t d) {
     return v >= 0 ? v / d : -(((-v) + d - 1) / d);
@@ -222,6 +223,10 @@ size_t payloadSize(uint8_t type) {
             return 32;
         case REC_SUBDIV_CELL:
             return 536;
+        case REC_ATMO_ADD:
+            return 88;
+        case REC_ATMO_DEL:
+            return 4;
         default:
             return 0;
     }
