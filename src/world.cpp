@@ -133,6 +133,7 @@ void World::init() {
     size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
+    m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
     // The probe mirror is one float4 per large block: bounded so an extreme
@@ -162,6 +163,7 @@ void World::init() {
     // fluid sources, slide queue or pending probe writes.
     probeCache.clear();
     m_pendingProbeSlots.clear();
+    m_pendingProbeClear.clear();
     m_streamQueue.clear();
     waterSources.clear();
     m_probesUploaded = false;
@@ -211,6 +213,7 @@ void World::unload() {
     winProbes.clear(); winProbes.shrink_to_fit();
     probeCache.clear();
     m_pendingProbeSlots.clear();
+    m_pendingProbeClear.clear();
     winSpheres.clear();
     spheres.clear();
     waterSources.clear();
@@ -231,6 +234,7 @@ void World::setWindowChunks(int c) {
     size_t cells = (size_t)c * c * c * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
+    m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
     // The probe mirror is one float4 per large block: bounded so an extreme
@@ -632,6 +636,7 @@ void World::markDirty(int slot) {
     if ((size_t)(slot + 1) * PROBES_PER_CHUNK <= winProbes.size()) {
         float4* p = &winProbes[(size_t)slot * PROBES_PER_CHUNK];
         for (int i = 0; i < PROBES_PER_CHUNK; ++i) p[i] = float4{0.f, 0.f, 0.f, 0.f};
+        if (slot >= 0 && slot < (int)m_probeInvalid.size()) m_probeInvalid[slot] = 0;
         int x, y, z; windowChunkCoords(slot, x, y, z);
         auto& c = probeCache[I64Key{winCX + x, winCY + y, winCZ + z}];
         for (int i = 0; i < PROBES_PER_CHUNK; ++i) c[i] = float4{0.f, 0.f, 0.f, 0.f};
@@ -884,6 +889,7 @@ void World::rebuildWindowChunk(int slot) {
         else
             std::memset(dst, 0, PROBES_PER_CHUNK * sizeof(float4));
         m_pendingProbeSlots.push_back(slot);
+        if(slot>=0&&slot<(int)m_probeInvalid.size())m_probeInvalid[slot]=0;
     }
 }
 void World::rebuildWindow() {
@@ -920,8 +926,8 @@ void World::rebuildWindow() {
                                      oldAY<winCY || oldAY>=winCY+winChunksY ||
                                      oldAZ<winCZ || oldAZ>=winCZ+winChunksZ;
                 if (leaving) {
-                    std::array<float4,PROBES_PER_CHUNK>& c=
-                        probeCache[I64Key{oldAX,oldAY,oldAZ}];
+                    const I64Key oldKey{oldAX,oldAY,oldAZ};
+                    std::array<float4,PROBES_PER_CHUNK>& c=probeCache[oldKey];
                     std::memcpy(c.data(),&winProbes[(size_t)slot*PROBES_PER_CHUNK],
                                 PROBES_PER_CHUNK*sizeof(float4));
                 }
@@ -982,10 +988,16 @@ void World::clearWindowSlot(int slot) {
     std::fill(cells,cells+CHUNK_CELLS,MAT_EMPTY);
     winMeta[slot]=ChunkMeta{};
     if (m_probesEnabled) {
-        std::fill(winProbes.begin()+(size_t)slot*PROBES_PER_CHUNK,
-                  winProbes.begin()+(size_t)(slot+1)*PROBES_PER_CHUNK,
-                  float4{0.f,0.f,0.f,0.f});
-        m_pendingProbeSlots.push_back(slot);
+        // During a fast slide the host copy is not read again until either
+        // the chunk is rebuilt (which seeds it) or a world switch performs a
+        // full upload; mark it invalid instead of paying a 16 MB memset for
+        // every entering slab. The device probe is still zeroed in one
+        // batched kernel at sync time.
+            std::fill(winProbes.begin()+(size_t)slot*PROBES_PER_CHUNK,
+                      winProbes.begin()+(size_t)(slot+1)*PROBES_PER_CHUNK,
+                      float4{0.f,0.f,0.f,0.f});
+            if(slot>=0&&slot<(int)m_probeInvalid.size())m_probeInvalid[slot]=0;
+        m_pendingProbeClear.push_back(slot);
     }
 }
 void World::streamWindow(float budgetMs) {
@@ -1324,13 +1336,18 @@ void World::resetProbes() {
         m_probesUploaded = false;
         return;
     }
-    for (auto& e : probeCache)
-        for (int i = 0; i < PROBES_PER_CHUNK; ++i) e.second[i] = float4{0.f, 0.f, 0.f, 0.f};
-    for (auto& p : winProbes) p = float4{0.f, 0.f, 0.f, 0.f};
-    if (m_probesUploaded) {
-        rt_upload_probes(winProbes.data(), (int)(winProbes.size() / PROBES_PER_CHUNK));
-        // probeCache keep the zeroed entries so entering chunks stay empty
-    }
+    // The window probe mirror is 256 MB at the default 32^3 render
+    // distance. Zeroing it on the CPU and uploading it every time the
+    // daylight changes was a ~90 ms synchronous stall during play. Zero the
+    // device buffer with one async memset and mark the host copy invalid;
+    // slots are re-seeded from a zero source (or a copied fresh probe) when
+    // they are rebuilt, and a full upload on a world switch zeroes the
+    // invalid host slots first.
+    probeCache.clear();
+    m_probeInvalid.assign(m_probeInvalid.size(),1);
+    m_pendingProbeSlots.clear();
+    m_pendingProbeClear.clear();
+    if (m_probesUploaded) rt_reset_probes();
 }
 void World::syncGPU(bool stream) {
     const bool reportSyncStats = std::getenv("VOXELRT_WORLD_SYNC_STATS") != nullptr;
@@ -1391,13 +1408,29 @@ void World::syncGPU(bool stream) {
         int chunkCount=(int)(winProbes.size()/PROBES_PER_CHUNK);
         if(chunkCount>0 && rt_light_cache_enabled()) {
             if(!m_probesUploaded || switched) {
+                // A world switch uploads the whole host probe mirror; make
+                // sure slots skipped during fast slides are zero first.
+                if(m_probesEnabled && (int)m_probeInvalid.size()>=chunkCount) {
+                    for(int s=0;s<chunkCount;++s) if(m_probeInvalid[s]) {
+                        std::memset(&winProbes[(size_t)s*PROBES_PER_CHUNK],0,
+                                    PROBES_PER_CHUNK*sizeof(float4));
+                        m_probeInvalid[s]=0;
+                    }
+                }
                 rt_upload_probes(winProbes.data(),chunkCount);
                 m_probesUploaded=true;
-            } else if(!m_pendingProbeSlots.empty()) {
-                uniqueIndices(m_pendingProbeSlots);
-                rt_upload_probes(winProbes.data(),chunkCount,
-                                 m_pendingProbeSlots.data(),
-                                 (int)m_pendingProbeSlots.size());
+            } else {
+                if(!m_pendingProbeClear.empty()) {
+                    uniqueIndices(m_pendingProbeClear);
+                    rt_clear_probes(m_pendingProbeClear.data(),
+                                    (int)m_pendingProbeClear.size());
+                }
+                if(!m_pendingProbeSlots.empty()) {
+                    uniqueIndices(m_pendingProbeSlots);
+                    rt_upload_probes(winProbes.data(),chunkCount,
+                                     m_pendingProbeSlots.data(),
+                                     (int)m_pendingProbeSlots.size());
+                }
             }
         } else if(rt_light_cache_enabled()) {
             // The host mirror is gone (budget): the device copy MUST go
@@ -1409,6 +1442,7 @@ void World::syncGPU(bool stream) {
             m_probesUploaded=false;
         }
         m_pendingProbeSlots.clear();
+        m_pendingProbeClear.clear();
     }
     bool hadUpdates=m_fullUpload||!m_pendingChunks.empty()||m_spheresDirty;
     m_viewChanged=false;

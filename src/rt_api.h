@@ -267,6 +267,13 @@ void               rt_upload_spheres(const SphereObj* s, int n);
 // (used to persist probe progress across a window slide)
 void               rt_upload_probes(const float4* data, int chunkCount,
                                     const int* slots = nullptr, int n = 0);
+// zero a sparse list of window-chunk probe slots in one device pass;
+// used when a sliding chunk slot is cleared (much cheaper than one
+// H2D copy per chunk)
+void               rt_clear_probes(const int* slots, int n);
+// zero the whole device probe cache (daylight reset) without a
+// 256 MB host->device copy
+void               rt_reset_probes();
 void               rt_read_probes(float4* dst, int chunkCount);
 void               rt_upload_textures(const unsigned char* data,
                                       const int* offset, const int* size,

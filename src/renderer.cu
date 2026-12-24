@@ -551,7 +551,8 @@ struct DevCtx {
     bool skyValid=false;
     CamParams skyCam{};
     ChunkUpload* chunkUpdates=nullptr;PoolUpload* poolUpdates=nullptr;
-    size_t chunkUpdateCap=0,poolUpdateCap=0;
+    int* probeClearSlots=nullptr;
+    size_t chunkUpdateCap=0,poolUpdateCap=0,probeClearCap=0;
     ChunkMeta* meta = nullptr;
     size_t metaCap = 0;
     SphereBVHNode* sphereBvh = nullptr;
@@ -802,7 +803,7 @@ void devFreeWorld(DevCtx& d) {
     if (d.id < 0) return;
     cudaSetDevice(d.id);
     cudaFree(d.large); cudaFree(d.subdiv); cudaFree(d.subpool); cudaFree(d.submask);
-    cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.chunkUpdateCap=d.poolUpdateCap=0;
+    cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);cudaFree(d.probeClearSlots);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.probeClearSlots=nullptr;d.chunkUpdateCap=d.poolUpdateCap=d.probeClearCap=0;
     cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);
     for(int i=0;i<3;++i){cudaFree(d.farCells[i]);d.farCells[i]=nullptr;d.farCap[i]=0;d.farBands[i]=FarBandGPU{};}
     d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farBandCount=0;
@@ -1202,6 +1203,16 @@ void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_
     }
 }
 
+__global__ void clearProbeSlotsKernel(float4* probes,size_t cap,
+                                      const int* slots,int n) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    int slot=slots[i];
+    if(slot<0||(size_t)slot>=cap)return;
+    float4* p=probes+(size_t)slot*PROBES_PER_CHUNK;
+    for(int k=0;k<PROBES_PER_CHUNK;++k)p[k]=make_float4(0.f,0.f,0.f,0.f);
+}
+
 void rt_upload_probes(const float4* data, int chunkCount,
                       const int* slots, int n) {
     if(!rt_light_cache_enabled())return;
@@ -1243,6 +1254,46 @@ void rt_upload_probes(const float4* data, int chunkCount,
                                 cudaMemcpyHostToDevice,d.stream);
             }
         }
+        cudaEventRecord(d.mirrorReady,d.stream);
+    }
+}
+
+void rt_clear_probes(const int* slots, int n) {
+    if(!rt_light_cache_enabled()||!slots||n<=0)return;
+    for(int dev=0;dev<g_ndev;++dev){
+        auto& d=g_devs[dev];
+        if(!d.probes||d.probeCap==0)continue;
+        cudaSetDevice(d.id);
+        if((size_t)n>d.probeClearCap){
+            if(d.probeClearSlots)cudaFree(d.probeClearSlots);
+            d.probeClearSlots=nullptr;d.probeClearCap=0;
+            if(cudaMalloc(&d.probeClearSlots,(size_t)n*sizeof(int))!=cudaSuccess){
+                cudaGetLastError();continue;
+            }
+            d.probeClearCap=n;
+        }
+        // small slot list: a synchronous H2D is negligible next to the old
+        // one-copy-per-slot path and avoids pageable async semantics
+        if(cudaMemcpy(d.probeClearSlots,slots,(size_t)n*sizeof(int),
+                      cudaMemcpyHostToDevice)!=cudaSuccess){cudaGetLastError();continue;}
+        int threads=256;
+        clearProbeSlotsKernel<<<(n+threads-1)/threads,threads,0,d.stream>>>(
+            d.probes,d.probeCap,d.probeClearSlots,n);
+        cudaError_t ce=cudaPeekAtLastError();
+        if(ce!=cudaSuccess){fprintf(stderr,"probe clear kernel: %s\n",cudaGetErrorString(ce));cudaGetLastError();}
+        cudaEventRecord(d.mirrorReady,d.stream);
+    }
+}
+
+void rt_reset_probes() {
+    if(!rt_light_cache_enabled())return;
+    for(int dev=0;dev<g_ndev;++dev){
+        auto& d=g_devs[dev];
+        if(!d.probes||d.probeCap==0)continue;
+        cudaSetDevice(d.id);
+        cudaError_t e=cudaMemsetAsync(d.probes,0,
+            d.probeCap*PROBES_PER_CHUNK*sizeof(float4),d.stream);
+        if(e!=cudaSuccess){fprintf(stderr,"probe reset: %s\n",cudaGetErrorString(e));cudaGetLastError();continue;}
         cudaEventRecord(d.mirrorReady,d.stream);
     }
 }

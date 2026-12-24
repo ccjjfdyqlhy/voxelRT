@@ -432,6 +432,8 @@ private:
     std::vector<float4> winProbes;    // window mirror: winChunks^3 * PROBES_PER_CHUNK float4
     std::unordered_map<I64Key, std::array<float4, PROBES_PER_CHUNK>, I64Hash> probeCache;
     std::vector<int>  m_pendingProbeSlots;
+    std::vector<int>  m_pendingProbeClear; // slots whose GPU probes must be zeroed
+    std::vector<uint8_t> m_probeInvalid;   // host probe slot is stale (cleared/deferred)
     bool              m_probesUploaded = false;
     // the host probe mirror fits the budget (see PROBE_MIRROR_BUDGET in
     // world.cpp); oversized windows run the GI fully fresh instead
