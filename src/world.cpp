@@ -1425,9 +1425,17 @@ void World::setViewVelocity(float3 velocity) {
 }
 int World::chunkLODLevel(int slot) const {
     if(!m_lodEnabled)return 0;
+    // The tier ladder is shared with the device DDA (render_device.cuh):
+    // 0 = the fine cells, 1 = the 2-block proxy, 2 = the 4-block proxy.
+    // The far tier used to hang off a window-size constant on the device
+    // while the host only knew three levels, so the two backends disagreed
+    // about the same chunk - and the middle tier was dead code in the
+    // default setup.
     int x,y,z;windowChunkCoords(slot,x,y,z);
     float distance=std::max({fabsf((x*CHUNK+4)-m_viewPosition.x),fabsf((y*CHUNK+4)-m_viewPosition.y),fabsf((z*CHUNK+4)-m_viewPosition.z)});
-    return distance>m_lodStart*CHUNK*2?2:distance>m_lodStart*CHUNK?1:0;
+    if(distance>m_lodStart*CHUNK*2)return 2;
+    if(distance>m_lodStart*CHUNK)return 1;
+    return 0;
 }
 // progress of the running far-grid build: the bands are built one after
 // the other, each sweeping its columns z-major (the loading screen's LOD

@@ -229,7 +229,6 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
                                            // 96-byte struct copy rides on
                                            // the register budget
     int cachedLodLevel = 1;
-    const float farChunkDist = (float)(fmaxf(w.cX, fmaxf(w.cY, w.cZ)) * CHUNK) / 3.f;
     for (int i = 0; i < (dimX+dimY+dimZ+3); ++i) {
         if (t > t1) return false;
         int idx = cellIndex(cx, cy, cz, w);
@@ -244,8 +243,15 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
                     float3 center = f3((float)((cx & ~7) + 4), (float)((cy & ~7) + 4), (float)((cz & ~7) + 4));
                     float3 delta = center - w.lodCenter;
                     float dist = fmaxf(fabsf(delta.x), fmaxf(fabsf(delta.y), fabsf(delta.z)));
+                    // The tier ladder is shared with the host
+                    // (World::chunkLODLevel): 1 = the fine cells, 2 = the
+                    // 2-block proxy, 4 = the 4-block proxy. The far tier used
+                    // to hang off a window-size constant that had nothing to
+                    // do with lodStart, so the middle tier was dead code in
+                    // the default setup and the device disagreed with the
+                    // mesh backends about the same chunk.
                     if (dist > w.lodStart * 2) {
-                        cachedLodLevel = (dist > farChunkDist) ? CHUNK : 4;
+                        cachedLodLevel = 4;
                     } else if (dist > w.lodStart) {
                         cachedLodLevel = 2;
                     }
