@@ -76,6 +76,7 @@ bool uiAnyOverlayOpen();   // any screen != game (pointer should be free)
 bool uiMenuMode();         // main menu, scene select or options-from-menu shown
 bool uiMainOpen();         // main menu screen visible
 bool uiScenesOpen();       // scene-select screen visible
+void uiScenesScroll(int dir); // wheel over the scene list (+1 up, -1 down)
 void uiEnterMenu();        // show the main menu (main saves before calling)
 
 // one-shot events polled by the main loop:

@@ -2212,6 +2212,11 @@ void processEvents() {
                     mapWheel(ev.wheel);
                     break;
                 }
+                // the scene list is its own scroll viewport
+                if (g_screen == SCR_SCENES) {
+                    uiScenesScroll(ev.wheel > 0 ? 1 : -1);
+                    break;
+                }
                 bool gameKeys = g_app == APP_GAME && !uiPauseOpen() &&
                                 !uiOptionsOpen() && !uiMenuMode();
                 bool zoomB = gameKeys && keyDown((KeyId)g_cfg.bind[ACT_ZOOM]);
@@ -2247,7 +2252,7 @@ void processEvents() {
                     else if (gameKeys && shiftB && blockSel)
                         g_blockSize = (g_blockSize + 2) % 3; // down = smaller
                     else if (zoomB) g_zoomLevel = fminf(0.8f, g_zoomLevel * 1.2f);
-                    else if (uiOptionsOpen()) uiOptionsScroll(1);
+                    else if (uiOptionsOpen()) uiOptionsScroll(-1);
                     else if (gameKeys) uiCycleSlot(1);
                 }
                 break;
