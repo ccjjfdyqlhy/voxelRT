@@ -155,6 +155,20 @@ procedurally generated world and arbitrary-precision coordinates.
 - **Day/night cycle** (speed adjustable in options), procedural sky with sun
   and moon, stars at night, and wind-driven clouds — planar cirrus and a
   volumetric slab, with three quality levels (off / planar / volumetric).
+- **Revelation atmosphere, clouds, volumetric fog & light** (ported from
+  `temp/shaders`; `atmo_model 2` / `atmo model revelation`, the default):
+  Preetham-turbidity physical sky with exponential Rayleigh/Mie/ozone density
+  and a multi-scattering approximation; low cumulus, cirrus/cirrocumulus and
+  altostratus cloud layers with cloud shadows; height-falloff wind-noise
+  volumetric fog with sun optical depth, cloud shadowing and light shafts.
+  Persistent **atmospheric entities** can be spawned at any position with
+  parameters: `cloud` (cumulus/cirrus/storm), `fog`, `light` (volumetric god
+  ray) and `atmosphere`. In game use `atmo spawn cloud x y z radius=.. height=..
+  density=.. coverage=.. color=r,g,b subtype=storm`, `atmo list`,
+  `atmo remove <id>`, `atmo clear`; agents use MCP `spawn_atmo_entity` /
+  `spawn_volumetric_entity`, `list_atmo_entities`, `remove_atmo_entity` or the
+  CLI `atmo-spawn` / `atmo-list` / `atmo-remove`. Entities are journalled as
+  `REC_ATMO_ADD/DEL` and snapshotted to `atmo.bin` on save.
 - **Sandbox editing**: one block item per material with a `Shift`+wheel
   adjustable placement size (large / medium / small), plus resizable spheres;
   a semi-transparent placement preview shows the exact target voxel (red when
@@ -241,8 +255,13 @@ procedurally generated world and arbitrary-precision coordinates.
   smooth even at the heaviest preset.
 - **Scene loading with a progress bar**: opening a scene shows a progress UI
   (over the animated menu world) while the edit journal replays incrementally
-  and CPU window preparation runs in the background. The final GPU upload
-  can still produce a brief pause.
+  and CPU window preparation runs in the background. Saved non-empty chunks
+  from the whole scene are preloaded into the cache (empty snapshots are
+  skipped); while flying/free-falling fast only chunks inside the camera
+  frustum are strongly loaded, and the deferred ones are filled in as soon as
+  the speed drops. The final GPU upload can still produce a brief pause.
+- **Scrollable scene list**: the scene picker scrolls row by row with the
+  wheel and shows a slim scrollbar for the current position.
 - **Render pipeline options**: quality presets (Low…Ultra), paths-per-pixel,
   trace distance, bounce depth, sun shadows, indirect GI, contact AO, cloud
   density / wind, tonemap curve (Reinhard / ACES / AgX), denoiser strength

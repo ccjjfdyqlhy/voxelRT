@@ -104,6 +104,18 @@
 - **昼夜循环**（速度可在选项调节）、程序化天空（太阳、月亮、夜间星空），
   以及随风飘动的云——平面卷云 + 体积云层，三种质量档位
   （关闭 / 平面 / 体积）。
+- **Revelation Shaders 大气/云/体积雾/体积光**（从 `temp/shaders` 接入，
+  `atmo_model 2` / `atmo model revelation`，默认）：Preetham 浑浊度气溶胶、
+  指数 Rayleigh/Mie/臭氧标高、HaringPro 多次散射近似的物理天空；低空积云、
+  卷云/卷积云、高层云四层云系与云影；考虑高度衰减、三维风噪声、三采样太阳
+  光深、云影与多次散射的体积雾/光柱。可在指定位置以参数生成持久化**大气实体**
+  （`cloud` / `fog` / `light` / `atmosphere`）：游戏内 `atmo spawn cloud x y z
+  radius=.. height=.. density=.. coverage=.. intensity=.. color=r,g,b
+  dir=x,y,z noise=.. anisotropy=.. subtype=cumulus|cirrus|storm`、`atmo list`、
+  `atmo remove <id>`；Agent/CLI 用 MCP 工具 `spawn_atmo_entity`
+  （别名 `spawn_volumetric_entity`）、`list_atmo_entities`、
+  `remove_atmo_entity` 或 `v2sl atmo-spawn/atmo-list/atmo-remove`。实体写入
+  日志（`REC_ATMO_ADD/DEL`）并在存档时快照到 `atmo.bin`。
 - **沙盒编辑**：每种材质一个方块物品，用 `Shift`+滚轮调节放置尺寸
   （大 / 中 / 小），另有可调半径的球体；半透明放置预览框会显示目标方块
   的确切位置（被占时变红），完整的中块会被整体破坏。
@@ -134,8 +146,11 @@
   渲染 / 界面 / 硬件 / 控制 / 法律 五个页签。覆盖层页签可调节准星、
   体素轮廓线与放置预览框（开关、粗细、亮度、透明度）。
 - **带进度条的场景加载**：打开场景时在（动画中的菜单世界）背景上显示
-  进度条 UI，同时增量回放编辑日志并在后台准备 CPU 渲染窗口；末尾的
-  GPU 数据提交仍可能导致短暂停顿。
+  进度条 UI，同时增量回放编辑日志并在后台准备 CPU 渲染窗口。加载预取会把
+  场景中已保存、非空的区块预热进缓存（跳过空区块）；高速自由落体/飞行时只
+  强加载视锥内区块，其余暂缓，速度降下来后迅速补齐。末尾的 GPU 数据提交
+  仍可能导致短暂停顿。
+- **场景列表滚动**：场景选择面板支持滚轮逐行滚动，并显示当前位置的滚动条。
 - **渲染管线选项**：画质预设（Low…Ultra）、每像素路径数、追踪距离、弹射深度、
   太阳阴影、间接全局光照、接触环境光遮蔽、云密度/风速、色调映射曲线
   （Reinhard / ACES / AgX）、降噪强度与半径、固定 RNG 种子、累积帧数上限，
