@@ -3244,13 +3244,30 @@ void drawUiToast() {
 // once at startup, where the player, the world and the config live. All
 // feedback goes through consoleLogf (0 normal, 1 error, 2 echo, 3 success).
 
+// ASCII case-insensitive prefix test for argument completion.
+bool ciPrefix(const char* s, const char* prefix) {
+    while (*prefix) {
+        unsigned char a = (unsigned char)*s++;
+        unsigned char b = (unsigned char)*prefix++;
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return true;
+}
+
 // on/off/1/0/toggle for the boolean commands; returns false on junk
 bool parseOnOff(const char* s, int cur, int& out) {
-    if (!strcmp(s, "on") || !strcmp(s, "1") || !strcmp(s, "true") ||
-        !strcmp(s, "yes")) { out = 1; return true; }
-    if (!strcmp(s, "off") || !strcmp(s, "0") || !strcmp(s, "false") ||
-        !strcmp(s, "no")) { out = 0; return true; }
-    if (!strcmp(s, "toggle") || !strcmp(s, "t")) { out = cur ? 0 : 1; return true; }
+    if (platCaseInsensitiveEqual(s, "on") ||
+        platCaseInsensitiveEqual(s, "1") ||
+        platCaseInsensitiveEqual(s, "true") ||
+        platCaseInsensitiveEqual(s, "yes")) { out = 1; return true; }
+    if (platCaseInsensitiveEqual(s, "off") ||
+        platCaseInsensitiveEqual(s, "0") ||
+        platCaseInsensitiveEqual(s, "false") ||
+        platCaseInsensitiveEqual(s, "no")) { out = 0; return true; }
+    if (platCaseInsensitiveEqual(s, "toggle") ||
+        platCaseInsensitiveEqual(s, "t")) { out = cur ? 0 : 1; return true; }
     return false;
 }
 
@@ -3266,16 +3283,16 @@ int completeOnOff(const char* word, const char** out, int maxOut) {
     const char* opts[] = { "on", "off", "toggle" };
     int k = 0;
     for (const char* o : opts)
-        if (!strncmp(o, word, strlen(word)) && k < maxOut) out[k++] = o;
+        if (ciPrefix(o, word) && k < maxOut) out[k++] = o;
     return k;
 }
 int completeWeather(const char* word, const char** out, int maxOut) {
-    const size_t n = strlen(word);
     int k = 0;
     for (int i = 0; i < W_COUNT && k < maxOut; ++i)
-        if (!strncmp(weatherName(i), word, n)) out[k++] = weatherName(i);
-    if (!strncmp("auto", word, n) && k < maxOut) out[k++] = "auto";
-    if (!strncmp("list", word, n) && k < maxOut) out[k++] = "list";
+        if (ciPrefix(weatherName(i), word)) out[k++] = weatherName(i);
+    if (ciPrefix("auto", word) && k < maxOut) out[k++] = "auto";
+    if (ciPrefix("list", word) && k < maxOut) out[k++] = "list";
+    if (ciPrefix("set", word) && k < maxOut) out[k++] = "set";
     return k;
 }
 int completeTime(const char* word, const char** out, int maxOut) {
@@ -4219,7 +4236,7 @@ constexpr int CFG_COUNT = (int)(sizeof(CFGS) / sizeof(CFGS[0]));
 void cfgNumCmd(int argc, char** argv) {
     const CfgNum* c = nullptr;
     for (int i = 0; i < CFG_COUNT; ++i)
-        if (!strcmp(argv[0], CFGS[i].name)) { c = &CFGS[i]; break; }
+        if (platCaseInsensitiveEqual(argv[0], CFGS[i].name)) { c = &CFGS[i]; break; }
     if (!c) return;
     auto fmt = [&](char* buf, size_t n) {
         if (c->kind == 2)

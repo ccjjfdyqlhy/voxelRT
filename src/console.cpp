@@ -50,6 +50,29 @@ float   g_anim = 0.f;
     return q;
 }
 
+unsigned char asciiLower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c - 'A' + 'a') : c;
+}
+
+bool asciiCaseEqual(const char* a, const char* b) {
+    while (*a && *b) {
+        if (asciiLower((unsigned char)*a) != asciiLower((unsigned char)*b))
+            return false;
+        ++a; ++b;
+    }
+    return *a == *b;
+}
+
+bool asciiCaseStarts(const char* s, const char* prefix, int prefixLen) {
+    for (int i = 0; i < prefixLen; ++i) {
+        if (!s[i]) return false;
+        if (asciiLower((unsigned char)s[i]) !=
+            asciiLower((unsigned char)prefix[i]))
+            return false;
+    }
+    return true;
+}
+
 void logPush(const char* s, int kind) {
     LogLine& l = g_log[g_logNext];
     size_t n = strlen(s);
@@ -76,9 +99,10 @@ struct Cmd {
 std::vector<Cmd> g_cmds;
 
 int findCmd(const char* word) {
+    while (*word == '/') ++word;   // tolerate a leading slash here too
     for (int i = 0; i < (int)g_cmds.size(); ++i)
-        if (!strcmp(g_cmds[i].name, word) ||
-            (g_cmds[i].alias[0] && !strcmp(g_cmds[i].alias, word)))
+        if (asciiCaseEqual(g_cmds[i].name, word) ||
+            (g_cmds[i].alias[0] && asciiCaseEqual(g_cmds[i].alias, word)))
             return i;
     return -1;
 }
@@ -170,9 +194,11 @@ void cmdEcho(int argc, char** argv) {
 void execute(char* line) {
     g_logScroll = 0;               // Enter always snaps back to the newest
     logPush(line, 2);
-    while (*line == '/') ++line;   // tolerate a leading slash
+    char* cmdline = line;
+    while (*cmdline == ' ' || *cmdline == '\t') ++cmdline;
+    while (*cmdline == '/') ++cmdline;   // tolerate a leading slash
     char* argv[16];
-    int argc = tokenize(line, argv, 16);
+    int argc = tokenize(cmdline, argv, 16);
     if (argc == 0) return;
     int idx = findCmd(argv[0]);
     if (idx >= 0) {
@@ -188,32 +214,38 @@ void execute(char* line) {
 // its usage (+help, truncated); a prefix -> the matching command names.
 void hintForInput(char* out, size_t n) {
     out[0] = 0;
-    // the first word of the input (up to the first space or the caret)
+    // Find the command word, ignoring leading whitespace and the optional
+    // leading slash (execute() accepts both, so the hint has to as well).
+    const char* p = g_in;
+    while (*p == ' ' || *p == '\t') ++p;
+    while (*p == '/') ++p;
     char word[24];
     int wlen = 0;
-    for (int i = 0; i < g_len && g_in[i] != ' ' && g_in[i] != '\t' &&
-                     wlen < (int)sizeof(word) - 1; ++i)
-        word[wlen++] = g_in[i];
+    while (*p && *p != ' ' && *p != '\t' &&
+           wlen < (int)sizeof(word) - 1)
+        word[wlen++] = *p++;
     word[wlen] = 0;
     if (wlen == 0) return;
-    if (wlen > 0 && (strchr(g_in, ' ') || strchr(g_in, '\t'))) {
+    if (*p == ' ' || *p == '\t') {
         // arguments are being typed: show the matched command's usage
         int idx = findCmd(word);
         if (idx < 0) return;
         const Cmd& c = g_cmds[(size_t)idx];
-        snprintf(out, n, "%s%s%s - %s", c.name,
-                 c.alias[0] ? " (" : "", c.alias[0] ? c.alias : "",
-                 c.help);
+        if (c.alias[0])
+            snprintf(out, n, "%s (%s) %s - %s", c.name, c.alias, c.args,
+                     c.help);
+        else
+            snprintf(out, n, "%s %s - %s", c.name, c.args, c.help);
         return;
     }
     // still typing the command word: prefix matches
     const char* match[12];
     int nm = 0;
     for (int i = 0; i < (int)g_cmds.size() && nm < 12; ++i) {
-        if (!strncmp(g_cmds[(size_t)i].name, word, (size_t)wlen))
+        if (asciiCaseStarts(g_cmds[(size_t)i].name, word, wlen))
             match[nm++] = g_cmds[(size_t)i].name;
         else if (g_cmds[(size_t)i].alias[0] &&
-                 !strncmp(g_cmds[(size_t)i].alias, word, (size_t)wlen))
+                 asciiCaseStarts(g_cmds[(size_t)i].alias, word, wlen))
             match[nm++] = g_cmds[(size_t)i].alias;
     }
     if (nm == 0 || nm > 8) return;   // no hint for nothing or for everything
@@ -222,7 +254,6 @@ void hintForInput(char* out, size_t n) {
         used += (size_t)snprintf(out + used, n - used, "%s%s",
                                  i ? "  " : "", match[i]);
 }
-
 // ------------------------------------------------------------ completion
 // Tab completes the token the caret sits in: the first word completes from
 // the command registry, later tokens from the matched command's argument
@@ -233,7 +264,11 @@ void tabComplete() {
     int start = 0;
     for (int i = 0; i < g_caret; ++i)
         if (g_in[i] == ' ' || g_in[i] == '\t') start = i + 1;
-    const bool firstWord = (start == 0);
+    // The command word can be preceded by leading whitespace; anything else
+    // before the token means the caret is in an argument.
+    bool firstWord = true;
+    for (int i = 0; i < start; ++i)
+        if (g_in[i] != ' ' && g_in[i] != '\t') { firstWord = false; break; }
     char word[IN_CAP + 1];
     int wlen = g_caret - start;
     if (wlen < 0) wlen = 0;
@@ -243,22 +278,32 @@ void tabComplete() {
 
     const char* match[16];
     int n = 0;
+    int slashLen = 0;
     if (firstWord) {
+        // execute() accepts "/cmd"; completion should complete "cmd" while
+        // keeping the slash the player already typed.
+        while (slashLen < wlen && word[slashLen] == '/') ++slashLen;
+        const char* typed = word + slashLen;
+        const int typedLen = wlen - slashLen;
         for (int i = 0; i < (int)g_cmds.size() && n < 16; ++i) {
-            if (!strncmp(g_cmds[(size_t)i].name, word, (size_t)wlen))
+            if (asciiCaseStarts(g_cmds[(size_t)i].name, typed, typedLen))
                 match[n++] = g_cmds[(size_t)i].name;
             if (g_cmds[(size_t)i].alias[0] &&
-                !strncmp(g_cmds[(size_t)i].alias, word, (size_t)wlen) && n < 16)
+                asciiCaseStarts(g_cmds[(size_t)i].alias, typed, typedLen) &&
+                n < 16)
                 match[n++] = g_cmds[(size_t)i].alias;
         }
     } else {
         // arguments: the COMMAND word (the input's first token) decides who
         // completes, whatever token sits before the one being completed
+        const char* p = g_in;
+        while (*p == ' ' || *p == '\t') ++p;
+        while (*p == '/') ++p;
         char cmd[24];
         int clen = 0;
-        for (int i = 0; i < g_len && g_in[i] != ' ' && g_in[i] != '\t' &&
-                         clen < (int)sizeof(cmd) - 1; ++i)
-            cmd[clen++] = g_in[i];
+        while (*p && *p != ' ' && *p != '\t' &&
+               clen < (int)sizeof(cmd) - 1)
+            cmd[clen++] = *p++;
         cmd[clen] = 0;
         int idx = findCmd(cmd);
         if (idx < 0 || !g_cmds[(size_t)idx].completeArgs) return;
@@ -267,9 +312,11 @@ void tabComplete() {
     if (n == 0) return;
     if (n == 1) {
         int repl = (int)strlen(match[0]);
-        if (start + repl >= IN_CAP) return;
-        for (int i = 0; i < repl; ++i) g_in[start + i] = match[0][i];
-        g_len = start + repl;
+        const int prefix = firstWord ? slashLen : 0;
+        if (start + prefix + repl + 1 > IN_CAP) return;
+        for (int i = 0; i < prefix; ++i) g_in[start + i] = '/';
+        memcpy(g_in + start + prefix, match[0], (size_t)repl);
+        g_len = start + prefix + repl;
         g_in[g_len++] = ' ';
         g_in[g_len] = 0;
         g_caret = g_len;
@@ -282,10 +329,13 @@ void tabComplete() {
         while (c < common && match[i][c] == match[0][c]) ++c;
         common = c;
     }
-    if (common > wlen) {
-        if (start + common > IN_CAP) common = IN_CAP - start;
-        for (int i = wlen; i < common; ++i) g_in[start + i] = match[0][i];
-        g_len = g_caret = start + common;
+    const int typedLen = firstWord ? (wlen - slashLen) : wlen;
+    const int insertAt = start + (firstWord ? slashLen : 0);
+    if (common > typedLen) {
+        if (insertAt + common > IN_CAP) common = IN_CAP - insertAt;
+        for (int i = typedLen; i < common; ++i)
+            g_in[insertAt + i] = match[0][i];
+        g_len = g_caret = insertAt + common;
         g_in[g_len] = 0;
     }
     char buf[LOG_LINE] = "";
@@ -295,7 +345,6 @@ void tabComplete() {
                                  i ? "  " : "", match[i]);
     logPush(buf, 0);
 }
-
 } // namespace
 
 // One coordinate: exported for the game's own commands (main.cpp).

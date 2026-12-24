@@ -12,7 +12,8 @@
 // startup with consoleAddCommand(), each with an optional argument
 // completer. See main.cpp's registerConsoleCommands() for the game's set.
 //
-// Commands are bare words; a leading '/' is tolerated. Arguments are
+// Commands are bare words matched ASCII case-insensitively; a leading '/'
+// is tolerated (and is kept by Tab completion). Arguments are
 // whitespace-separated; coordinates accept plain integers/decimals (`128`,
 // `-3.5`) and Minecraft-style `~` offsets relative to the player (`~`,
 // `~10`, `~-4.5`) where a command says so. Integer blocks stay in int64, so
