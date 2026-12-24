@@ -35,6 +35,7 @@ dist/
 .zcode/
 opencode.json
 tempate_shader/
+temp/
 
 # docs/ is local only: the folder is kept on this machine and is not in
 # the repository
