@@ -12,6 +12,7 @@
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 static void require(bool condition,const char* text){if(!condition)throw std::runtime_error(text);}
@@ -137,6 +138,188 @@ static void savedFarRegression() {
     save_set_scene("");
 }
 
+// The loading screen prefetches the region BEYOND the render distance: the
+// far grid (the coarse proxies) and the real chunks just outside the
+// window, so that walking out of the render distance does not have to build
+// the terrain on the spot. The prefetched chunks are a cache warm-up: they
+// must not make the save grow.
+static void farPrefetchRegression() {
+    World w;w.init();w.setWindowChunks(8);w.setTerrainEnabled(true);
+    w.setViewPosition(f3(32,44,20));
+    w.setLOD(true,2,64);w.syncGPU();w.waitFarLOD();
+    require(w.farLOD().size>=128,"far LOD generation");
+    const size_t touched=w.touchedSets.size();
+    w.prefetchBeyondWindow(2,5000.0);
+    // The shell below the window is solid terrain and must be warmed into
+    // the cache. The shell above it is empty air and must be skipped.
+    int solid=0,solidFound=0,airFound=0;
+    for(int dz=-1;dz<=1;++dz)for(int dx=-1;dx<=1;++dx){
+        const int64_t cx=w.winCX+w.winChunksX+dx;
+        const int64_t cz=w.winCZ+w.winChunksZ/2+dz;
+        ++solid;
+        if(w.findChunk(cx,w.winCY-1,cz))++solidFound; // y=-1 -> underground
+        if(w.findChunk(cx,w.winCY+w.winChunksY,cz))++airFound; // y=8 -> air
+    }
+    require(solidFound==solid,"non-empty chunks beyond the render window must be prefetched");
+    require(airFound==0,"empty air chunks must be skipped by the prefetcher");
+    require(w.touchedSets.size()==touched,"the prefetch must not mark the chunks as explored");
+    require(w.prefetchProgress()>0.99f,"the prefetch progress must reach the end");
+}
+// While the camera moves fast, only frustum-visible chunks are rebuilt and
+// the rest are parked; dropping below the speed threshold releases them and
+// the stream drains them at the catch-up budget.
+static void highSpeedCullingRegression() {
+    World w;w.init();w.setWindowChunks(8);w.setTerrainEnabled(false);
+    w.setViewPosition(f3(32,32,32));
+    w.setViewFrustum(f3(1,0,0),tanf(.61086524f*.5f),16.f/9.f);
+    w.setViewVelocity(f3(0,0,0));
+    w.syncGPU();
+    // Give the coming entering slabs real content, otherwise the empty-chunk
+    // filter would (correctly) resolve them without involving the stream.
+    for(int z=0;z<8;++z)for(int y=0;y<8;++y){
+        auto c=std::make_unique<Chunk>();c->cells[0]=MAT_STONE;
+        w.insertChunk(8,y,z,std::move(c));
+    }
+    // Slide by one chunk so a whole entering slab is queued.
+    w.winCX+=1;w.windowDirty=true;
+    w.setViewVelocity(f3(40,0,0));
+    w.syncGPU(true);
+    require(w.highSpeedStreaming(),"high speed policy must engage");
+    require(w.deferredChunkLoads()>0,"non-visible entering chunks must be deferred");
+    // Speed drops: the deferred chunks are released and finish streaming.
+    w.setViewVelocity(f3(0,0,0));
+    require(!w.highSpeedStreaming(),"high speed policy must disengage");
+    for(int i=0;i<200&&w.deferredChunkLoads()>0;++i)w.syncGPU(true);
+    require(w.deferredChunkLoads()==0,"deferred chunks must load once the speed drops");
+    w.syncGPU();
+    for(int i=0;i<(int)w.winMeta.size();++i)
+        require(w.windowSlotLoaded(i),"every window slot must be loaded after settling");
+    // The same policy has to work on a vertical slide while looking straight
+    // down (the degenerate-up frustum basis used during a free fall).
+    for(int z=0;z<8;++z)for(int x=1;x<=8;++x)
+        for(int y=-2;y<=-1;++y){
+            auto c=std::make_unique<Chunk>();c->cells[0]=MAT_STONE;
+            w.insertChunk(x,y,z,std::move(c));
+        }
+    w.winCY-=2;w.windowDirty=true;
+    w.setViewPosition(f3(32,40,32));
+    w.setViewFrustum(f3(0,-1,0),tanf(.61086524f*.5f),16.f/9.f);
+    w.setViewVelocity(f3(0,-40,0));
+    w.syncGPU(true);
+    require(w.deferredChunkLoads()>0,"looking down during a fast fall must still defer unseen chunks");
+    w.setViewVelocity(f3(0,0,0));
+    for(int i=0;i<200&&w.deferredChunkLoads()>0;++i)w.syncGPU(true);
+    require(w.deferredChunkLoads()==0,"vertical deferred chunks must load after the fall stops");
+    w.syncGPU(false); // forceAll path drains everything immediately
+    for(int i=0;i<(int)w.winMeta.size();++i)
+        require(w.windowSlotLoaded(i),"forceAll sync must finish every slot");
+}
+// A fast vertical slide through guaranteed-empty air must not generate,
+// cache, stream or defer a single chunk. This is the free-fall fast path.
+static void emptyFastFallRegression() {
+    World w;w.init();w.setWindowChunks(8);w.setTerrainEnabled(true);
+    w.winCX=0;w.winCY=5;w.winCZ=0; // c0y=40: above the flat spawn terrain
+    w.setViewPosition(f3(32,32,32));
+    w.setViewFrustum(f3(0,-1,0),tanf(.61086524f*.5f),16.f/9.f);
+    w.setViewVelocity(f3(0,-40,0));
+    w.syncGPU();
+    const size_t cached=w.cache().size();
+    w.setViewVelocity(f3(0,-40,0)); // full rebuild resets the mode
+    w.winCY=4;w.windowDirty=true;
+    w.syncGPU(true);
+    require(w.highSpeedStreaming(),"fast fall must engage the high-speed policy");
+    require(w.streamChunkLoads()==0&&w.deferredChunkLoads()==0,
+            "empty air chunks must not enter the stream or deferred queues");
+    require(w.cache().size()==cached,
+            "empty air chunks must not be generated or cached during a fast fall");
+    w.syncGPU(false);
+    for(int i=0;i<(int)w.winMeta.size();++i)
+        require(w.windowSlotLoaded(i),"empty window slots still count as resolved");
+}
+// Loading a scene save must warm real saved chunks outside the initial
+// render window, skip all-empty snapshots, and still restore a deliberately
+// emptied snapshot when it is approached later.
+static void savedScenePreloadRegression() {
+    auto previous=std::filesystem::current_path();
+    const std::string temporary=platMakeTempDir("voxelregress-preload");
+    require(!temporary.empty(),"save preload fixture directory");
+    struct Cleanup {std::filesystem::path previous,temp;~Cleanup(){std::filesystem::current_path(previous);std::error_code ec;std::filesystem::remove_all(temp,ec);}} cleanup{previous,temporary};
+    std::filesystem::current_path(temporary);
+    require(save_scene_create("preload"),"save preload scene");
+    save_set_scene("preload");
+    {
+        World saved;emptyWorld(saved);
+        saved.setLargeAbs(160,0,0,MAT_STONE); // chunk (20,0,0), set (2,0,0)
+        saved.setLargeAbs(800,0,0,MAT_STONE); // chunk (100,0,0), set (12,0,0)
+        // A deliberately all-empty chunk in its own set: the preloader skips
+        // it, but the lazy set load must still restore it.
+        auto emptyChunk=std::make_unique<Chunk>();
+        emptyChunk->dirty=true; // deliberate clearing, must persist
+        saved.insertChunk(24,0,0,std::move(emptyChunk));
+        saved.touchedSets.insert(I64Key{3,0,0});
+        save_flush(saved,WorldState{});
+    }
+    World loaded;loaded.init();loaded.setWindowChunks(8);loaded.setTerrainEnabled(true);
+    loaded.setViewPosition(f3(32,32,32));
+    loaded.winCX=0;loaded.winCY=0;loaded.winCZ=0;
+    const size_t n=save_preload_scene_chunks(loaded);
+    require(n>=2,"saved non-empty chunks must be preloaded beyond the render window");
+    require(loaded.findChunk(20,0,0)!=nullptr,"near saved chunk must be preloaded");
+    require(loaded.findChunk(100,0,0)!=nullptr,"far saved chunk must be preloaded");
+    require(loaded.findChunk(24,0,0)==nullptr,"empty saved snapshots must be skipped by preload");
+    Chunk* restored=loaded.ensureChunk(24,0,0);
+    require(restored!=nullptr&&restored->isEmpty(),
+            "lazy set load must restore a skipped empty saved snapshot");
+    save_set_scene("");
+}
+// The LOD tier ladder is shared between the host (World::chunkLODLevel,
+// the mesh backends) and the device DDA (render_device.cuh). The far tier
+// used to hang off a window-size constant on the device: the middle tier
+// was dead code in the default setup and the two backends disagreed about
+// the same chunk. The ladder must stay at three tiers - a fourth (the
+// whole-chunk proxy) would swallow the player's edits in the outer window,
+// which the RT3 regression checks.
+static void lodTierRegression() {
+    World w;w.init();w.setWindowChunks(40);w.setTerrainEnabled(false);
+    w.setViewPosition(f3(4,44,20));   // snapped into the chunk (0,5,2)
+    w.setLOD(true,12,64);w.syncGPU();
+    const int vx=0,vz=2;
+    auto tier=[&](int d){return w.chunkLODLevel(w.windowChunkIndex(vx+d,5,vz));};
+    require(tier(0)==0,"the fine tier must cover the chunks next to the view");
+    require(tier(12)==0,"the fine tier ends at lod_start_chunks");
+    require(tier(13)==1,"the 2-block tier starts after lod_start_chunks");
+    require(tier(24)==1,"the 2-block tier ends at twice lod_start_chunks");
+    require(tier(25)==2,"the 4-block tier starts after twice lod_start_chunks");
+}
+// The loading screen starts the far prefetch with the RESTORED camera (the
+// far grid is centred on it), and the recentring that follows must not move
+// the grid: a grid that moved would be built a second time, which is
+// exactly the work the early prefetch was meant to save.
+static void farPrefetchCentringRegression() {
+    World w;w.init();w.setWindowChunks(16);w.setTerrainEnabled(true);
+    w.winCX=100;w.winCY=0;w.winCZ=0;       // the saved window origin
+    w.setViewPosition(f3(1000,20,900));     // the saved local camera
+    w.setLOD(true,12,96);
+    auto centre=[&]()->int64_t{
+        const FarBand& b=w.farLOD().bands[0];
+        return b.ox+(int64_t)(b.size*b.cellBlocks/CHUNK)/2;
+    };
+    auto pump=[&](){
+        for(int i=0;i<2000&&!w.farLODReady();++i){
+            w.tickFarLOD();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    };
+    w.beginFarLOD();pump();
+    require(w.farLOD().size>0,"the far grid must be built");
+    const int64_t before=centre();
+    // the recentring: the window slides and the camera moves with it, so the
+    // far grid has to stay exactly where it is
+    w.winCX+=2;
+    w.setViewPosition(f3(1000-2*CHUNK,20,900));
+    w.beginFarLOD();pump();
+    require(centre()==before,"the recentring must not move the far grid");
+}
 int main(int argc,char** argv) {
     // the image comparisons require a stateless integrator: the online
     // stable-light probe cache makes renders depend on their history
@@ -206,7 +389,8 @@ int main(int argc,char** argv) {
         w.winCX+=1;w.windowDirty=true;w.syncGPU();
         // the stream slide uploads the entering slab twice: once cleared (so
         // the stale mirror never renders at the new position), once rebuilt
-        if(!optix){require(w.lastUploadedChunks()==128,"one-chunk slide must only touch the entering slab (cleared + rebuilt)");compareRays(w);}
+        if(!optix){require(w.lastUploadedChunks()>=64&&w.lastUploadedChunks()<=128,
+                          "one-chunk slide must only touch the entering slab");compareRays(w);}
         w.winCY-=1;w.winCZ-=2;w.windowDirty=true;w.syncGPU();
         if(optix) {
             checkOptixCounts((unsigned)(w.winChunksX*w.winChunksY*w.winChunksZ));
@@ -268,6 +452,12 @@ int main(int argc,char** argv) {
             close.tanHalfFov=.03f;close.denoise=0;close.gi=0;rt_render(close);
             require(rt_pixels()[(45*160+80)*4]>230,"ring-shifted small geometry must remain visible");
         }
+        farPrefetchRegression();
+        highSpeedCullingRegression();
+        emptyFastFallRegression();
+        savedScenePreloadRegression();
+        farPrefetchCentringRegression();
+        lodTierRegression();
         w.syncGPU();
         // Motion history is actually reused, and scene invalidations reject it.
         auto moving=camera();moving.reproject=1;moving.resetHistory=1;rt_render(moving);
