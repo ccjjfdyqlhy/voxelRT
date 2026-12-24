@@ -104,6 +104,23 @@ def test_codec_roundtrip():
     ok = (not corrupt and len(recs) == 1 and recs[0].flag == 1)
     check("codec: water source record round-trip", ok)
 
+    ent = {"id": 7, "kind": "cloud", "subtype": "storm", "x": 12.5,
+           "y": 80.0, "z": -4.0, "radius": 20.0, "height": 16.0,
+           "density": 1.2, "coverage": 0.7, "intensity": 1.5,
+           "color": [1.0, 0.8, 0.6], "dir": [0.2, 0.9, 0.1],
+           "noiseScale": 1.5, "anisotropy": 0.4, "seed": 9}
+    blob = codec.encode_record(C.REC_ATMO_ADD, entity=ent)
+    recs, corrupt = codec.parse_journal(blob)
+    ok = (not corrupt and len(recs) == 1 and recs[0].entity["id"] == 7
+          and recs[0].entity["kind"] == "cloud"
+          and recs[0].entity["subtype"] == "storm"
+          and abs(recs[0].entity["z"] + 4.0) < 1e-9)
+    check("codec: atmo entity record round-trip", ok)
+    blob = codec.encode_record(C.REC_ATMO_DEL, atmo_id=7)
+    recs, corrupt = codec.parse_journal(blob)
+    check("codec: atmo remove record round-trip",
+          not corrupt and len(recs) == 1 and recs[0].atmo_id == 7)
+
     sub = bytes((i % 15) for i in range(C.SUB_CELLS))
     blob = codec.encode_record(C.REC_SUBDIV_CELL, x=-7, y=3, z=11, sub=sub)
     recs, corrupt = codec.parse_journal(blob)
@@ -872,6 +889,60 @@ def test_safety(root, scene_name):
         check("safety: a healthy journal accepts an edit", ok)
 
 
+def test_mcp_atmo_entities():
+    from v2sl import scene as scene_mod
+    from v2sl.mcp import MCPServer
+    with tempfile.TemporaryDirectory() as tmp:
+        saves = os.path.join(tmp, "saves")
+        scene_mod.create_scene(saves, "atmo", "void")
+        srv = MCPServer(saves)
+        try:
+            names = [t["name"] for t in srv.handle(
+                {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["tools"]]
+            check("mcp: atmo entity tools are listed",
+                  "spawn_atmo_entity" in names and "list_atmo_entities" in names
+                  and "remove_atmo_entity" in names)
+            r = srv.call_tool("spawn_atmo_entity", {
+                "kind": "cloud", "x": 10, "y": 80, "z": 5, "radius": 20,
+                "height": 16, "density": 1.2, "coverage": 0.7,
+                "color": [1, 0.9, 0.8], "subtype": "cirrus", "scene": "atmo"})
+            r2 = srv.call_tool("spawn_volumetric_entity", {
+                "kind": "light", "x": 4, "y": 75, "z": 5, "radius": 4,
+                "height": 30, "intensity": 2, "dir": [0.2, 0.9, 0.1],
+                "scene": "atmo"})
+            lst = srv.call_tool("list_atmo_entities", {"scene": "atmo"})
+            check("mcp: spawn spools cloud and volumetric light entities",
+                  lst["count"] == 2
+                  and [e["id"] for e in lst["entities"]] ==
+                      [r["entity"]["id"], r2["entity"]["id"]]
+                  and lst["entities"][0]["subtype"] == "cirrus",
+                  "list=%s" % lst)
+            info = srv.call_tool("scene_info", {"scene": "atmo"})
+            check("scene: info reports atmo entities",
+                  info["atmo_entities"] == 2, "info=%s" % info.get("atmo_entities"))
+            rm = srv.call_tool("remove_atmo_entity", {
+                "id": r["entity"]["id"], "scene": "atmo"})
+            lst = srv.call_tool("list_atmo_entities", {"scene": "atmo"})
+            check("mcp: remove_atmo_entity appends a delete record",
+                  rm["appended"] == 1 and lst["count"] == 1,
+                  "rm=%s list=%s" % (rm, lst))
+            # snapshot persistence: atmo.bin + journal overlay
+            scene = vs.Scene(saves, "atmo")
+            ents = scene.live_atmo_entities()
+            with open(os.path.join(scene.dir, "atmo.bin"), "wb") as f:
+                f.write(codec.struct.pack("<II", C.ATMO_MAGIC, len(ents)))
+                for e in ents:
+                    f.write(codec._entity_payload(e))
+            scene.reload()
+            check("scene: atmo.bin snapshot is read back",
+                  [e["id"] for e in scene.live_atmo_entities()] ==
+                      [r2["entity"]["id"]])
+            scene.close()
+        finally:
+            for cached in list(srv._scenes.values()):
+                cached.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--saves", default=None)
@@ -912,6 +983,7 @@ def main():
         test_materialize_site()
         test_bake(root, name, exe)
         test_safety(root, name)
+        test_mcp_atmo_entities()
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
