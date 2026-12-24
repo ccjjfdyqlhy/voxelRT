@@ -133,6 +133,7 @@ void World::init() {
     size_t cells = (size_t)winChunksX * winChunksY * winChunksZ * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
+    m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     winLarge.assign(cells, MAT_EMPTY);
     winSubdiv.assign(cells, -1);
@@ -183,6 +184,9 @@ void World::init() {
     touchedSets.clear();
     m_lastChunk = nullptr;
     winCX = winCY = winCZ = 0;
+    // the pool boundary is unknown again: the next scan walks the window
+    m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
+    m_poolLodStart=-1;m_poolLodEnabled=false;
 }
 
 // Release the world's memory. The chunk cache (with its sub-grids), the
@@ -205,6 +209,7 @@ void World::unload() {
     m_forcedMesh.clear();
     m_streamQueue.clear();
     m_slotPool.clear(); m_slotPool.shrink_to_fit();
+    m_slotHasSub.clear(); m_slotHasSub.shrink_to_fit();
     winMeta.clear(); winMeta.shrink_to_fit();
     winLarge.clear(); winLarge.shrink_to_fit();
     winSubdiv.clear(); winSubdiv.shrink_to_fit();
@@ -223,6 +228,8 @@ void World::unload() {
     m_probesUploaded = false;
     windowDirty = true;
     m_fullUpload = true;
+    m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
+    m_poolLodStart=-1;m_poolLodEnabled=false;
 }
 
 void World::setWindowChunks(int c) {
@@ -234,6 +241,7 @@ void World::setWindowChunks(int c) {
     size_t cells = (size_t)c * c * c * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
+    m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     winLarge.assign(cells, MAT_EMPTY);   // runtime-sized window buffers
     winSubdiv.assign(cells, -1);
@@ -288,6 +296,7 @@ void World::setPoolSlots(int slots) {
     winPoolFree.clear();
     winPoolNum = 0;
     std::fill(winSubdiv.begin(), winSubdiv.end(), -1);
+    m_slotHasSub.assign(m_slotHasSub.size(),0);
     windowDirty = true;
     m_fullUpload = true;
 }
@@ -803,9 +812,12 @@ bool World::slotWantsPool(int slot) const {
 }
 void World::freeSlotPool(int slot) {
     auto* dstSub=&winSubdiv[(size_t)slot*CHUNK_CELLS];
-    for(int i=0;i<CHUNK_CELLS;++i) {
-        if(dstSub[i]>=0){winSubMask[dstSub[i]]=0;winPoolFree.push_back(dstSub[i]);}
-        dstSub[i]=-1;
+    if(slot<0||slot>=(int)m_slotHasSub.size()||m_slotHasSub[slot]) {
+        for(int i=0;i<CHUNK_CELLS;++i) {
+            if(dstSub[i]>=0){winSubMask[dstSub[i]]=0;winPoolFree.push_back(dstSub[i]);}
+            dstSub[i]=-1;
+        }
+        if(slot>=0&&slot<(int)m_slotHasSub.size())m_slotHasSub[slot]=0;
     }
 }
 // Promote/demote window slots between "fine sub-grids in the pool" and
@@ -815,24 +827,70 @@ void World::freeSlotPool(int slot) {
 // whole window: the CUDA mirror stays byte-identical outside the promoted /
 // demoted slots, and the OptiX/RT3 backends (which never re-upload the
 // device mirror) keep a consistent chunk layout.
+void World::updatePoolState(int slot) {
+    bool want=slotWantsPool(slot);
+    if(want==(bool)m_slotPool[slot])return;
+    m_slotPool[slot]=want?1:0;
+    if(want) { // promote: queued like a slide -- the meta proxies the
+               // chunk already renders with stay valid until then
+        m_streamQueue.push_back(slot);m_streamSorted=false;
+    }
+    else {
+        freeSlotPool(slot);          // meta proxies stay valid (cache)
+        if(slot>=0&&slot<(int)m_slotHasSub.size())m_slotHasSub[slot]=0;
+    }
+    // Upload the changed sub-division indices as well. Merely rebuilding
+    // the mesh left d_winSubdiv pointing at a pool slot that has already
+    // been recycled by another chunk.
+    m_pendingChunks.push_back(slot);
+    m_pendingMesh.push_back(slot);
+    m_forcedMesh.push_back(slot);
+}
 void World::refreshLODPools() {
     if(!m_packed)return;
-    for(int slot=0;slot<(int)winMeta.size();++slot) {
-        bool want=slotWantsPool(slot);
-        if(want==(bool)m_slotPool[slot])continue;
-        m_slotPool[slot]=want?1:0;
-        if(want) { // promote: queued like a slide -- the meta proxies the
-                   // chunk already renders with stay valid until then
-            m_streamQueue.push_back(slot);m_streamSorted=false;
-        }
-        else freeSlotPool(slot);          // meta proxies stay valid (cache)
-        // Upload the changed sub-division indices as well. Merely rebuilding
-        // the mesh left d_winSubdiv pointing at a pool slot that has already
-        // been recycled by another chunk.
-        m_pendingChunks.push_back(slot);
-        m_pendingMesh.push_back(slot);
-        m_forcedMesh.push_back(slot);
+    // The pool boundary is a cube shell around the view: a slot inside it
+    // always wants the fine sub-grids, a slot outside it never does. Only
+    // the slots ON the shell can change state, so the scan walks that shell
+    // instead of the whole window - and a view that did not move at all
+    // cannot change anything, which skips the scan completely.
+    //
+    // The full window scan was O(N^3) with a modulo per slot, and it ran on
+    // EVERY frame (the render distance allows 128-chunk windows: 2 million
+    // slots). The shell is O(R^2) - a few thousand slots for any window.
+    const int vx=(int)floorf(m_viewPosition.x/CHUNK);
+    const int vy=(int)floorf(m_viewPosition.y/CHUNK);
+    const int vz=(int)floorf(m_viewPosition.z/CHUNK);
+    const bool first=(m_poolViewX==INT64_MIN);
+    const bool moved=first||vx!=m_poolViewX||vy!=m_poolViewY||vz!=m_poolViewZ;
+    const bool settings=first||m_lodStart!=m_poolLodStart||m_lodEnabled!=m_poolLodEnabled;
+    if(!moved&&!settings)return;              // nothing can have changed
+    // A view that jumped (a teleport, a load) or changed LOD settings moves
+    // the whole boundary: then the window has to be walked completely.
+    const int jump=first?2:std::max({std::abs(vx-(int)m_poolViewX),
+                                      std::abs(vy-(int)m_poolViewY),
+                                      std::abs(vz-(int)m_poolViewZ)});
+    if(settings||jump>1) {
+        for(int slot=0;slot<(int)winMeta.size();++slot) updatePoolState(slot);
+    } else {
+        // The pool boundary sits one chunk outside the LOD start (the fine
+        // sub-grids are kept within lod_start*CHUNK+CHUNK blocks). A view
+        // that moved by one chunk can only flip the slots on the three
+        // layers around that boundary.
+        const int R=m_lodStart+1;
+        for(int d=std::max(0,R-1);d<=R+1;++d)
+            for(int dz=-d;dz<=d;++dz)
+                for(int dy=-d;dy<=d;++dy)
+                    for(int dx=-d;dx<=d;++dx) {
+                        if(std::max({std::abs(dx),std::abs(dy),std::abs(dz)})!=d)continue;
+                        const int wx=vx+dx,wy=vy+dy,wz=vz+dz;
+                        if((unsigned)wx>=(unsigned)winChunksX||
+                           (unsigned)wy>=(unsigned)winChunksY||
+                           (unsigned)wz>=(unsigned)winChunksZ)continue;
+                        updatePoolState(windowChunkIndex(wx,wy,wz));
+                    }
     }
+    m_poolViewX=vx;m_poolViewY=vy;m_poolViewZ=vz;
+    m_poolLodStart=m_lodStart;m_poolLodEnabled=m_lodEnabled;
 }
 void World::rebuildWindowChunk(int slot) {
     int wx,wy,wz; windowChunkCoords(slot,wx,wy,wz);
@@ -857,6 +915,7 @@ void World::rebuildWindowChunk(int slot) {
         std::memcpy(&winPool[(size_t)pool*SUB_CELLS],src,SUB_CELLS);
         winSubMask[pool]=mediumMask(src);
         dstSub[i]=pool; m_pendingSlots.push_back(pool);
+        if(slot>=0&&slot<(int)m_slotHasSub.size())m_slotHasSub[slot]=1;
     }
     m_slotPool[slot]=wantPool?1:0;
     buildMeta(slot,c);
@@ -949,6 +1008,7 @@ void World::rebuildWindow() {
     } else {
         ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
         std::fill(winSubdiv.begin(),winSubdiv.end(),-1);
+        m_slotHasSub.assign(m_slotHasSub.size(),0);
         m_dirtyChunks.clear();m_pendingChunks.clear();m_pendingSlots.clear();m_pendingMesh.clear();m_forcedMesh.clear();
         m_streamQueue.clear(); // a full rebuild fills everything synchronously
         for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
@@ -980,7 +1040,10 @@ void World::prepareWindow() {
 // ---- streaming window fill (slides): the entering chunks rebuild a slice
 // at a time while the far LOD covers the gap (see traceFar's cellReady path)
 void World::clearWindowSlot(int slot) {
-    freeSlotPool(slot); // return sub-grid pool slots, reset the subdiv table
+    if(slot<0||slot>=(int)m_slotHasSub.size()||m_slotHasSub[slot]) {
+        freeSlotPool(slot); // return sub-grid pool slots, reset the subdiv table
+        if(slot>=0&&slot<(int)m_slotHasSub.size())m_slotHasSub[slot]=0;
+    }
     // pre-mark the slot's pool intent so refreshLODPools does not re-queue
     // it before the stream rebuild (which recomputes the flag anyway)
     m_slotPool[slot]=slotWantsPool(slot)?1:0;

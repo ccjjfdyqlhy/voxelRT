@@ -380,6 +380,7 @@ private:
     // per window slot: 1 = the fine sub-grids live in the pool (LOD0 ring),
     // 0 = the chunk renders from its meta proxies only
     std::vector<uint8_t> m_slotPool;
+    std::vector<uint8_t> m_slotHasSub; // slot's winSubdiv may hold pool slots
     bool slotWantsPool(int slot) const;
     void refreshLODPools();          // promote/demote after a view chunk move
     void freeSlotPool(int slot);
@@ -395,6 +396,14 @@ private:
     // (re)upload or clear the readiness mask; forceReplace on a world switch
     void updateCellReady(bool forceReplace = false);
     std::atomic<int> m_preparedChunks{0};
+    // The pool boundary (World::refreshLODPools) is a cube shell around the
+    // view. The view position and the LOD settings of the last scan are
+    // remembered, so a scan that cannot change anything is skipped and a
+    // scan that can only change the shell only walks the shell.
+    int64_t m_poolViewX=INT64_MIN,m_poolViewY=INT64_MIN,m_poolViewZ=INT64_MIN;
+    int  m_poolLodStart=-1;
+    bool m_poolLodEnabled=false;
+    void updatePoolState(int slot);
     float3 m_pendingGpuShift{};
     bool m_packed = false;
     int64_t m_packedCX = 0, m_packedCY = 0, m_packedCZ = 0;
