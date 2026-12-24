@@ -35,6 +35,7 @@
 #define GL_GLEXT_PROTOTYPES
 
 #include <array>
+#include <atomic>
 #include <vector>
 #include <algorithm>
 #include <chrono>
@@ -420,6 +421,7 @@ double g_loadStart = 0.0;
 double g_loadShownAt = 0.0;
 bool   g_loadNeedDemo = false;
 bool   g_loadNeedVoid = false;
+bool   g_loadJournalAfterSeed = false;
 int    g_loadPreset = SCENE_PRESET_DEMO;
 char   g_loadScene[64] = "";
 JournalReader g_loadJournal;
@@ -432,6 +434,23 @@ int    g_loadLightFrames = 0;  // game-view frames rendered during the load
 bool   g_loadUploaded = false; // stage 4 one-shot guard
 double g_loadSpinStart = -1.0;   // when the window->LOD 1-turn spin began
 constexpr int LOAD_LIGHT_FRAMES = 42; // probe-warm length (~0.5 s of frames)
+// The chunks just OUTSIDE the render distance are prefetched while the
+// loading screen is up. The far-LOD grid covers that region with coarse
+// proxies, but the real chunks are still built when the window slides over
+// them: two chunks of shell cover the walk out of the render distance, and
+// the budget keeps the loading from growing without bounds.
+constexpr int LOAD_PREFETCH_RADIUS = 2;        // chunks
+constexpr double LOAD_PREFETCH_BUDGET_MS = 1200.0;
+// The saved camera: the far grid is centred on it, so it has to be known
+// before the far prefetch starts.
+WorldState g_loadState;
+bool g_loadHaveState = false;
+std::atomic<int> g_loadPreloadDone{0};
+std::atomic<int> g_loadPreloadTotal{0};
+void loadPreloadProgress(int done, int total) {
+    g_loadPreloadTotal.store(total, std::memory_order_relaxed);
+    g_loadPreloadDone.store(done, std::memory_order_relaxed);
+}
 
 double nowSeconds(); // defined in the input section below
 void maybeRecenter(bool syncGPU = true);
@@ -452,9 +471,12 @@ void startLoadingScene(const char* scene) {
     g_loadStart = nowSeconds();
     g_loadNeedDemo = false;
     g_loadNeedVoid = false;
+    g_loadJournalAfterSeed = false;
     g_loadPreset = SCENE_PRESET_DEMO;
     g_loadJournal = JournalReader{};
     g_loadPreparing=false;
+    g_loadPreloadDone.store(0, std::memory_order_relaxed);
+    g_loadPreloadTotal.store(0, std::memory_order_relaxed);
 }
 
 // advance the loading state machine; returns true once the game is entered
@@ -473,12 +495,39 @@ bool stepLoading() {
             g_grabBody = -1;
             g_worldReady = true;
             applyRenderWindow(g_world);
+            // The saved camera decides where the far grid - the region
+            // BEYOND the render distance - is centred, so the state has to
+            // be restored before the far prefetch starts. Otherwise the
+            // whole loading phase prefetched the region around the camera
+            // of the previous scene and had to do it again later.
+            g_player=Player{};
+            g_player.pos=f3(64.f,1.f,90.f);
+            g_player.yaw=0.f;g_player.pitch=-.05f;
+            g_loadHaveState = save_state_load(g_loadState);
+            if(g_loadHaveState) {
+                applyState(g_loadState);
+            } else if (g_loadPreset == SCENE_PRESET_VOID) {
+                // Void has no ground to stand on: start flying near the
+                // single Light block, looking toward (0,0,0).
+                g_player.pos = f3(4.f, 4.f, 8.f);
+                g_player.yaw = -0.4636f;
+                g_player.pitch = -0.45f;
+                g_player.fly = true;
+                g_player.onGround = false;
+            }
             g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
             g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
+            // The far grid is the region beyond the render distance. It is
+            // prefetched from the very START of the loading, so its build
+            // overlaps the journal replay and the preset seed - the two
+            // long phases - instead of only the window preparation.
+            g_world.beginFarLOD();
             const bool fresh = !save_world_exists();
             g_loadNeedDemo = fresh && g_loadPreset == SCENE_PRESET_DEMO;
             g_loadNeedVoid = fresh && g_loadPreset == SCENE_PRESET_VOID;
-            if (g_loadNeedDemo || g_loadNeedVoid || !save_journal_begin(g_loadJournal)) {
+            const bool haveJournal = save_journal_begin(g_loadJournal);
+            g_loadJournalAfterSeed = haveJournal && (g_loadNeedDemo || g_loadNeedVoid);
+            if (g_loadNeedDemo || g_loadNeedVoid || !haveJournal) {
                 g_loadStage = 2;
                 g_loadProgress = g_loadNeedDemo ? 0.42f : 0.72f;
             } else {
@@ -509,6 +558,21 @@ bool stepLoading() {
                 g_loadProgress = 0.43f;
                 return false;
             }
+            // Fresh demo/void saves can still carry MCP journal edits (e.g.
+            // spawned atmospheric entities). Seeds go first, then replay.
+            if (g_loadJournalAfterSeed) {
+                bool done = false;
+                double t0 = nowSeconds();
+                while (!done && nowSeconds() - t0 < 0.004)
+                    save_journal_step(g_world, g_loadJournal, 512, done);
+                g_loadProgress = 0.43f + 0.17f * save_journal_progress(g_loadJournal);
+                if (!done) return false;
+                g_loadJournalAfterSeed = false;
+                g_loadProgress = 0.60f;
+                g_loadStage = 3;
+                g_loadStageStarted = std::chrono::steady_clock::now();
+                return false;
+            }
             g_loadProgress = 0.44f;
             g_loadStage = 3;
             g_loadStageStarted = std::chrono::steady_clock::now();
@@ -516,34 +580,43 @@ bool stepLoading() {
         }
         case 3: { // prepare the restored window while the menu keeps rendering
             if(!g_loadPreparing) {
-                g_player=Player{};
-                g_player.pos=f3(64.f,1.f,90.f);
-                g_player.yaw=0.f;g_player.pitch=-.05f;
-                WorldState ws;
-                if(save_state_load(ws)) {
-                    applyState(ws);
-                } else if (g_loadPreset == SCENE_PRESET_VOID) {
-                    // Void has no ground to stand on: start flying near the
-                    // single Light block, looking toward (0,0,0).
-                    g_player.pos = f3(4.f, 4.f, 8.f);
-                    g_player.yaw = -0.4636f;
-                    g_player.pitch = -0.45f;
-                    g_player.fly = true;
-                    g_player.onGround = false;
-                }
-                // Center before preparing to avoid another large rebuild on
-                // the first gameplay frame. Only CPU data is touched below.
+                // The camera was restored in stage 0 (the far prefetch needs
+                // it); only the recentring is left: centering before
+                // preparing avoids another large rebuild on the first
+                // gameplay frame. Only CPU data is touched below.
                 maybeRecenter(false);
                 g_world.setViewPosition(g_player.pos+f3(0,Player::EYE,0));
                 g_world.windowDirty=true;
                 g_world.beginFarLOD(); // overlaps the expensive CPU terrain build
                 g_loadWindowStarted=std::chrono::steady_clock::now();
-                g_loadWindowTask=std::async(std::launch::async,[]{g_world.prepareWindow();});
+                g_loadWindowTask=std::async(std::launch::async,[](){
+                    g_world.prepareWindow();
+                    // Every saved chunk in the scene is warmed into the
+                    // cache, not just the first render-distance window.
+                    // Empty snapshots are skipped by the preloader; the
+                    // lazy set path still restores them on approach.
+                    save_preload_scene_chunks(g_world, loadPreloadProgress);
+                    // The chunks just outside the render distance are
+                    // generated too, so walking out of the window does not
+                    // have to build the terrain on the spot.
+                    g_world.prefetchBeyondWindow(LOAD_PREFETCH_RADIUS,
+                                                 LOAD_PREFETCH_BUDGET_MS);
+                });
                 g_loadPreparing=true;
                 return false;
             }
             if(g_loadWindowTask.wait_for(std::chrono::seconds(0))!=std::future_status::ready) {
-                g_loadProgress=.44f+.26f*g_world.preparationProgress();
+                // window preparation -> saved-chunk preload -> procedural
+                // prefetch just beyond the render distance
+                const float prep=g_world.preparationProgress();
+                const int total=g_loadPreloadTotal.load(std::memory_order_relaxed);
+                const int done=g_loadPreloadDone.load(std::memory_order_relaxed);
+                const float saveP=total>0?std::min(1.f,(float)done/(float)total):1.f;
+                float phase;
+                if(prep<1.f)phase=0.55f*prep;
+                else if(saveP<1.f)phase=0.55f+0.30f*saveP;
+                else phase=0.85f+0.15f*g_world.prefetchProgress();
+                g_loadProgress=.44f+.26f*phase;
                 return false;
             }
             g_loadWindowTask.get();g_loadPreparing=false;

@@ -357,6 +357,26 @@ public:
     bool viewChanged() const { return m_viewChanged; }
     void beginFarLOD(); // CPU-only prefetch; safe during background window preparation
     void waitFarLOD();
+    // Prefetch the chunks just OUTSIDE the render window.
+    //
+    // The far-LOD grid covers the region beyond the render distance with
+    // coarse proxies, but the real chunks are still built when the window
+    // slides over them: the player walks into a proxy wall that turns into
+    // terrain chunk by chunk. The loading screen runs this in the
+    // background right after the window has been packed, so the terrain
+    // next to the render distance is already there when the player walks
+    // out of it.
+    //
+    // The prefetched chunks are a CACHE warm-up, not a part of the player's
+    // world: they are not marked as explored, so the save does not grow
+    // with the prefetch radius.
+    void prefetchBeyondWindow(int radiusChunks, double budgetMs);
+    float prefetchProgress() const {
+        int total=m_prefetchTotal.load(std::memory_order_relaxed);
+        if(total<=0)return 0.f;
+        int done=m_prefetchDone.load(std::memory_order_relaxed);
+        return done>=total?1.f:(float)done/(float)total;
+    }
     float farBuildProgress() const; // 0..1 while the async far grid builds
     // coarse band only: the loading screen's blue LOD cube lights its cells
     // by coarse columns, so its sweep reads this, not the combined progress
@@ -370,6 +390,7 @@ public:
     bool farLODReady() const {
         if (m_farFuture.valid()) return false;      // still building
         if (!m_lodEnabled) return true;             // nothing to wait for
+        if (!m_terrainEnabled) return true;         // void scene: no far grid
         return m_far.size > 0 && !m_farDirty;
     }
     uint64_t renderVersion() const { return m_renderVersion; }
@@ -444,6 +465,8 @@ private:
     // (re)upload or clear the readiness mask; forceReplace on a world switch
     void updateCellReady(bool forceReplace = false);
     std::atomic<int> m_preparedChunks{0};
+    std::atomic<int> m_prefetchTotal{0};
+    std::atomic<int> m_prefetchDone{0};
     // The pool boundary (World::refreshLODPools) is a cube shell around the
     // view. The view position and the LOD settings of the last scan are
     // remembered, so a scan that cannot change anything is skipped and a
@@ -452,6 +475,7 @@ private:
     int  m_poolLodStart=-1;
     bool m_poolLodEnabled=false;
     void updatePoolState(int slot);
+    Chunk* prefetchChunk(int64_t cx,int64_t cy,int64_t cz);
     // true when the chunk is known to hold no material at all: cached
     // empty, empty saved snapshot, void world, or a guaranteed-empty
     // procedural band. Loads the owning set once so saved content is

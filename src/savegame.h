@@ -108,6 +108,15 @@ size_t save_journal_step(World& w, JournalReader& r, size_t maxRecords,
 // used by World::ensureChunk
 bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz);
 
+// Scene-load preload: read every set file in the scene and warm the
+// world cache with its chunks. All-empty chunks are skipped (later
+// lazy set loads still restore them if the player reaches them), so
+// preloading does not pay for empty air/underground snapshots. The
+// loaded chunks are not marked as explored. progress is called as
+// (doneSets, totalSets) when non-null.
+size_t save_preload_scene_chunks(World& w,
+                                 void (*progress)(int,int) = nullptr);
+
 // journaling (call after each successful edit; absolute coordinates)
 void save_journal_large(int64_t x, int64_t y, int64_t z, uint8_t mat);
 void save_journal_small(int64_t sx, int64_t sy, int64_t sz, uint8_t mat);

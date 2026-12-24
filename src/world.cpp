@@ -207,6 +207,8 @@ void World::init() {
     // the pool boundary is unknown again: the next scan walks the window
     m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
     m_poolLodStart=-1;m_poolLodEnabled=false;
+    m_prefetchTotal.store(0,std::memory_order_relaxed);
+    m_prefetchDone.store(0,std::memory_order_relaxed);
     m_slotNeedsLoad.assign(winMeta.size(),0);
     m_slotDeferred.assign(winMeta.size(),0);
     m_deferredQueue.clear();
@@ -259,6 +261,8 @@ void World::unload() {
     m_fullUpload = true;
     m_poolViewX=m_poolViewY=m_poolViewZ=INT64_MIN;
     m_poolLodStart=-1;m_poolLodEnabled=false;
+    m_prefetchTotal.store(0,std::memory_order_relaxed);
+    m_prefetchDone.store(0,std::memory_order_relaxed);
     m_slotNeedsLoad.clear();m_slotDeferred.clear();m_probeInvalid.clear();m_deferredQueue.clear();
     m_highSpeed=false;m_catchUp=false;m_viewFrustumValid=false;
     m_viewVelocity=f3(0,0,0);m_viewForward=f3(0,0,-1);
@@ -1394,6 +1398,77 @@ void World::streamWindow(float budgetMs, bool forceAll) {
                std::chrono::steady_clock::now()-t0).count()>=budgetMs)break;
     }
     if(m_streamQueue.empty()&&m_deferredQueue.empty())m_catchUp=false;
+}
+// The chunks just outside the render window, generated into the cache
+// before the player needs them.
+//
+// The far-LOD grid covers the region beyond the render distance with coarse
+// proxies, but the real chunks are still built when the window slides over
+// them: the player walks into a proxy wall that turns into terrain chunk by
+// chunk. The loading screen runs this in the background right after the
+// window has been packed, so the terrain next to the render distance is
+// already there when the player walks out of it.
+//
+// The prefetched chunks are a CACHE warm-up, not a part of the player's
+// world: they are not marked as explored, so the save does not grow with
+// the prefetch radius.
+Chunk* World::prefetchChunk(int64_t cx,int64_t cy,int64_t cz) {
+    if(Chunk* c=findChunk(cx,cy,cz))return c;
+    int64_t sx=floorDiv(cx,SET_CHUNKS),sy=floorDiv(cy,SET_CHUNKS),
+            sz=floorDiv(cz,SET_CHUNKS);
+    I64Key set{sx,sy,sz};
+    if(!m_loadedSets.count(set)) {
+        // first access to this set: pull its save file into the cache (if any)
+        m_loadedSets.insert(set);
+        save_set_load_into(*this,sx,sy,sz);
+        if(Chunk* c=findChunk(cx,cy,cz))return c;
+    }
+    // No saved chunk here. Known-empty vertical bands and generated
+    // all-air chunks are skipped: prefetch is only a cache warm-up and
+    // should not fill the cache/memory with chunks that draw nothing.
+    if(!m_terrainEnabled || terrainChunkGuaranteedEmpty(cx,cy,cz)) return nullptr;
+    auto ch=std::make_unique<Chunk>();
+    terrainGenerateChunk(cx,cy,cz,*ch);
+    if(ch->isEmpty()) return nullptr;
+    Chunk* p=ch.get();
+    m_cache.emplace(I64Key{cx,cy,cz},std::move(ch));
+    return p;
+}
+void World::prefetchBeyondWindow(int radiusChunks, double budgetMs) {
+    if(radiusChunks<=0)return;
+    const int64_t lo[3]={winCX,winCY,winCZ};
+    const int64_t hi[3]={winCX+winChunksX,winCY+winChunksY,winCZ+winChunksZ};
+    // the Chebyshev distance of a chunk to the window (0 inside it)
+    auto distanceToWindow=[&](int64_t x,int64_t y,int64_t z)->int64_t{
+        const int64_t p[3]={x,y,z};
+        int64_t d=0;
+        for(int a=0;a<3;++a){
+            const int64_t v=p[a]<lo[a]?lo[a]-p[a]:(p[a]>=hi[a]?p[a]-hi[a]+1:0);
+            if(v>d)d=v;
+        }
+        return d;
+    };
+    // count the shell first: the loading screen shows the progress
+    int64_t total=0;
+    for(int d=1;d<=radiusChunks;++d)
+        for(int64_t z=lo[2]-d;z<hi[2]+d;++z)
+        for(int64_t y=lo[1]-d;y<hi[1]+d;++y)
+        for(int64_t x=lo[0]-d;x<hi[0]+d;++x)
+            if(distanceToWindow(x,y,z)==d)++total;
+    m_prefetchTotal.store((int)total,std::memory_order_relaxed);
+    m_prefetchDone.store(0,std::memory_order_relaxed);
+    auto t0=std::chrono::steady_clock::now();
+    for(int d=1;d<=radiusChunks;++d) {
+        for(int64_t z=lo[2]-d;z<hi[2]+d;++z)
+        for(int64_t y=lo[1]-d;y<hi[1]+d;++y)
+        for(int64_t x=lo[0]-d;x<hi[0]+d;++x) {
+            if(distanceToWindow(x,y,z)!=d)continue;
+            if(!findChunk(x,y,z)) prefetchChunk(x,y,z);
+            m_prefetchDone.fetch_add(1,std::memory_order_relaxed);
+        }
+        if(std::chrono::duration<double,std::milli>(
+               std::chrono::steady_clock::now()-t0).count()>=budgetMs)break;
+    }
 }
 // one bit per 8x8x8-chunk acceleration cell of the window; 1 = the fine
 // geometry is built (traceFar skips the cell), 0 = render the far proxy.

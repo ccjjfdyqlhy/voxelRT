@@ -677,6 +677,80 @@ bool save_set_load_into(World& w, int64_t sx, int64_t sy, int64_t sz) {
     return true;
 }
 
+// Scene-load preload of real saved chunks. The render window only pulls the
+// sets it touches and leaves the rest on disk; a save with a larger explored
+// area therefore started with just the first render-distance worth of real
+// chunks. This walks every set file in the scene so those chunks are in the
+// cache before the player flies/falls into them. All-empty snapshots are
+// skipped (they would only waste memory here); the set is then left marked
+// unloaded so the normal lazy path can still restore an intentionally
+// emptied chunk verbatim if the player gets close.
+size_t save_preload_scene_chunks(World& w, void (*progress)(int,int)) {
+    struct SetRef { int64_t sx, sy, sz; };
+    std::vector<SetRef> sets;
+    std::error_code dirEc;
+    fs::directory_iterator it(w.sceneDirectory(), dirEc);
+    if (dirEc) { if (progress) progress(1, 1); return 0; }
+    for (const fs::directory_entry& entry : it) {
+        const std::string name = entry.path().filename().string();
+        long long sx, sy, sz; char suffix;
+        if (sscanf(name.c_str(), "set_%lld_%lld_%lld.bin%c",
+                   &sx, &sy, &sz, &suffix) != 3) continue;
+        sets.push_back(SetRef{(int64_t)sx, (int64_t)sy, (int64_t)sz});
+    }
+    // nearest sets first, so an interrupted preload still helps where the
+    // player actually is
+    const int64_t ccx = w.winCX + w.winChunksX / 2;
+    const int64_t ccy = w.winCY + w.winChunksY / 2;
+    const int64_t ccz = w.winCZ + w.winChunksZ / 2;
+    std::sort(sets.begin(), sets.end(), [&](const SetRef& a, const SetRef& b) {
+        auto d2 = [&](const SetRef& s) {
+            const int64_t dx = s.sx - ccx, dy = s.sy - ccy, dz = s.sz - ccz;
+            return dx * dx + dy * dy + dz * dz;
+        };
+        return d2(a) < d2(b);
+    });
+    const int total = (int)sets.size();
+    if (progress) progress(0, total);
+    size_t loaded = 0;
+    int done = 0;
+    for (const SetRef& ref : sets) {
+        if (w.setLoaded(ref.sx, ref.sy, ref.sz)) {
+            if (progress) progress(++done, total);
+            continue;
+        }
+        SetData data;
+        if (!readSetFile(ref.sx, ref.sy, ref.sz, data)) {
+            if (progress) progress(++done, total);
+            continue;
+        }
+        const int64_t cx0 = ref.sx * SET_CHUNKS;
+        const int64_t cy0 = ref.sy * SET_CHUNKS;
+        const int64_t cz0 = ref.sz * SET_CHUNKS;
+        bool skippedEmpty = false;
+        for (auto& kv : data.blobs) {
+            const int idx = kv.first;
+            const int lx = idx % SET_CHUNKS;
+            const int ly = (idx / SET_CHUNKS) % SET_CHUNKS;
+            const int lz = idx / (SET_CHUNKS * SET_CHUNKS);
+            auto c = std::make_unique<Chunk>();
+            const uint8_t* p = kv.second.data();
+            const uint8_t* end = p + kv.second.size();
+            if (!deserializeChunk(*c, p, end)) continue;
+            if (c->isEmpty()) { skippedEmpty = true; continue; }
+            if (!w.findChunk(cx0 + lx, cy0 + ly, cz0 + lz)) ++loaded;
+            w.insertChunk(cx0 + lx, cy0 + ly, cz0 + lz, std::move(c));
+        }
+        for (const SphereD& s : data.spheres)
+            w.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
+        // If an empty snapshot was skipped, do not mark the set loaded:
+        // ensureChunk() must be able to re-read it later and restore the
+        // exact saved content (including deliberately emptied chunks).
+        if (!skippedEmpty) w.markSetLoaded(ref.sx, ref.sy, ref.sz);
+        if (progress) progress(++done, total);
+    }
+    return loaded;
+}
 void save_flush(World& w, const WorldState& s) {
     writeState(s);
     // refresh scene metadata (last opened + total play time)
