@@ -287,10 +287,18 @@ __global__ void denoiseKernel(CamParams cam, const float3* src,
     // the first iteration src holds the FILTERED image, and its variance
     // would say "no noise left" no matter how noisy the frame really is.
     const int cidx = ly * cam.width + px;
+    // The launch grid is rounded up to whole 16x16 blocks, so the padding
+    // threads would read past the accumulation buffers here - the reads are
+    // BEFORE the per-branch bounds check, and an early return is not an
+    // option (the dilation==1 branch loads its tile cooperatively and then
+    // reaches a barrier). The index is clamped instead: the result of a
+    // padding thread is discarded anyway.
+    const int safeCidx = cidx < cam.width * cam.tileH ? cidx
+                                                       : cam.width * cam.tileH - 1;
     float sigC = 0.08f * strength, sigA = 0.04f * strength;
     if (accumVar) {
-        const float3 mean = accumMean ? accumMean[cidx] : src[cidx];
-        atrousWidth(cam, mean, accumVar[cidx], strength, sigC, sigA);
+        const float3 mean = accumMean ? accumMean[safeCidx] : src[safeCidx];
+        atrousWidth(cam, mean, accumVar[safeCidx], strength, sigC, sigA);
     }
     if (sigC < 1e-3f) sigC = 1e-3f;
     if (sigA < 1e-3f) sigA = 1e-3f;
