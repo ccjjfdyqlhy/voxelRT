@@ -7,6 +7,7 @@
 #include <string>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
@@ -751,6 +752,45 @@ size_t save_preload_scene_chunks(World& w, void (*progress)(int,int)) {
     }
     return loaded;
 }
+
+// Shared head of a save: state, atmospheric entities, scene metadata and
+// the tail of the append-only journal. The set snapshot rewrite is separate
+// so the in-game autosave can budget it across frames.
+static void flushStateJournal(World& w, const WorldState& s) {
+    writeState(s);
+    SceneMeta m;
+    if (readMetaFile(g_sceneDir, m)) {
+        m.lastOpened = (int64_t)time(nullptr);
+        m.playSeconds = s.playSeconds;
+        writeMetaFile(g_sceneDir, m);
+    }
+    if (g_journal.empty()) return;
+    char jpath[320];
+    scenePath(jpath, sizeof(jpath), "journal.bin");
+    FILE* f = fopen(jpath, "ab");
+    if (!f) return;
+    fwrite(g_journal.data(), 1, g_journal.size(), f);
+    fclose(f);
+    g_journal.clear();
+}
+
+void save_flush_state_only(World& w, const WorldState& s) {
+    flushStateJournal(w, s);
+}
+
+bool save_flush_pending_sets(World& w, double budgetMs) {
+    const auto t0 = std::chrono::steady_clock::now();
+    for (auto it = w.touchedSets.begin(); it != w.touchedSets.end();) {
+        const I64Key key = *it;
+        if (writeSetMerged(w, key.x, key.y, key.z)) it = w.touchedSets.erase(it);
+        else ++it;
+        if (std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count() >= budgetMs)
+            break;
+    }
+    return w.touchedSets.empty();
+}
+
 void save_flush(World& w, const WorldState& s) {
     writeState(s);
     // refresh scene metadata (last opened + total play time)

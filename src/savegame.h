@@ -92,6 +92,13 @@ bool save_state_load(WorldState& s);
 bool save_world_exists();               // a state file exists in the scene
 bool save_load_world(World& w);         // journal replay (sets stream lazily)
 void save_flush(World& w, const WorldState& s); // also updates meta.bin
+// Autosave fast path: state/meta/journal only (journal replay keeps
+// edits safe); touched sets are committed separately in budgeted
+// steps so a newly visited multi-MB area cannot freeze a frame.
+void save_flush_state_only(World& w, const WorldState& s);
+// Write at most ~budgetMs worth of touched sets; returns true when
+// no touched set remains.
+bool save_flush_pending_sets(World& w, double budgetMs);
 
 // ---- incremental journal replay (scene-loading progress bar)
 struct JournalReader {

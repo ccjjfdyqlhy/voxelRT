@@ -323,6 +323,45 @@ WorldState collectState() {
     return ws;
 }
 
+// Write the world's pending set snapshots in small time slices. Dynamic
+// fluid/body cells are lifted out exactly like the synchronous flush so a
+// derived state is never frozen into a snapshot. Called only while the
+// player is settled, so it cannot compound a slide/fall frame.
+static void flushWorldSetsBudgeted(World& w, double budgetMs) {
+    if (w.touchedSets.empty()) return;
+    struct SavedCell { int sx, sy, sz; uint8_t m; };
+    std::vector<SavedCell> dynamic;
+    const int64_t oxs = w.originBlockX() * SUB_SCALE;
+    const int64_t oys = w.originBlockY() * SUB_SCALE;
+    const int64_t ozs = w.originBlockZ() * SUB_SCALE;
+    auto addCell = [&](int64_t ax, int64_t ay, int64_t az) {
+        const int sx = (int)(ax - oxs), sy = (int)(ay - oys),
+                  sz = (int)(az - ozs);
+        const uint8_t m = w.voxelAtSmall(sx, sy, sz);
+        if (m != MAT_EMPTY) dynamic.push_back({sx, sy, sz, m});
+    };
+    for (const I64Key& k : g_fluid.ownedCells()) addCell(k.x, k.y, k.z);
+    for (size_t bi = 0; bi < entityCount(); ++bi) {
+        const VoxelBody* b = entityGet(bi);
+        if (!b) continue;
+        for (int64_t k : b->stamped) {
+            int64_t x = (k >> 42) & 0x1FFFFF, y = (k >> 21) & 0x1FFFFF,
+                    z = k & 0x1FFFFF;
+            if (x & 0x100000) x |= ~0x1FFFFFLL;
+            if (y & 0x100000) y |= ~0x1FFFFFLL;
+            if (z & 0x100000) z |= ~0x1FFFFFLL;
+            addCell(x, y, z);
+        }
+    }
+    w.setTransientWrites(true);
+    for (const SavedCell& c : dynamic)
+        w.setSmallLocal(c.sx, c.sy, c.sz, MAT_EMPTY);
+    save_flush_pending_sets(w, budgetMs);
+    for (const SavedCell& c : dynamic)
+        w.setSmallLocal(c.sx, c.sy, c.sz, c.m);
+    w.setTransientWrites(false);
+}
+
 void applyState(const WorldState& ws) {
     g_playSeconds = ws.playSeconds;
     g_dayTime = ws.dayTime;
@@ -447,6 +486,7 @@ WorldState g_loadState;
 bool g_loadHaveState = false;
 std::atomic<int> g_loadPreloadDone{0};
 std::atomic<int> g_loadPreloadTotal{0};
+static bool g_autosaveSetFlushArmed = false;
 void loadPreloadProgress(int done, int total) {
     g_loadPreloadTotal.store(total, std::memory_order_relaxed);
     g_loadPreloadDone.store(done, std::memory_order_relaxed);
@@ -4864,41 +4904,10 @@ int main() {
             saveAccum += dt;
             if (saveAccum >= 3.0) {
                 saveAccum = 0;
-                // Dynamic geometry is derived state: the set snapshot must
-                // not freeze a water surface or the air a body happens to
-                // occupy into permanent terrain. Lift those cells out for
-                // the duration of the flush, then put them back exactly.
-                struct SavedCell { int sx, sy, sz; uint8_t m; };
-                std::vector<SavedCell> dynamic;
-                const int64_t oxs = g_world.originBlockX() * SUB_SCALE;
-                const int64_t oys = g_world.originBlockY() * SUB_SCALE;
-                const int64_t ozs = g_world.originBlockZ() * SUB_SCALE;
-                auto addCell = [&](int64_t ax, int64_t ay, int64_t az) {
-                    const int sx = (int)(ax - oxs), sy = (int)(ay - oys),
-                              sz = (int)(az - ozs);
-                    const uint8_t m = g_world.voxelAtSmall(sx, sy, sz);
-                    if (m != MAT_EMPTY) dynamic.push_back({sx, sy, sz, m});
-                };
-                for (const I64Key& k : g_fluid.ownedCells()) addCell(k.x, k.y, k.z);
-                for (size_t bi = 0; bi < entityCount(); ++bi) {
-                    const VoxelBody* b = entityGet((size_t)bi);
-                    if (!b) continue;
-                    for (int64_t k : b->stamped) {
-                        int64_t x = (k >> 42) & 0x1FFFFF, y = (k >> 21) & 0x1FFFFF,
-                                z = k & 0x1FFFFF;
-                        if (x & 0x100000) x |= ~0x1FFFFFLL;
-                        if (y & 0x100000) y |= ~0x1FFFFFLL;
-                        if (z & 0x100000) z |= ~0x1FFFFFLL;
-                        addCell(x, y, z);
-                    }
-                }
-                g_world.setTransientWrites(true);
-                for (const SavedCell& c : dynamic)
-                    g_world.setSmallLocal(c.sx, c.sy, c.sz, MAT_EMPTY);
-                save_flush(g_world, collectState());
-                for (const SavedCell& c : dynamic)
-                    g_world.setSmallLocal(c.sx, c.sy, c.sz, c.m);
-                g_world.setTransientWrites(false);
+                // State/journal are tiny; the touched-set snapshots are
+                // committed a slice at a time once the player is settled.
+                save_flush_state_only(g_world, collectState());
+                g_autosaveSetFlushArmed = true;
             }
         } else {
             // menu background clock (always alive, at least 4X)
@@ -5276,6 +5285,13 @@ int main() {
             g_world.setLOD(g_cfg.lodEnabled && g_cfg.farDistChunks>0,(int)g_cfg.lodStartChunks,(int)g_cfg.farDistChunks);
             g_world.syncGPU(true); // slides stream in, a frame slice at a time
             if(version!=g_world.renderVersion()){version=g_world.renderVersion();g_needReset=true;}
+        }
+        // Drain saved-set snapshots in small slices during idle frames, not
+        // as one multi-megabyte synchronous write during fast movement.
+        if(g_autosaveSetFlushArmed && !g_world.highSpeedStreaming() &&
+           g_world.streamChunkLoads()==0 && g_world.deferredChunkLoads()==0) {
+            flushWorldSetsBudgeted(g_world, 1.5);
+            if(g_world.touchedSets.empty()) g_autosaveSetFlushArmed = false;
         }
 
         // temporal filtering (policy from the Renderer tab):
