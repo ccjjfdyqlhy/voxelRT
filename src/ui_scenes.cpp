@@ -1,8 +1,10 @@
 #include "ui.h"
 #include "ui_engine.h"
 #include "savegame.h"
+#include "platform/gl.h"
 #include "platform/keycodes.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -19,7 +21,11 @@ int  g_editField    = 0;   // 0 = none, 1 = new-name, 2 = rename
 int  g_renameIdx    = -1;
 char g_renameBuf[64] = "";
 int  g_delConfirm   = -1;
-int  g_sceneScroll  = 0;   // first visible scene row (wheel)
+// Smooth list scrolling in pixels: the wheel moves the target and the drawn
+// offset eases towards it every frame (same easing as the Options content).
+float g_sceneScroll       = 0.f; // pixels applied
+float g_sceneScrollTarget = 0.f; // target from the wheel
+float g_sceneScrollMax    = 0.f; // (rows - visible rows) * pitch
 
 // scenes panel geometry
 constexpr int SC_W = 780, SC_H = 560, SC_ROW_H = 38, SC_MAX_ROWS = 9;
@@ -39,24 +45,42 @@ const char* presetHint(int p) {
     }
 }
 
+float sceneMaxScrollPx() {
+    int m = (int)g_sceneList.size() - SC_MAX_ROWS;
+    return m > 0 ? (float)m * (float)SC_ROW_H : 0.f;
+}
 void refreshScenes() {
     save_scene_list(g_sceneList);
-    int maxScroll = (int)g_sceneList.size() - SC_MAX_ROWS;
-    if (maxScroll < 0) maxScroll = 0;
-    if (g_sceneScroll > maxScroll) g_sceneScroll = maxScroll;
-    if (g_sceneScroll < 0) g_sceneScroll = 0;
-}
-int sceneMaxScroll() {
-    int m = (int)g_sceneList.size() - SC_MAX_ROWS;
-    return m > 0 ? m : 0;
+    g_sceneScrollMax = sceneMaxScrollPx();
+    if (g_sceneScrollTarget > g_sceneScrollMax) g_sceneScrollTarget = g_sceneScrollMax;
+    if (g_sceneScrollTarget < 0.f) g_sceneScrollTarget = 0.f;
+    if (g_sceneScroll > g_sceneScrollMax) g_sceneScroll = g_sceneScrollMax;
+    if (g_sceneScroll < 0.f) g_sceneScroll = 0.f;
 }
 
 int scX() { return (g_winW - SC_W) / 2 + (int)g_uiShiftX; }
 int scY() { return (g_winH - SC_H) / 2 + (int)g_uiShiftY; }
 int scNewY()  { return scY() + SC_H - 108; }              // new-scene row
 int scRowY(int i) { return scY() + SC_H - 168 - i * SC_ROW_H; }
-// displayed rows stay anchored; g_sceneScroll picks the first list entry
-int scVisibleIndex(int row) { return g_sceneScroll + row; }
+// The list viewport spans the same band the old fixed 9 rows occupied.
+int scListTop()    { return scRowY(0) + SC_ROW_H - 4; }
+int scListBottom() { return scListTop() - (SC_MAX_ROWS * SC_ROW_H - 4); }
+int scListHeight() { return scListTop() - scListBottom(); }
+// displayed y of entry i at the current smooth scroll offset
+int scRowDisplayY(int i) {
+    return scListTop() - (SC_ROW_H - 4) - i * SC_ROW_H +
+           (int)lroundf(g_sceneScroll);
+}
+void scenesScrollStep() {
+    g_sceneScrollMax = sceneMaxScrollPx();
+    if (g_sceneScrollTarget > g_sceneScrollMax) g_sceneScrollTarget = g_sceneScrollMax;
+    if (g_sceneScrollTarget < 0.f) g_sceneScrollTarget = 0.f;
+    const float tau = 0.040f;
+    const float k = 1.f - expf(-g_dt / tau);
+    g_sceneScroll += (g_sceneScrollTarget - g_sceneScroll) * k;
+    if (fabsf(g_sceneScrollTarget - g_sceneScroll) < 0.35f)
+        g_sceneScroll = g_sceneScrollTarget;
+}
 void scFieldRect(int& x, int& y, int& w, int& h) {
     x = scX() + 90; y = scNewY(); w = 280; h = 32;
 }
@@ -130,14 +154,15 @@ void scenesClick(int x, int y) {
         confirmTextField();
         return;
     }
-    // scene rows (visible window; wheel scrolls over the full list)
+    // scene rows (visible window; wheel scrolls smoothly over the full list)
     int n = (int)g_sceneList.size();
-    int rows = n - g_sceneScroll;
-    if (rows > SC_MAX_ROWS) rows = SC_MAX_ROWS;
-    for (int row = 0; row < rows; ++row) {
-        int i = scVisibleIndex(row);
-        if (i < 0 || i >= n) continue;
-        int ry = scRowY(row);
+    if (y < scListBottom() || y >= scListTop()) {
+        g_editField = 0; g_renameIdx = -1;
+        return;
+    }
+    for (int i = 0; i < n; ++i) {
+        int ry = scRowDisplayY(i);
+        if (ry >= scListTop() || ry + SC_ROW_H - 4 <= scListBottom()) continue;
         if (!inRect(x, y, scX() + 12, ry, SC_W - 24, SC_ROW_H - 4)) continue;
         // buttons: OPEN / REN / DEL (right-aligned)
         int bx = scX() + SC_W - 12 - 70; // OPEN
@@ -177,6 +202,7 @@ void scenesClick(int x, int y) {
 
 // ---- scenes screen
 void uiScenesDraw() {
+    scenesScrollStep();
     rect(0, 0, (float)g_winW, (float)g_winH, 0.f, 0.f, 0.f, 0.45f);
     rect((float)scX(), (float)scY(), SC_W, SC_H, 0.05f, 0.05f, 0.08f, 0.94f);
     borderRect((float)scX(), (float)scY(), SC_W, SC_H, 2.f,
@@ -209,16 +235,14 @@ void uiScenesDraw() {
              "letters, digits, space, _ -    preset: %s", presetHint(g_newPreset));
     drawText(scX() + 16.f, scNewY() - 18.f, 1.0f, hint);
 
-    // scene rows (visible window; clipped by construction)
+    // scene rows (smooth pixel scroll clipped to the list viewport)
     int n = (int)g_sceneList.size();
-    int rows = n - g_sceneScroll;
-    if (rows > SC_MAX_ROWS) rows = SC_MAX_ROWS;
-    if (rows < 0) rows = 0;
-    for (int row = 0; row < rows; ++row) {
-        const int i = scVisibleIndex(row);
-        if (i < 0 || i >= n) continue;
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(scX() + 12, scListBottom(), SC_W - 24, scListHeight());
+    for (int i = 0; i < n; ++i) {
+        int ry = scRowDisplayY(i);
+        if (ry >= scListTop() || ry + SC_ROW_H - 4 <= scListBottom()) continue;
         const SceneMeta& m = g_sceneList[i];
-        int ry = scRowY(row);
         const unsigned key = widgetKeyId(4000 + i, widgetX(scX() + 12), widgetY(ry));
         const float hv = hoverAnim(key, inRect(g_mx, g_my, scX() + 12, ry,
                                                SC_W - 24, SC_ROW_H - 4));
@@ -250,6 +274,7 @@ void uiScenesDraw() {
         button((float)bx, (float)(ry + 4), 60, 26,
                g_delConfirm == i ? "SURE?" : "DEL", g_mx, g_my, 1.0f);
     }
+    glDisable(GL_SCISSOR_TEST);
     if (g_sceneList.empty()) {
         setCol(0.65f, 0.65f, 0.70f, 1.f);
         drawText(scX() + 24.f, (float)scRowY(0) + 12.f, 1.0f,
@@ -261,9 +286,10 @@ void uiScenesDraw() {
         const int trackH = scRowY(0) + SC_ROW_H - trackY - 4;
         rect((float)trackX, (float)trackY, 3.f, (float)trackH,
              0.18f, 0.18f, 0.22f, 0.9f);
-        const int maxScroll = sceneMaxScroll();
+        const float maxScroll = sceneMaxScrollPx();
         const int thumbH = std::max(18, trackH * SC_MAX_ROWS / n);
-        const int thumbY = trackY + (trackH - thumbH) * (maxScroll - g_sceneScroll) / maxScroll;
+        const float frac = maxScroll > 0.f ? g_sceneScroll / maxScroll : 0.f;
+        const int thumbY = trackY + (int)lroundf((float)(trackH - thumbH) * (1.f - frac));
         rect((float)trackX, (float)thumbY, 3.f, (float)thumbH,
              0.72f, 0.72f, 0.80f, 0.95f);
     }
@@ -273,13 +299,18 @@ void uiScenesDraw() {
 void uiScenesClick(int x, int y) { scenesClick(x, y); }
 void uiScenesScroll(int dir) {
     if (dir == 0) return;
-    // wheel up (+1) moves towards the top of the list
-    g_sceneScroll += dir > 0 ? -1 : 1;
-    if (g_sceneScroll < 0) g_sceneScroll = 0;
-    const int maxScroll = sceneMaxScroll();
-    if (g_sceneScroll > maxScroll) g_sceneScroll = maxScroll;
+    // wheel up (+1) moves towards the top of the list; one notch scrolls
+    // 64 px smoothly towards the target offset.
+    const float step = 64.f;
+    g_sceneScrollMax = sceneMaxScrollPx();
+    g_sceneScrollTarget += dir > 0 ? -step : step;
+    if (g_sceneScrollTarget < 0.f) g_sceneScrollTarget = 0.f;
+    if (g_sceneScrollTarget > g_sceneScrollMax) g_sceneScrollTarget = g_sceneScrollMax;
 }
-void uiScenesReset() { g_editField = 0; g_renameIdx = -1; g_delConfirm = -1; g_newPreset = 0; g_sceneScroll = 0; }
+void uiScenesReset() {
+    g_editField = 0; g_renameIdx = -1; g_delConfirm = -1; g_newPreset = 0;
+    g_sceneScroll = g_sceneScrollTarget = g_sceneScrollMax = 0.f;
+}
 void uiScenesRefresh() { refreshScenes(); }
 
 bool uiScenesTextKey(int keysym, const char* text) {

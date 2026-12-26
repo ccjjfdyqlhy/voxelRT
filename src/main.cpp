@@ -4959,21 +4959,23 @@ int main() {
     // hand the display back to the configured pacing
     g_appliedVsync = g_cfg.vsync;
     windowSetSwapInterval(g_cfg.vsync ? 1 : 0);
-    // VOXELRT_SMOKE_UI=render|interface|hardware|controls|legal|... opens that screen right
+    // VOXELRT_SMOKE_UI=render|world|interface|hardware|controls|legal|... opens that screen right
     // after start, so smoke runs can capture the UI without input.
     if (const char* sui = std::getenv("VOXELRT_SMOKE_UI")) {
         if (!strcmp(sui, "options") || !strcmp(sui, "render") ||
             !strcmp(sui, "graphics") || !strcmp(sui, "renderer") ||
-            !strcmp(sui, "atmosphere") || !strcmp(sui, "interface") ||
+            !strcmp(sui, "world") || !strcmp(sui, "atmosphere") ||
+            !strcmp(sui, "interface") ||
             !strcmp(sui, "overlay") || !strcmp(sui, "hardware") ||
             !strcmp(sui, "infra") || !strcmp(sui, "controls") ||
             !strcmp(sui, "keybind") || !strcmp(sui, "legal")) {
             uiShowOptions();
-            // tab order: 0 Render, 1 Interface, 2 Hardware, 3 Controls, 4 Legal
-            if (!strcmp(sui, "interface") || !strcmp(sui, "overlay")) uiOptionsTab(1);
-            if (!strcmp(sui, "hardware") || !strcmp(sui, "infra"))    uiOptionsTab(2);
-            if (!strcmp(sui, "controls") || !strcmp(sui, "keybind"))  uiOptionsTab(3);
-            if (!strcmp(sui, "legal"))                                uiOptionsTab(4);
+            // tab order: 0 Render, 1 World, 2 Interface, 3 Hardware, 4 Controls, 5 Legal
+            if (!strcmp(sui, "world") || !strcmp(sui, "atmosphere")) uiOptionsTab(1);
+            if (!strcmp(sui, "interface") || !strcmp(sui, "overlay")) uiOptionsTab(2);
+            if (!strcmp(sui, "hardware") || !strcmp(sui, "infra"))    uiOptionsTab(3);
+            if (!strcmp(sui, "controls") || !strcmp(sui, "keybind"))  uiOptionsTab(4);
+            if (!strcmp(sui, "legal"))                                uiOptionsTab(5);
         }
         // scroll the options content by N wheel notches (for smoke checks)
         if (const char* sc = std::getenv("VOXELRT_SMOKE_SCROLL"))

@@ -68,7 +68,7 @@ bool uiOptionsOpen();      // options screen visible
 void uiOpenPause();        // show pause screen
 void uiResume();           // back to the game
 void uiShowOptions();      // pause/main -> options
-void uiOptionsTab(int tab); // select a tab (0 Graphics .. 4 Keybind)
+void uiOptionsTab(int tab); // select a tab (0 Render, 1 World .. 5 Legal)
 void uiBackToPause();      // options -> where it was opened from
 bool uiAnyOverlayOpen();   // any screen != game (pointer should be free)
 

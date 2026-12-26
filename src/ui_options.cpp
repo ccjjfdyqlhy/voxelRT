@@ -16,10 +16,10 @@
 
 namespace {
 
-// Tabs run display -> render core -> world content -> hardware -> system.
+// Tabs run render core -> world content -> overlay -> hardware -> system.
 // The indexes are part of the VOXELRT_SMOKE_UI contract, so they are named.
-enum OptTab { TAB_RENDER = 0, TAB_INTERFACE, TAB_HARDWARE, TAB_CONTROLS, TAB_LEGAL };
-constexpr int OPT_TAB_COUNT = 5;
+enum OptTab { TAB_RENDER = 0, TAB_WORLD, TAB_INTERFACE, TAB_HARDWARE, TAB_CONTROLS, TAB_LEGAL };
+constexpr int OPT_TAB_COUNT = 6;
 
 // ------------------------------------------------------------ options state
 int  g_optTab = TAB_RENDER;
@@ -40,6 +40,10 @@ void setTip(const char* s) {
 
 // options
 constexpr int OP_W = 780, OP_H = 660, OP_SIDE = 180;
+// Header and footer bands are symmetric: the header carries the option
+// range line, the footer carries the tooltip.
+constexpr int OP_HEADER_H = 56;
+constexpr int OP_FOOTER_H = 56;
 int opX() { return (g_winW - OP_W) / 2 + (int)g_uiShiftX; }
 int opY() { return (g_winH - OP_H) / 2 + (int)g_uiShiftY; }
 int opContentX() { return opX() + OP_SIDE + 24 + (int)g_contentShiftX; }
@@ -55,15 +59,15 @@ float g_optScrollMax = 0.f;    // content height - viewport height
 [[maybe_unused]] int g_optScrollDrag = -1;    // dragging the scrollbar: 0 none, 1 active
 
 int   opScroll() { return (int)lroundf(g_optScroll); }
-int   opViewTop() { return opY() + OP_H - 96; }              // clip: top edge
-int   opViewBottom() { return opY() + 56; }                  // above the Back button
+int   opViewTop() { return opY() + OP_H - OP_HEADER_H; }     // clip: below the header band
+int   opViewBottom() { return opY() + OP_FOOTER_H; }         // above the tooltip footer
 int   opViewH() { return opViewTop() - opViewBottom(); }
 // A row is anchored at its baseline, but the ink (the 16 px font cell) and
-// the control boxes reach UP to 32 px above that anchor. The viewport is
+// the control boxes reach UP to 28 px above that anchor. The viewport is
 // clipped to [opViewBottom(), opViewTop()], so the content needs that much
 // headroom - otherwise the scissor cuts the top row (and the first half row
 // of the keybind list) in half.
-constexpr int OP_HEAD = 34;      // headroom above the first row anchor
+constexpr int OP_HEAD = 30;      // headroom above the first row anchor
 constexpr int OP_TAIL = 16;      // padding below the last row
 // content rows are laid out from the top of the viewport and shifted up by
 // the scroll amount
@@ -110,13 +114,15 @@ struct RowDef {
     int cycleCount;
     const char* (*cycleName)(int);
     const char* tip;
+    bool core = false; // RT Preference Settings row: edits mark the preset CUSTOM
 };
 
 constexpr int RN_ROWS = 160;
 constexpr int RN_ROW = 30;
+constexpr int RN_HDR_GAP = 12; // extra gap after a section header row
 float g_rnAnim[RN_ROWS] = {};
 float g_toggleAnim[RN_ROWS] = {};
-int rnRowY(int i) { return opRowY(6 + i * RN_ROW); }
+int rnRowY(int i); // defined after the row tables (needs header spacing)
 constexpr int RN_LBL_W = 170;
 constexpr int RN_CTRL_W = 300;
 constexpr int RN_CTRL_H = 24;
@@ -136,68 +142,117 @@ void rnLabel(int i, const char* s) {
     drawText((float)opContentX(), (float)rnRowY(i) + 6.f, 1.0f, s);
 }
 
-// rows 0..RT_CORE_ROWS-1 are the preset-driven pipeline rows: changing one
-// switches the quality preset to CUSTOM. The atmosphere/world/output rows do
-// not touch the preset.
-constexpr int RT_CORE_ROWS = 22;
-
+// RowDef.core marks the RT Preference Settings rows: changing one switches
+// the quality preset to CUSTOM. The General Graphics / World rows do not touch
+// the preset.
 static const RowDef RENDER_ROWS[] = {
-    // ---- path tracing: how much work one frame does
-    { RK_TRACE,     "TRACE MODE",          &g_cfg.cleanMode, 0,0,0, nullptr, 0, nullptr,
-      "CLEAN: one deterministic sample per frame (no noise, no temporal history). RANDOM: path-traced samples accumulated over time" },
-    { RK_TOGGLE,    "LOW SPEC",            &g_cfg.lowSpec, 0,0,0, nullptr, 0, nullptr,
-      "Low-spec route: one deterministic frame, no traced GI (hemisphere ambient + contact occlusion instead), bloom instead of the denoiser. Everything else in this tab is overridden while it is on" },
-    { RK_PRESET,    "QUALITY PRESET",      &g_cfg.renderPreset, 0,0,0, nullptr, RP_CUSTOM, renderPresetName,
-      "Preset for samples / denoiser / temporal scheme; any manual change switches it to CUSTOM" },
-    { RK_SLIDER_F,  "RENDER SCALE",        &g_cfg.renderScale, 0.35f, 1.5f, 0.05f, "%.2fX", 0, nullptr,
-      "Internal render resolution; the largest cost/quality lever in the pipeline" },
-    { RK_TOGGLE,    "ADAPTIVE RES",        &g_cfg.adaptiveRes, 0,0,0, nullptr, 0, nullptr,
-      "Scale the internal resolution to hold the frame budget" },
-    { RK_SLIDER_F,  "RESOLUTION MULT",     &g_cfg.resMultiplier, 0.5f, 1.f, 0.05f, "%.2fX", 0, nullptr,
-      "Manual internal scale; only used when ADAPTIVE RES is off" },
-    { RK_SLIDER_F,  "TRACE DIST",          &g_cfg.traceDist, 64.f, 1024.f, 64.f, "%.0f BLK", 0, nullptr,
-      "Near ray budget in blocks; the far LOD extends the view beyond it" },
-    { RK_SLIDER_I,  "SAMPLES",             &g_cfg.renderSamples, 1, 64, 1, "%.0f", 0, nullptr,
-      "Paths per pixel per frame (RANDOM mode; CLEAN always uses one)" },
-    { RK_SLIDER_I,  "BOUNCES",             &g_cfg.renderBounces, 1, 16, 1, "%.0f", 0, nullptr,
-      "Maximum path depth (more bounces = more indirect detail and cost)" },
-    { RK_TOGGLE,    "SHADOWS",             &g_cfg.shadowsEnabled, 0,0,0, nullptr, 0, nullptr,
-      "Sun shadow rays" },
-    { RK_TOGGLE,    "GI",                  &g_cfg.giEnabled, 0,0,0, nullptr, 0, nullptr,
-      "Indirect global illumination" },
-    { RK_TOGGLE,    "AO",                  &g_cfg.aoEnabled, 0,0,0, nullptr, 0, nullptr,
-      "Contact occlusion sampling in corners and creases" },
-    { RK_TOGGLE,    "LIGHT CACHE",         &g_cfg.lightCache, 0,0,0, nullptr, 0, nullptr,
-      "Irradiance probe cache for indirect light" },
-    { RK_TOGGLE,    "DENOISER",            &g_cfg.renderDenoise, 0,0,0, nullptr, 0, nullptr,
-      "Edge-aware denoiser pass before the tonemap" },
-    { RK_SLIDER_F,  "DENOISE STRENGTH",    &g_cfg.denoiseStrength, 0.4f, 2.f, 0.1f, "%.1fX", 0, nullptr,
-      "Denoiser edge sensitivity (higher = smoother)" },
-    { RK_SLIDER_I,  "DENOISE RADIUS",      &g_cfg.denoiseRadius, 0, 4, 1, "%.0f", 0, nullptr,
-      "Denoiser iterations" },
-    { RK_SLIDER_I,  "DENOISE FALLOFF",     &g_cfg.denoiseFalloff, 0, 256, 1, "%.0f", 0, nullptr,
-      "Samples at which the denoiser starts to weaken. A fixed strength puts a fixed bias on the picture, so the filter steps aside once the accumulation has converged (0 = never weaken)" },
-    { RK_SLIDER_F,  "DENOISE MIN",         &g_cfg.denoiseMinStrength, 0.f, 1.f, 0.05f, "%.2f", 0, nullptr,
-      "Floor of the weakening denoiser (0 = the picture hands back completely to the raw accumulation)" },
-    { RK_SLIDER_F,  "DENOISE VARIANCE",    &g_cfg.denoiseVarianceGain, 0.f, 4.f, 0.1f, "%.1fX", 0, nullptr,
-      "The filter width follows the noise measured at each pixel (0 = a constant width)" },
-    { RK_SLIDER_F,  "DENOISE VAR MAX",     &g_cfg.denoiseVarianceMax, 1.f, 8.f, 0.5f, "%.1fX", 0, nullptr,
-      "Cap of the per-pixel filter width against the constant one" },
-    { RK_CYCLE,     "TEMPORAL",            &g_cfg.renderTemporal, 0,0,0, nullptr, TEMP_COUNT, renderTemporalName,
-      "Temporal filter used by RANDOM mode" },
-    { RK_TOGGLE,    "REPROJECT",           &g_cfg.historyReprojection, 0,0,0, nullptr, 0, nullptr,
-      "Reuse motion history with depth/normal rejection and neighbourhood clipping" },
-    { RK_SLIDER_I,  "BURST SAMPLES",       &g_cfg.renderBurst, 0, 1024, 32, "%.0f", 0, nullptr,
-      "Accumulation samples after a camera move" },
-    { RK_TOGGLE,    "FREEZE",              &g_cfg.renderFreeze, 0,0,0, nullptr, 0, nullptr,
-      "Freeze the frame once the view converges (time paused)" },
-    { RK_SLIDER_F,  "MAX ACCUM",           &g_cfg.maxAccumFrames, 32.f, 1024.f, 1.f, "%.0f S", 0, nullptr,
-      "Hard cap on the accumulated samples" },
-    { RK_SLIDER_U,  "RNG SEED",            &g_cfg.rngSeed, 0, 999, 1, "%.0f", 0, nullptr,
-      "Animated per-frame seed when 0, fixed when non-zero" },
+    // ---- general graphics: output, pacing and lens/camera effects
+    { RK_HDR,       "GENERAL GRAPHICS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_CYCLE,     "TONEMAP",             &g_cfg.tonemapCurve, 0,0,0, nullptr, TM_COUNT, tonemapCurveName,
+      "Tonemapping operator (tone curve)" },
+    { RK_SLIDER_F,  "FOV",                 &g_cfg.fov, 40.f, 110.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Camera field of view" },
+    { RK_SLIDER_F,  "LENS ZOOM",           &g_cfg.lensZoom, 0.5f, 8.f, 0.1f, "%.1fX", 0, nullptr,
+      "Optical zoom multiplier (narrows the field of view; hold V to zoom too)" },
+    { RK_SLIDER_F,  "BRIGHTNESS",          &g_cfg.brightness, 0.25f, 2.5f, 0.05f, "%.2fX", 0, nullptr,
+      "Tone mapper exposure multiplier" },
+    { RK_SLIDER_F,  "CONTRAST",            &g_cfg.contrast, 0.5f, 2.f, 0.05f, "%.2f", 0, nullptr,
+      "Shadow strength / contrast (1 = neutral)" },
+    { RK_TOGGLE,    "DEPTH OF FIELD",      &g_cfg.dofEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Thin-lens depth of field: blur away from the focal plane" },
+    { RK_SLIDER_F,  "APERTURE",            &g_cfg.dofAperture, 0.01f, 0.6f, 0.01f, "%.2f", 0, nullptr,
+      "Lens radius in blocks; larger = shallower focus / stronger bokeh" },
+    { RK_SLIDER_F,  "FOCUS DIST",          &g_cfg.dofFocus, 0.f, 128.f, 0.5f, "%.1f BLK", 0, nullptr,
+      "Focal plane distance in blocks (0 = auto focus on the center view ray)" },
+    { RK_TOGGLE,    "MOTION BLUR",         &g_cfg.motionBlurEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Camera motion blur across the exposure interval" },
+    { RK_SLIDER_F,  "SHUTTER",             &g_cfg.motionBlurShutter, 0.05f, 1.f, 0.05f, "%.2f", 0, nullptr,
+      "Shutter open fraction of the previous frame interval (1 = full frame exposure)" },
+    { RK_SLIDER_F,  "TIME SPEED",          &g_cfg.timeSpeed, 0.f, 64.f, 1.f, "%.0fX", 0, nullptr,
+      "Day/night cycle speed (0 pauses time)" },
+    { RK_MAXFPS,    "MAX FPS",             &g_cfg.maxFps, 0,0,0, nullptr, 0, nullptr,
+      "Frame rate cap; UNLIMITED lets the game run as fast as it can" },
+    { RK_TOGGLE,    "VSYNC",               &g_cfg.vsync, 0,0,0, nullptr, 0, nullptr,
+      "Vertical sync (off lets MAX FPS pace the frames)" },
+    { RK_ENGINE,    "RENDER ENGINE",       &g_cfg.renderBackend, 0,0,0, nullptr, 0, nullptr,
+      "CUDA DDA (default) or OptiX hardware tracing; takes effect on restart" },
 
-    // ---- sky and clouds
-    { RK_HDR,       "SKY & CLOUDS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    // ---- ray-tracing preference settings (preset-driven pipeline rows)
+    { RK_HDR,       "RT PREFERENCE SETTINGS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_TRACE,     "TRACE MODE",          &g_cfg.cleanMode, 0,0,0, nullptr, 0, nullptr,
+      "CLEAN: one deterministic sample per frame (no noise, no temporal history). RANDOM: path-traced samples accumulated over time", true },
+    { RK_TOGGLE,    "LOW SPEC",            &g_cfg.lowSpec, 0,0,0, nullptr, 0, nullptr,
+      "Low-spec route: one deterministic frame, no traced GI (hemisphere ambient + contact occlusion instead), bloom instead of the denoiser. Everything else in this tab is overridden while it is on", true },
+    { RK_PRESET,    "QUALITY PRESET",      &g_cfg.renderPreset, 0,0,0, nullptr, RP_CUSTOM, renderPresetName,
+      "Preset for samples / denoiser / temporal scheme; any manual change switches it to CUSTOM", true },
+    { RK_SLIDER_F,  "RENDER SCALE",        &g_cfg.renderScale, 0.35f, 1.5f, 0.05f, "%.2fX", 0, nullptr,
+      "Internal render resolution; the largest cost/quality lever in the pipeline", true },
+    { RK_TOGGLE,    "ADAPTIVE RES",        &g_cfg.adaptiveRes, 0,0,0, nullptr, 0, nullptr,
+      "Scale the internal resolution to hold the frame budget", true },
+    { RK_SLIDER_F,  "RESOLUTION MULT",     &g_cfg.resMultiplier, 0.5f, 1.f, 0.05f, "%.2fX", 0, nullptr,
+      "Manual internal scale; only used when ADAPTIVE RES is off", true },
+    { RK_SLIDER_F,  "TRACE DIST",          &g_cfg.traceDist, 64.f, 1024.f, 64.f, "%.0f BLK", 0, nullptr,
+      "Near ray budget in blocks; the far LOD extends the view beyond it", true },
+    { RK_SLIDER_I,  "SAMPLES",             &g_cfg.renderSamples, 1, 64, 1, "%.0f", 0, nullptr,
+      "Paths per pixel per frame (RANDOM mode; CLEAN always uses one)", true },
+    { RK_SLIDER_I,  "BOUNCES",             &g_cfg.renderBounces, 1, 16, 1, "%.0f", 0, nullptr,
+      "Maximum path depth (more bounces = more indirect detail and cost)", true },
+    { RK_TOGGLE,    "SHADOWS",             &g_cfg.shadowsEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Sun shadow rays", true },
+    { RK_TOGGLE,    "GI",                  &g_cfg.giEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Indirect global illumination", true },
+    { RK_TOGGLE,    "AO",                  &g_cfg.aoEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Contact occlusion sampling in corners and creases", true },
+    { RK_TOGGLE,    "LIGHT CACHE",         &g_cfg.lightCache, 0,0,0, nullptr, 0, nullptr,
+      "Irradiance probe cache for indirect light", true },
+    { RK_TOGGLE,    "DENOISER",            &g_cfg.renderDenoise, 0,0,0, nullptr, 0, nullptr,
+      "Edge-aware denoiser pass before the tonemap", true },
+    { RK_SLIDER_F,  "DENOISE STRENGTH",    &g_cfg.denoiseStrength, 0.4f, 2.f, 0.1f, "%.1fX", 0, nullptr,
+      "Denoiser edge sensitivity (higher = smoother)", true },
+    { RK_SLIDER_I,  "DENOISE RADIUS",      &g_cfg.denoiseRadius, 0, 4, 1, "%.0f", 0, nullptr,
+      "Denoiser iterations", true },
+    { RK_SLIDER_I,  "DENOISE FALLOFF",     &g_cfg.denoiseFalloff, 0, 256, 1, "%.0f", 0, nullptr,
+      "Samples at which the denoiser starts to weaken. A fixed strength puts a fixed bias on the picture, so the filter steps aside once the accumulation has converged (0 = never weaken)", true },
+    { RK_SLIDER_F,  "DENOISE MIN",         &g_cfg.denoiseMinStrength, 0.f, 1.f, 0.05f, "%.2f", 0, nullptr,
+      "Floor of the weakening denoiser (0 = the picture hands back completely to the raw accumulation)", true },
+    { RK_SLIDER_F,  "DENOISE VARIANCE",    &g_cfg.denoiseVarianceGain, 0.f, 4.f, 0.1f, "%.1fX", 0, nullptr,
+      "The filter width follows the noise measured at each pixel (0 = a constant width)", true },
+    { RK_SLIDER_F,  "DENOISE VAR MAX",     &g_cfg.denoiseVarianceMax, 1.f, 8.f, 0.5f, "%.1fX", 0, nullptr,
+      "Cap of the per-pixel filter width against the constant one", true },
+    { RK_CYCLE,     "TEMPORAL",            &g_cfg.renderTemporal, 0,0,0, nullptr, TEMP_COUNT, renderTemporalName,
+      "Temporal filter used by RANDOM mode", true },
+    { RK_TOGGLE,    "REPROJECT",           &g_cfg.historyReprojection, 0,0,0, nullptr, 0, nullptr,
+      "Reuse motion history with depth/normal rejection and neighbourhood clipping", true },
+    { RK_SLIDER_I,  "BURST SAMPLES",       &g_cfg.renderBurst, 0, 1024, 32, "%.0f", 0, nullptr,
+      "Accumulation samples after a camera move", true },
+    { RK_TOGGLE,    "FREEZE",              &g_cfg.renderFreeze, 0,0,0, nullptr, 0, nullptr,
+      "Freeze the frame once the view converges (time paused)", true },
+    { RK_SLIDER_F,  "MAX ACCUM",           &g_cfg.maxAccumFrames, 32.f, 1024.f, 1.f, "%.0f S", 0, nullptr,
+      "Hard cap on the accumulated samples", true },
+    { RK_SLIDER_U,  "RNG SEED",            &g_cfg.rngSeed, 0, 999, 1, "%.0f", 0, nullptr,
+      "Animated per-frame seed when 0, fixed when non-zero", true },
+};
+constexpr int RT_ROW_COUNT = (int)(sizeof(RENDER_ROWS) / sizeof(RENDER_ROWS[0]));
+
+// World tab: world geometry, atmosphere/sky, clouds/weather, fog/rainbow and
+// celestial bodies. Same row widgets as the Render tab; no row here changes
+// the render quality preset.
+static const RowDef WORLD_ROWS[] = {
+    // ---- world geometry
+    { RK_HDR,       "WORLD & GEOMETRY", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_SLIDER_F,  "RENDER DISTANCE",     &g_cfg.renderDistChunks, 16.f, 128.f, 8.f, "%.0f CH", 0, nullptr,
+      "Render window around the player (chunks)" },
+    { RK_TOGGLE,    "LOD",                 &g_cfg.lodEnabled, 0,0,0, nullptr, 0, nullptr,
+      "Distant 2/4/8-block proxies and the far grid; off renders only the exact window" },
+    { RK_SLIDER_F,  "LOD START",           &g_cfg.lodStartChunks, 2.f, 128.f, 2.f, "%.0f CH", 0, nullptr,
+      "Full-detail radius before the 2/4-block LOD starts" },
+    { RK_SLIDER_F,  "FAR LOD RADIUS",      &g_cfg.farDistChunks, 0.f, 1024.f, 8.f, "%.0f CH", 0, nullptr,
+      "Distant coarse proxy radius; 0 disables the far grid" },
+    { RK_POOL,      "SUBDIV POOL",         &g_cfg.subdivPoolSlots, 0,0,0, nullptr, 0, nullptr,
+      "Fine sub-grid pool capacity (half-block terrain detail, leaf fringes, plants)" },
+
+    // ---- sky and atmosphere
+    { RK_HDR,       "SKY & ATMOSPHERE", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
     { RK_CYCLE,     "ATMOS MODEL",         &g_cfg.atmoModel, 0,0,0, nullptr, ATMO_COUNT, atmoModelName,
       "Classic analytic sky / Eclipse physical sky / Revelation (temp/shaders) port" },
     { RK_SLIDER_I,  "SKY STEPS",           &g_cfg.atmoSkySteps, 4, 24, 1, "%.0f", 0, nullptr,
@@ -212,14 +267,23 @@ static const RowDef RENDER_ROWS[] = {
       "Blue Rayleigh scattering coefficient (x1e-5)" },
     { RK_SLIDER_F,  "MIE R",               &g_cfg.atmoMieR, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
       "Red aerosol Mie scattering coefficient (x1e-6)" },
-    { RK_SLIDER_F,  "MIE G",               &g_cfg.atmoMieG, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+    { RK_SLIDER_F,  "MIE G",               &g_cfg.atmoMieG, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr,
       "Green aerosol Mie scattering coefficient (x1e-6)" },
-    { RK_SLIDER_F,  "MIE B",               &g_cfg.atmoMieB, 0.f, 12.f, 0.1f, "%.2f", 0, nullptr,
+    { RK_SLIDER_F,  "MIE B",               &g_cfg.atmoMieB, 0.f, 12.f, 0.05f, "%.2f", 0, nullptr,
       "Blue aerosol Mie scattering coefficient (x1e-6)" },
     { RK_SLIDER_F,  "MIE PHASE G",         &g_cfg.atmoMieGPhase, 0.f, 0.98f, 0.02f, "%.2f", 0, nullptr,
       "Forward scattering anisotropy around the sun and moon" },
     { RK_TOGGLE,    "SKY GROUND",          &g_cfg.atmoSkyGround, 0,0,0, nullptr, 0, nullptr,
       "Darken the lower hemisphere below the horizon" },
+    { RK_SLIDER_F,  "ATMOS HAZE",          &g_cfg.atmoHaze, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Rayleigh+Mie aerial perspective haze on distant terrain" },
+    { RK_SLIDER_F,  "REV TURBIDITY",       &g_cfg.atmoRevTurbidity, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Revelation Preetham aerosol turbidity" },
+    { RK_SLIDER_F,  "REV SHELL",           &g_cfg.atmoRevThickness, 10000.f, 200000.f, 1000.f, "%.0f", 0, nullptr,
+      "Revelation atmosphere shell thickness (m)" },
+
+    // ---- clouds and weather
+    { RK_HDR,       "CLOUDS & WEATHER", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
     { RK_CYCLE,     "CLOUD QUALITY",       &g_cfg.cloudQuality, 0,0,0, nullptr, CQ_COUNT, cloudQualityName,
       "Cloud rendering: off / planar cirrus / volumetric slab" },
     { RK_TOGGLE,    "CLOUD CACHE",         &g_cfg.cloudCache, 0,0,0, nullptr, 0, nullptr,
@@ -269,53 +333,10 @@ static const RowDef RENDER_ROWS[] = {
     { RK_SLIDER_F,  "LIGHTNING BRIGHT",    &g_cfg.atmoLightningBright, 0.f, 3.f, 0.1f, "%.1fX", 0, nullptr,
       "Cloud lightning flash intensity" },
 
-    // ---- sun, moon, stars, aurora
-    { RK_HDR,       "SUN, MOON, STARS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { RK_SLIDER_F,  "SUN TEMP",            &g_cfg.atmoSunTemp, 1500.f, 12000.f, 100.f, "%.0f K", 0, nullptr,
-      "Solar blackbody colour temperature (Kelvin)" },
-    { RK_SLIDER_F,  "SUN SIZE",            &g_cfg.atmoSunSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
-      "Solar disk angular size multiplier" },
-    { RK_SLIDER_F,  "MOON TEMP",           &g_cfg.atmoMoonTemp, 2000.f, 15000.f, 100.f, "%.0f K", 0, nullptr,
-      "Lunar blackbody colour temperature (Kelvin)" },
-    { RK_SLIDER_F,  "MOON SIZE",           &g_cfg.atmoMoonSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
-      "Lunar disk angular size multiplier" },
-    { RK_TOGGLE,    "CUSTOM MOON",         &g_cfg.atmoCustomMoon, 0,0,0, nullptr, 0, nullptr,
-      "Independent tilted moon orbit (phases and solar eclipses)" },
-    { RK_SLIDER_F,  "MOON TILT",           &g_cfg.atmoMoonTilt, -45.f, 45.f, 1.f, "%.0f DEG", 0, nullptr,
-      "Moon orbital plane axial tilt" },
-    { RK_SLIDER_F,  "MOON LATITUDE",       &g_cfg.atmoMoonLat, -89.f, 89.f, 1.f, "%.0f DEG", 0, nullptr,
-      "Moon orbital latitude inclination" },
-    { RK_SLIDER_F,  "MOON OFFSET",         &g_cfg.atmoMoonOffset, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
-      "Moon orbital phase offset (cycles)" },
-    { RK_TOGGLE,    "REAL MOON",           &g_cfg.atmoRealMoon, 0,0,0, nullptr, 0, nullptr,
-      "Procedural lunar craters, maria and sun-lit phases" },
-    { RK_CYCLE,     "STAR MODE",           &g_cfg.atmoStarMode, 0,0,0, nullptr, STAR_COUNT, starModeName,
-      "Off / Classic grid / Blackbody Starbox" },
-    { RK_SLIDER_F,  "STARS AMOUNT",        &g_cfg.atmoStarsAmount, 0.2f, 3.f, 0.05f, "%.2f", 0, nullptr,
-      "Star field density" },
-    { RK_SLIDER_F,  "STARS BRIGHT",        &g_cfg.atmoStarsBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
-      "Star field brightness multiplier" },
-    { RK_CYCLE,     "AURORA",              &g_cfg.atmoAuroraMode, 0,0,0, nullptr, AURORA_COUNT, auroraModeName,
-      "Night aurora curtains: Off / Cold biomes / Always" },
-    { RK_SLIDER_F,  "AURORA BRIGHT",       &g_cfg.atmoAuroraBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
-      "Aurora intensity multiplier" },
-    { RK_SLIDER_F,  "AURORA R",            &g_cfg.atmoAuroraR, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
-      "Aurora colour phase R" },
-    { RK_SLIDER_F,  "AURORA G",            &g_cfg.atmoAuroraG, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
-      "Aurora colour phase G" },
-    { RK_SLIDER_F,  "AURORA B",            &g_cfg.atmoAuroraB, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
-      "Aurora colour phase B" },
-    { RK_TOGGLE,    "AURORA MOON FADE",    &g_cfg.atmoAuroraMoonFade, 0,0,0, nullptr, 0, nullptr,
-      "Dim the aurora when the moon is high in the sky" },
-    { RK_SLIDER_I,  "AURORA SAMPLES",      &g_cfg.atmoAuroraSamples, 6, 24, 1, "%.0f", 0, nullptr,
-      "Ray-march steps for the aurora curtains" },
-
     // ---- fog and rainbow
     { RK_HDR,       "FOG & RAINBOW", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
     { RK_TOGGLE,    "VOLUMETRIC FOG",      &g_cfg.atmoVlFog, 0,0,0, nullptr, 0, nullptr,
       "Volumetric light shafts and ground fog" },
-    { RK_SLIDER_F,  "ATMOS HAZE",          &g_cfg.atmoHaze, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
-      "Rayleigh+Mie aerial perspective haze on distant terrain" },
     { RK_TOGGLE,    "TIME-OF-DAY FOG",     &g_cfg.atmoTodFog, 0,0,0, nullptr, 0, nullptr,
       "Modulate fog density across morning/noon/evening/night" },
     { RK_SLIDER_F,  "TOD FOG MULT",        &g_cfg.atmoTodFogMult, 0.f, 5.f, 0.05f, "%.2fX", 0, nullptr,
@@ -344,10 +365,6 @@ static const RowDef RENDER_ROWS[] = {
       "Rainbow arc intensity" },
     { RK_SLIDER_F,  "RAINBOW DIST",        &g_cfg.atmoRainbowDist, 50.f, 1000.f, 10.f, "%.0f", 0, nullptr,
       "Distance threshold for the rainbow" },
-    { RK_SLIDER_F,  "REV TURBIDITY",       &g_cfg.atmoRevTurbidity, 0.f, 5.f, 0.05f, "%.2f", 0, nullptr,
-      "Revelation Preetham aerosol turbidity" },
-    { RK_SLIDER_F,  "REV SHELL",           &g_cfg.atmoRevThickness, 10000.f, 200000.f, 1000.f, "%.0f", 0, nullptr,
-      "Revelation atmosphere shell thickness (m)" },
     { RK_SLIDER_F,  "REV FOG MIE",         &g_cfg.atmoRevFogMie, 0.f, 10.f, 0.05f, "%.2f", 0, nullptr,
       "Revelation volumetric fog Mie density" },
     { RK_SLIDER_F,  "REV FOG RAYLEIGH",    &g_cfg.atmoRevFogRayleigh, 0.f, 10.f, 0.05f, "%.2f", 0, nullptr,
@@ -357,41 +374,74 @@ static const RowDef RENDER_ROWS[] = {
     { RK_SLIDER_I,  "REV FOG STEPS",       &g_cfg.atmoRevFogSteps, 2, 32, 1, "%.0f", 0, nullptr,
       "Revelation volumetric fog march steps" },
 
-    // ---- world geometry and output
-    { RK_HDR,       "WORLD & GEOMETRY", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { RK_SLIDER_F,  "RENDER DISTANCE",     &g_cfg.renderDistChunks, 16.f, 128.f, 8.f, "%.0f CH", 0, nullptr,
-      "Render window around the player (chunks)" },
-    { RK_TOGGLE,    "LOD",                 &g_cfg.lodEnabled, 0,0,0, nullptr, 0, nullptr,
-      "Distant 2/4/8-block proxies and the far grid; off renders only the exact window" },
-    { RK_SLIDER_F,  "LOD START",           &g_cfg.lodStartChunks, 2.f, 128.f, 2.f, "%.0f CH", 0, nullptr,
-      "Full-detail radius before the 2/4-block LOD starts" },
-    { RK_SLIDER_F,  "FAR LOD RADIUS",      &g_cfg.farDistChunks, 0.f, 1024.f, 8.f, "%.0f CH", 0, nullptr,
-      "Distant coarse proxy radius; 0 disables the far grid" },
-    { RK_POOL,      "SUBDIV POOL",         &g_cfg.subdivPoolSlots, 0,0,0, nullptr, 0, nullptr,
-      "Fine sub-grid pool capacity (half-block terrain detail, leaf fringes, plants)" },
-    { RK_HDR,       "OUTPUT & PACING", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
-    { RK_CYCLE,     "TONEMAP",             &g_cfg.tonemapCurve, 0,0,0, nullptr, TM_COUNT, tonemapCurveName,
-      "Tonemapping operator (tone curve)" },
-    { RK_SLIDER_F,  "FOV",                 &g_cfg.fov, 40.f, 110.f, 1.f, "%.0f DEG", 0, nullptr,
-      "Camera field of view" },
-    { RK_SLIDER_F,  "BRIGHTNESS",          &g_cfg.brightness, 0.25f, 2.5f, 0.05f, "%.2fX", 0, nullptr,
-      "Tone mapper exposure multiplier" },
-    { RK_SLIDER_F,  "CONTRAST",            &g_cfg.contrast, 0.5f, 2.f, 0.05f, "%.2f", 0, nullptr,
-      "Shadow strength / contrast (1 = neutral)" },
-    { RK_SLIDER_F,  "TIME SPEED",          &g_cfg.timeSpeed, 0.f, 64.f, 1.f, "%.0fX", 0, nullptr,
-      "Day/night cycle speed (0 pauses time)" },
-    { RK_MAXFPS,    "MAX FPS",             &g_cfg.maxFps, 0,0,0, nullptr, 0, nullptr,
-      "Frame rate cap; UNLIMITED lets the game run as fast as it can" },
-    { RK_TOGGLE,    "VSYNC",               &g_cfg.vsync, 0,0,0, nullptr, 0, nullptr,
-      "Vertical sync (off lets MAX FPS pace the frames)" },
-    { RK_ENGINE,    "RENDER ENGINE",       &g_cfg.renderBackend, 0,0,0, nullptr, 0, nullptr,
-      "CUDA DDA (default) or OptiX hardware tracing; takes effect on restart" },
+    // ---- sun, moon, stars and aurora
+    { RK_HDR,       "SUN, MOON & STARS", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_SLIDER_F,  "SUN TEMP",            &g_cfg.atmoSunTemp, 1500.f, 12000.f, 100.f, "%.0f K", 0, nullptr,
+      "Solar blackbody colour temperature (Kelvin)" },
+    { RK_SLIDER_F,  "SUN SIZE",            &g_cfg.atmoSunSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Solar disk angular size multiplier" },
+    { RK_SLIDER_F,  "MOON TEMP",           &g_cfg.atmoMoonTemp, 2000.f, 15000.f, 100.f, "%.0f K", 0, nullptr,
+      "Lunar blackbody colour temperature (Kelvin)" },
+    { RK_SLIDER_F,  "MOON SIZE",           &g_cfg.atmoMoonSize, 0.2f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Lunar disk angular size multiplier" },
+    { RK_TOGGLE,    "CUSTOM MOON",         &g_cfg.atmoCustomMoon, 0,0,0, nullptr, 0, nullptr,
+      "Independent tilted moon orbit (phases and solar eclipses)" },
+    { RK_SLIDER_F,  "MOON TILT",           &g_cfg.atmoMoonTilt, -45.f, 45.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Moon orbital plane axial tilt" },
+    { RK_SLIDER_F,  "MOON LATITUDE",       &g_cfg.atmoMoonLat, -89.f, 89.f, 1.f, "%.0f DEG", 0, nullptr,
+      "Moon orbital latitude inclination" },
+    { RK_SLIDER_F,  "MOON OFFSET",         &g_cfg.atmoMoonOffset, 0.f, 1.f, 0.01f, "%.2f", 0, nullptr,
+      "Moon orbital phase offset (cycles)" },
+    { RK_TOGGLE,    "REAL MOON",           &g_cfg.atmoRealMoon, 0,0,0, nullptr, 0, nullptr,
+      "Procedural lunar craters, maria and sun-lit phases" },
+    { RK_CYCLE,     "STAR MODE",           &g_cfg.atmoStarMode, 0,0,0, nullptr, STAR_COUNT, starModeName,
+      "Off / Classic grid / Blackbody Starbox" },
+    { RK_SLIDER_F,  "STARS AMOUNT",        &g_cfg.atmoStarsAmount, 0.2f, 3.f, 0.05f, "%.2f", 0, nullptr,
+      "Star field density" },
+    { RK_SLIDER_F,  "STARS BRIGHT",        &g_cfg.atmoStarsBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Star field brightness multiplier" },
 
-    // ---- reset
+    { RK_HDR,       "AURORA", nullptr, 0,0,0, nullptr, 0, nullptr, "" },
+    { RK_CYCLE,     "AURORA",              &g_cfg.atmoAuroraMode, 0,0,0, nullptr, AURORA_COUNT, auroraModeName,
+      "Night aurora curtains: Off / Cold biomes / Always" },
+    { RK_SLIDER_F,  "AURORA BRIGHT",       &g_cfg.atmoAuroraBrightness, 0.f, 5.f, 0.1f, "%.1fX", 0, nullptr,
+      "Aurora intensity multiplier" },
+    { RK_SLIDER_F,  "AURORA R",            &g_cfg.atmoAuroraR, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase R" },
+    { RK_SLIDER_F,  "AURORA G",            &g_cfg.atmoAuroraG, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase G" },
+    { RK_SLIDER_F,  "AURORA B",            &g_cfg.atmoAuroraB, -3.f, 5.f, 0.05f, "%.2f", 0, nullptr,
+      "Aurora colour phase B" },
+    { RK_TOGGLE,    "AURORA MOON FADE",    &g_cfg.atmoAuroraMoonFade, 0,0,0, nullptr, 0, nullptr,
+      "Dim the aurora when the moon is high in the sky" },
+    { RK_SLIDER_I,  "AURORA SAMPLES",      &g_cfg.atmoAuroraSamples, 6, 24, 1, "%.0f", 0, nullptr,
+      "Ray-march steps for the aurora curtains" },
+
     { RK_RESET,     "RESET SKY & CLOUD DEFAULTS", nullptr, 0,0,0, nullptr, 0, nullptr,
       "Restore every Eclipse atmosphere/cloud/fog setting to its default" },
 };
-constexpr int RT_ROW_COUNT = (int)(sizeof(RENDER_ROWS) / sizeof(RENDER_ROWS[0]));
+constexpr int WORLD_ROW_COUNT = (int)(sizeof(WORLD_ROWS) / sizeof(WORLD_ROWS[0]));
+
+const RowDef* activeRows(int& count) {
+    if (g_optTab == TAB_RENDER) { count = RT_ROW_COUNT; return RENDER_ROWS; }
+    if (g_optTab == TAB_WORLD)  { count = WORLD_ROW_COUNT; return WORLD_ROWS; }
+    count = 0;
+    return nullptr;
+}
+
+int rowHeadersExtra(const RowDef* rows, int count, int before) {
+    int extra = 0;
+    for (int k = 0; k < before && k < count; ++k)
+        if (rows[k].kind == RK_HDR) extra += RN_HDR_GAP;
+    return extra;
+}
+
+int rnRowY(int i) {
+    int count = 0;
+    const RowDef* rows = activeRows(count);
+    const int extra = rows ? rowHeadersExtra(rows, count, i) : 0;
+    return opRowY(6 + i * RN_ROW + extra);
+}
 
 // sub-grid pool ladder (slots; one slot = one 512-byte sub-grid, mirrored on
 // the GPU and the host)
@@ -522,7 +572,9 @@ void rnHeaderDraw(int i, const char* label) {
     const int y = rnRowY(i);
     setCol(0.55f, 0.80f, 0.95f, 1.f);
     drawText((float)opContentX(), (float)y + 6.f, 1.0f, label);
-    rect((float)opContentX(), (float)(y - 8), (float)opContentW(), 1.f,
+    // Separator sits between the title and the first option below it (the
+    // header row now carries RN_HDR_GAP of extra space underneath).
+    rect((float)opContentX(), (float)(y - 2), (float)opContentW(), 1.f,
          0.40f, 0.50f, 0.60f, 0.55f);
 }
 
@@ -540,9 +592,9 @@ void rnResetDraw(int i, const char* label, const char* tip) {
     drawText((float)x + 10.f, (float)(y + (h - LP_EM) / 2), 1.0f, label);
 }
 
-void renderTabDraw() {
-    for (int i = 0; i < RT_ROW_COUNT; ++i) {
-        const RowDef& d = RENDER_ROWS[i];
+void rowsTabDraw(const RowDef* rows, int count) {
+    for (int i = 0; i < count; ++i) {
+        const RowDef& d = rows[i];
         if (d.kind == RK_HDR) { rnHeaderDraw(i, d.label); continue; }
         if (d.kind == RK_RESET) { rnResetDraw(i, d.label, d.tip); continue; }
         rnLabel(i, d.label);
@@ -563,8 +615,10 @@ void renderTabDraw() {
 }
 
 void renderTabSliderApply(int i, int mouseX) {
-    if (i < 0 || i >= RT_ROW_COUNT) return;
-    const RowDef& d = RENDER_ROWS[i];
+    int count = 0;
+    const RowDef* rows = activeRows(count);
+    if (!rows || i < 0 || i >= count) return;
+    const RowDef& d = rows[i];
     if (d.kind != RK_SLIDER_F && d.kind != RK_SLIDER_I && d.kind != RK_SLIDER_U)
         return;
     int x, y, w, h;
@@ -586,14 +640,17 @@ void renderTabSliderApply(int i, int mouseX) {
         if (*(unsigned*)d.ptr != nv) { *(unsigned*)d.ptr = nv; changed = true; }
     }
     if (changed) {
-        if (i < RT_CORE_ROWS) markRenderCustom();
+        if (d.core) markRenderCustom();
         config_save();
     }
 }
 
 void renderTabClick(int x, int y) {
-    for (int i = 0; i < RT_ROW_COUNT; ++i) {
-        const RowDef& d = RENDER_ROWS[i];
+    int count = 0;
+    const RowDef* rows = activeRows(count);
+    if (!rows) return;
+    for (int i = 0; i < count; ++i) {
+        const RowDef& d = rows[i];
         int rx, ry, rw, rh;
         if (d.kind == RK_HDR) continue;
         if (d.kind == RK_SLIDER_F || d.kind == RK_SLIDER_I || d.kind == RK_SLIDER_U) {
@@ -615,7 +672,7 @@ void renderTabClick(int x, int y) {
             // LOW SPEC overrides the whole pipeline rather than tweaking it,
             // so it is not a preset change: the preset the user picked comes
             // back untouched when the mode is switched off.
-            if (i < RT_CORE_ROWS && d.ptr != &g_cfg.lowSpec) markRenderCustom();
+            if (d.core && d.ptr != &g_cfg.lowSpec) markRenderCustom();
             // a few toggles own runtime state beyond the config value
             if (d.ptr == &g_cfg.lightCache)
                 rt_enable_light_cache(g_cfg.lightCache != 0);
@@ -1087,7 +1144,14 @@ int optContentHeight() {
     int last = 0, below = 0;
     switch (g_optTab) {
         case TAB_LEGAL: return uiLegalContentHeight();
-        case TAB_RENDER:    last = 6 + (RT_ROW_COUNT - 1) * RN_ROW; below = 10; break;
+        case TAB_RENDER:
+            last = 6 + (RT_ROW_COUNT - 1) * RN_ROW +
+                   rowHeadersExtra(RENDER_ROWS, RT_ROW_COUNT, RT_ROW_COUNT - 1);
+            below = 10; break;
+        case TAB_WORLD:
+            last = 6 + (WORLD_ROW_COUNT - 1) * RN_ROW +
+                   rowHeadersExtra(WORLD_ROWS, WORLD_ROW_COUNT, WORLD_ROW_COUNT - 1);
+            below = 10; break;
         case TAB_INTERFACE: last = 6 + 15 * RN_ROW;           below = 8;  break;
         case TAB_HARDWARE:
             below = (int)(rt_gpu_count() > 0 ? rt_gpu_count() : 1) * 180 + 40;
@@ -1156,15 +1220,113 @@ void keyLabel(int ks, char* out, int outSize) {
 
 } // namespace
 
-// Fit a tooltip line into the space the panel and the window actually have.
-// Long tips used to run past the right edge of the window.
-static void fitTip(char* out, int cap, const char* s, int maxW) {
-    if (maxW < 1) maxW = 1;
-    snprintf(out, cap, "%s", s);
-    if (textW(out, 1.f) <= maxW) return;
-    int n = (int)strlen(out);
-    while (n > 0 && textW(out, 1.f) + textW("...", 1.f) > maxW) out[--n] = 0;
-    if (n + 3 < cap) { out[n++] = '.'; out[n++] = '.'; out[n++] = '.'; out[n] = 0; }
+// Wrap the footer tooltip into at most maxLines lines that fit maxW pixels.
+// Words are kept whole when possible; an over-long word is broken by
+// characters. If it still overflows, the last line ends with "...".
+static std::vector<std::string> wrapTipLines(const char* text, int maxW, int maxLines) {
+    std::vector<std::string> lines;
+    if (!text || !*text) return lines;
+    if (maxW < 16) maxW = 16;
+    if (maxLines < 1) maxLines = 1;
+    auto fits = [&](const std::string& s) {
+        return textW(s.c_str(), 1.f) <= maxW;
+    };
+
+    const std::string src(text);
+    std::string line;
+    bool truncated = false;
+    size_t i = 0;
+    while (i < src.size()) {
+        while (i < src.size() && src[i] == ' ') ++i;
+        if (i >= src.size()) break;
+        if (line.empty() && (int)lines.size() >= maxLines) { truncated = true; break; }
+        size_t j = i;
+        while (j < src.size() && src[j] != ' ') ++j;
+        std::string word = src.substr(i, j - i);
+        i = j;
+
+        std::string cand = line.empty() ? word : (line + " " + word);
+        if (fits(cand)) { line = cand; continue; }
+
+        // Start a new line for this word; no room left = truncated.
+        const int used = (int)lines.size() + (line.empty() ? 0 : 1);
+        if (used >= maxLines) { truncated = true; break; }
+        if (!line.empty()) { lines.push_back(line); line.clear(); }
+
+        if (fits(word)) { line = word; continue; }
+
+        // A single word wider than the panel: break it by characters.
+        while (!word.empty()) {
+            if ((int)lines.size() >= maxLines) { truncated = true; break; }
+            size_t cut = word.size();
+            while (cut > 1 && !fits(word.substr(0, cut))) --cut;
+            lines.push_back(word.substr(0, cut));
+            word.erase(0, cut);
+            if (!word.empty() && (int)lines.size() >= maxLines) truncated = true;
+        }
+        if (truncated) break;
+    }
+    if (!truncated && !line.empty()) {
+        if ((int)lines.size() >= maxLines) truncated = true;
+        else lines.push_back(line);
+    }
+    if (lines.empty()) {
+        if (truncated) lines.push_back("...");
+        return lines;
+    }
+    if (truncated) {
+        std::string& last = lines.back();
+        while (!last.empty() && !fits(last + "...")) last.pop_back();
+        last += "...";
+    }
+    return lines;
+}
+
+// Number of the first/last currently visible options and the tab total,
+// for the "DISPLAYING X-Y OF N TOTAL OPTIONS" header line.
+static void optionRangeForTab(int& first, int& last, int& total) {
+    first = last = total = 0;
+    const int top = opViewTop(), bottom = opViewBottom();
+    auto rowVisible = [&](int y, int h) {
+        return y + h > bottom && y < top;
+    };
+    if (g_optTab == TAB_RENDER || g_optTab == TAB_WORLD) {
+        int count = 0;
+        const RowDef* rows = activeRows(count);
+        int idx = 0;
+        for (int i = 0; i < count; ++i) {
+            if (rows[i].kind == RK_HDR || rows[i].kind == RK_RESET) continue;
+            ++idx;
+            if (rowVisible(rnRowY(i), 36)) {
+                if (first == 0) first = idx;
+                last = idx;
+            }
+        }
+        total = idx;
+    } else if (g_optTab == TAB_INTERFACE) {
+        total = 16;
+        for (int i = 0; i < total; ++i)
+            if (rowVisible(rnRowY(i), 36)) {
+                if (first == 0) first = i + 1;
+                last = i + 1;
+            }
+    } else if (g_optTab == TAB_CONTROLS) {
+        int rows[ACT_COUNT];
+        const int n = keybindRows(rows);
+        total = n;
+        for (int r = 0; r < n; ++r) {
+            const int y = opRowY(6 + r * KB_ROW);
+            if (rowVisible(y, KB_ROW)) {
+                if (first == 0) first = r + 1;
+                last = r + 1;
+            }
+        }
+    } else if (g_optTab == TAB_HARDWARE) {
+        total = 1 + (rt_gpu_count() >= 2 ? 1 : 0);
+        first = 1;
+        last = total;
+    }
+    if (total > 0 && first == 0) { first = 1; last = total; }
 }
 
 // ---- options screen
@@ -1180,9 +1342,8 @@ void uiOptionsDraw() {
     rect((float)opX(), (float)opY(), OP_SIDE, OP_H, 0.03f, 0.03f, 0.05f, 0.5f);
     setCol(1.f, 1.f, 1.f, 1.f);
     drawText(opX() + 16.f, opY() + OP_H - 44.f, 1.5f, "Options");
-    // same order as the enum: display, overlay, render core, hardware,
-    // controls, legal
-    const char* tabs[OPT_TAB_COUNT] = { "Render", "Interface", "Hardware", "Controls", "Legal" };
+    // same order as the enum: render, world, overlay, hardware, controls, legal
+    const char* tabs[OPT_TAB_COUNT] = { "Render", "World", "Interface", "Hardware", "Controls", "Legal" };
     // the selected tab keeps a bar that slides between the rows
     {
         const float want = (float)(opY() + OP_H - 90 - g_optTab * 46);
@@ -1212,14 +1373,31 @@ void uiOptionsDraw() {
     }
     button(opX() + 12.f, opY() + 12.f, 120, 34, "Back", g_mx, g_my, 1.0f);
 
+    // Header status line: small, dark, near the bottom of the 56 px header
+    // band (same font size as the footer tooltip).
+    {
+        int first = 0, last = 0, total = 0;
+        optionRangeForTab(first, last, total);
+        if (total > 0) {
+            char status[96];
+            snprintf(status, sizeof(status),
+                     "DISPLAYING %d-%d OF %d TOTAL OPTIONS", first, last, total);
+            setCol(0.38f, 0.42f, 0.50f, 1.f);
+            drawText((float)opContentX(), (float)(opViewTop() + 8), 1.0f, status);
+        }
+    }
+
     const char* defaultTip = "";
     // the content of a tab fades and slides in when the tab is switched
     const float saveFade = g_fade;
     g_fade = saveFade * g_tabAnim;
     optContentClipBegin();
     if (g_optTab == TAB_RENDER) {
-        renderTabDraw();
-        defaultTip = "Trace mode and the whole render pipeline, ordered by impact  -  wheel scrolls";
+        rowsTabDraw(RENDER_ROWS, RT_ROW_COUNT);
+        defaultTip = "General graphics, lens effects and the ray-tracing preference settings  -  wheel scrolls";
+    } else if (g_optTab == TAB_WORLD) {
+        rowsTabDraw(WORLD_ROWS, WORLD_ROW_COUNT);
+        defaultTip = "World geometry, sky and atmosphere, clouds, fog and celestial bodies  -  wheel scrolls";
     } else if (g_optTab == TAB_INTERFACE) {
         overlayTabDraw();
         defaultTip = "Crosshair, outline, preview and the main-menu background - changes apply instantly";
@@ -1279,13 +1457,22 @@ void uiOptionsDraw() {
         const int panelRight = opX() + OP_W - 14;
         const int winRight = g_winW - 10;
         const int right = panelRight < winRight ? panelRight : winRight;
-        char fitted[160];
-        fitTip(fitted, sizeof(fitted), g_tipShown, right - tx);
-        float ty = (float)(opY() + 20);
-        if (ty < 8.f) ty = 8.f;
-        if (ty > (float)(g_winH - LP_EM - 8)) ty = (float)(g_winH - LP_EM - 8);
-        setCol(0.85f, 0.85f, 0.60f, g_tipAlpha);
-        drawText((float)tx, ty, 1.0f, fitted);
+        constexpr int TIP_LINE_H = 18;
+        const int maxLines = std::max(1, (OP_FOOTER_H - 16) / TIP_LINE_H + 1);
+        std::vector<std::string> lines =
+            wrapTipLines(g_tipShown, right - tx, maxLines);
+        if (!lines.empty()) {
+            const int n = (int)lines.size();
+            const int blockH = 16 + (n - 1) * TIP_LINE_H;
+            float ty = (float)(opY() + (OP_FOOTER_H - blockH) / 2);
+            if (ty < 4.f) ty = 4.f;
+            if (ty > (float)(g_winH - LP_EM - 4)) ty = (float)(g_winH - LP_EM - 4);
+            setCol(0.85f, 0.85f, 0.60f, g_tipAlpha);
+            for (int k = 0; k < n; ++k) {
+                const float ly = ty + (float)((n - 1 - k) * TIP_LINE_H);
+                drawText((float)tx, ly, 1.0f, lines[(size_t)k].c_str());
+            }
+        }
     }
 
 }
@@ -1321,7 +1508,7 @@ void uiOptionsClick(int x, int y) {
         return;
     }
 
-    if (g_optTab == TAB_RENDER) {
+    if (g_optTab == TAB_RENDER || g_optTab == TAB_WORLD) {
         renderTabClick(x, y);
         return;
     }
@@ -1390,7 +1577,8 @@ g_contentShiftX = (g_screen == SCR_OPTIONS) ? (1.f - g_tabAnim) * 8.f : 0.f;
 // button is held)
 void uiOptionsMouseDrag() {
     if (g_dragSlider < 0) return;
-    if (g_optTab == TAB_RENDER) renderTabSliderApply(g_dragSlider, g_mx);
+    if (g_optTab == TAB_RENDER || g_optTab == TAB_WORLD)
+        renderTabSliderApply(g_dragSlider, g_mx);
     else if (g_optTab == TAB_INTERFACE) overlaySliderApply(g_dragSlider, g_mx);
     else if (g_optTab == TAB_HARDWARE && g_dragSlider == IF_DRAG_SPLIT)
         infraSplitApply(g_mx);
