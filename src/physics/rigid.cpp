@@ -63,7 +63,7 @@ inline int64_t cellKey(int64_t x, int64_t y, int64_t z) {
 inline bool solidForBody(World& w, VoxelBody& self, int lx, int ly, int lz,
                          int64_t obx, int64_t oby, int64_t obz) {
     uint8_t m = w.voxelAtSmall(lx, ly, lz);
-    if (m == MAT_EMPTY || matIsLiquid(m)) return false;
+    if (!matIsSolid(m)) return false;
     if (self.stampedSet.empty()) return true;
     return self.stampedSet.find(cellKey(obx + lx, oby + ly, obz + lz)) ==
            self.stampedSet.end();
@@ -496,7 +496,7 @@ int entityPhysicalize(World& w, const BoxSel& sel, bool keepPhysical) {
                 int lx = sel.x0 * SUB_SCALE + x, ly = sel.y0 * SUB_SCALE + y,
                     lz = sel.z0 * SUB_SCALE + z;
                 uint8_t m = w.voxelAtSmall(lx, ly, lz);
-                if (m == MAT_EMPTY || matIsLiquid(m)) continue;
+                if (!matIsSolid(m)) continue;
                 b.cells[((size_t)z * ey + y) * ex + x] = m;
                 ++count;
                 comx += x + 0.5; comy += y + 0.5; comz += z + 0.5;

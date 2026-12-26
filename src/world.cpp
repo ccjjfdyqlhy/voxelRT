@@ -660,6 +660,7 @@ bool World::setLargeAbs(int64_t x, int64_t y, int64_t z, uint8_t m) {
     int li = ((int)floorMod(z, CHUNK) * CHUNK + (int)floorMod(y, CHUNK)) * CHUNK
              + (int)floorMod(x, CHUNK);
     uint8_t old = c->cells[li];
+    if (old == MAT_CLOUD || m == MAT_CLOUD) m_cloudMirrorDirty = true;
     c->setLargeCell((int)floorMod(x, CHUNK), (int)floorMod(y, CHUNK),
                     (int)floorMod(z, CHUNK), m);
     // a light appeared, vanished or changed: the probes whose paths fed on
@@ -975,10 +976,30 @@ void World::invalidateLightProbes(int64_t ax, int64_t ay, int64_t az) {
 }
 // Majority among occupied cells; small emissive/user details stay visible.
 static uint8_t dominant(const uint8_t* data, int n) {
-    int counts[256]{}; int best=0;
-    for(int i=0;i<n;++i) if(data[i]) {
-        if(data[i]==MAT_LIGHT) return MAT_LIGHT;
-        if(++counts[data[i]]>counts[best]) best=data[i];
+    // Sparse counting: a 256-entry seen mask replaces clearing the 1 KB
+    // count table on every call (buildMeta calls this hundreds of times per
+    // chunk). The result is identical: LIGHT wins, first material reaching a
+    // new maximum wins ties.
+    uint16_t counts[256];
+    uint64_t seen[4] = {0, 0, 0, 0};
+    int best = 0;
+    uint16_t bestCount = 0;
+    for (int i = 0; i < n; ++i) {
+        const uint8_t m = data[i];
+        if (!m || m == MAT_CLOUD) continue;
+        if (m == MAT_LIGHT) return MAT_LIGHT;
+        const uint64_t bit = 1ull << (m & 63);
+        const int word = m >> 6;
+        if (!(seen[word] & bit)) {
+            seen[word] |= bit;
+            counts[m] = 1;
+        } else {
+            ++counts[m];
+        }
+        if (counts[m] > bestCount) {
+            bestCount = counts[m];
+            best = m;
+        }
     }
     return (uint8_t)best;
 }
@@ -1006,13 +1027,29 @@ static uint8_t mediumMask(const uint8_t* sub) {
 // 'c' is the cache chunk behind this window slot: pool-less cells (LOD
 // chunks, pool exhaustion) still need their proxy materials, read straight
 // from the cache instead of the window mirror
+void World::setWindowMeta(int slot, const ChunkMeta& meta) {
+    if (slot < 0 || slot >= (int)winMeta.size()) return;
+    const bool oldCloud = winMeta[slot].reserved[0] != 0;
+    const bool newCloud = meta.reserved[0] != 0;
+    if (oldCloud != newCloud) {
+        m_windowCloudChunks += newCloud ? 1 : -1;
+        m_cloudMirrorDirty = true;
+    }
+    winMeta[slot] = meta;
+}
+
 void World::buildMeta(int slot, const Chunk* c) {
     const auto metaBegin = g_prepareBreakdown.enabled ? std::chrono::steady_clock::now()
                                                        : std::chrono::steady_clock::time_point{};
     ChunkMeta meta{}; const auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
     uint8_t materials[CHUNK_CELLS],occupied[CHUNK_CELLS];
+    bool hasCloud=false;
     for(int i=0;i<CHUNK_CELLS;++i) {
         materials[i]=cells[i];occupied[i]=cells[i]!=MAT_EMPTY;
+        if(cells[i]==MAT_CLOUD) {
+            hasCloud=true;
+            materials[i]=MAT_EMPTY; occupied[i]=false;
+        }
         if(cells[i]==MAT_SUBDIV) {
             int pool=winSubdiv[(size_t)slot*CHUNK_CELLS+i];
             const uint8_t* sub=nullptr;
@@ -1024,8 +1061,9 @@ void World::buildMeta(int slot, const Chunk* c) {
         }
         meta.nonempty |= occupied[i];
     }
+    meta.reserved[0] = hasCloud ? 1 : 0;
     if(!meta.nonempty){
-        winMeta[slot]=meta;
+        setWindowMeta(slot, meta);
         if (g_prepareBreakdown.enabled) { ++g_prepareBreakdown.metaBuilds; g_prepareBreakdown.buildMetaMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-metaBegin).count(); }
         return;
     }
@@ -1056,7 +1094,7 @@ void World::buildMeta(int slot, const Chunk* c) {
         }
         if(any) meta.occupied4|=uint8_t(1)<<((z*2+y)*2+x);
     }
-    winMeta[slot]=meta;
+    setWindowMeta(slot, meta);
     if (g_prepareBreakdown.enabled) { ++g_prepareBreakdown.metaBuilds; g_prepareBreakdown.buildMetaMs += std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-metaBegin).count(); }
 }
 // fine sub-grids of this chunk live in the pool? Chunks the renderer draws
@@ -1199,7 +1237,7 @@ void World::rebuildWindowChunk(int slot) {
         // buildMeta or probe seeding: only the device clear is uploaded.
         std::fill(dstCells,dstCells+CHUNK_CELLS,MAT_EMPTY);
         m_slotPool[slot]=wantPool?1:0;
-        winMeta[slot]=ChunkMeta{};
+        setWindowMeta(slot, ChunkMeta{});
         if(m_probesEnabled&&m_probesUploaded)m_pendingProbeClear.push_back(slot);
         m_pendingChunks.push_back(slot);
         m_pendingMesh.push_back(slot);
@@ -1501,7 +1539,7 @@ void World::clearWindowSlot(int slot) {
     m_slotPool[slot]=slotWantsPool(slot)?1:0;
     auto* cells=&winLarge[(size_t)slot*CHUNK_CELLS];
     std::fill(cells,cells+CHUNK_CELLS,MAT_EMPTY);
-    winMeta[slot]=ChunkMeta{};
+    setWindowMeta(slot, ChunkMeta{});
     if (m_probesEnabled) {
         // During a fast slide the host copy is not read again until either
         // the chunk is rebuilt (which seeds it) or a world switch performs a
@@ -2215,16 +2253,29 @@ void World::syncGPU(bool stream) {
     // the game (stream), or all at once for tests/offline renderers
     phaseStart=std::chrono::steady_clock::now();
     const float streamBudget=!stream?1e9f:
-        (m_highSpeed?STREAM_FAST_BUDGET_MS:
+        ((m_highSpeed||m_visibleOnly)?STREAM_FAST_BUDGET_MS:
          (m_catchUp?STREAM_CATCHUP_BUDGET_MS:STREAM_NORMAL_BUDGET_MS));
     streamWindow(streamBudget,!stream);
     if(reportSyncStats)streamMs=markPhase(phaseStart);
+    rt_set_cloud_active(m_windowCloudChunks > 0);
+    if (m_cloudMirrorDirty) {
+        if (m_windowCloudChunks > 0)
+            rt_upload_cloud_cells(winLarge.data(), winChunksX, winChunksY, winChunksZ);
+        else
+            rt_upload_cloud_cells(nullptr, 0, 0, 0);
+        m_cloudMirrorDirty = false;
+    }
     rt_set_window(winChunksX,winChunksY,winChunksZ,ringX,ringY,ringZ,
                   m_lodEnabled?(float)m_lodStart*CHUNK:0.f,
                   m_pendingGpuShift.x,m_pendingGpuShift.y,m_pendingGpuShift.z);
     m_pendingGpuShift=f3(0,0,0);
     phaseStart=std::chrono::steady_clock::now();
     if(rt_backend()==RT_BACKEND_OPTIX) {
+        // OptiX builds triangles from the host mirror, but the shader still
+        // reads the chunk meta table (cloud chunk occupancy, LOD, far
+        // fallback). Keep the device meta mirror in sync like the DDA path.
+        if(m_fullUpload || switched) rt_upload_meta(winMeta.data(),(int)winMeta.size());
+        else if(!m_pendingChunks.empty()) rt_upload_meta_slots(winMeta.data(),m_pendingChunks.data(),(int)m_pendingChunks.size());
         if(m_fullUpload){for(int i=0;i<(int)winMeta.size();++i){m_pendingMesh.push_back(i);m_forcedMesh.push_back(i);}uniqueIndices(m_pendingMesh);uniqueIndices(m_forcedMesh);}
         if(!rt_optix_sync(*this))return;
     } else {

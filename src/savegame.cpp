@@ -193,6 +193,7 @@ static uint8_t blobProxy(const std::vector<uint8_t>& blob) {
             m = (uint8_t)representative;
             if (m == MAT_PLANT && local[MAT_PLANT] < SUB_CELLS / 4) m = MAT_EMPTY;
         }
+        if (m == MAT_CLOUD) continue;
         if (m == MAT_LIGHT) return MAT_LIGHT;
         if (m && ++counts[m] > counts[best]) best = m;
     }

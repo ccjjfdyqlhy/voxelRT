@@ -11,11 +11,11 @@
 // voxel is a config section, not a code change.
 //
 // IDs are stored in saves and the journal, so they are part of the save
-// format: built-ins occupy 1..14 (never move them), 16..245 is reserved for
+// format: built-ins occupy 1..14 (never move them), 16..228 is reserved for
 // texture materials (textures/*.ppm are assigned ids from 16 up at load
-// time), and 246..255 is the natural range shipped with the game. A user
-// material may take any free id in 15, 246..255 or any texture id above the
-// loaded texture count.
+// time), 229 is the built-in Cloud block, and 246..255 is the natural range
+// shipped with the game. A user material may take any free id in 15,
+// 230..245 or any texture id above the loaded texture count.
 //
 // Host side reads this table directly (ui/main/physics/terrain/mesh); the
 // GPU gets a packed copy (MaterialGPU in renderer.h) uploaded per device.
@@ -61,6 +61,7 @@ bool matIsNatural(uint8_t id);
 bool matIsMetal(uint8_t id);
 bool matIsDielectric(uint8_t id);
 bool matIsEmissive(uint8_t id);
+bool matIsCloud(uint8_t id);
 // ---- physics (rigid bodies, player ground control)
 // friction, drag, restitution and density come directly from MaterialDef
 // (materials.cfg keys friction / drag / restitution / density). Unknown ids

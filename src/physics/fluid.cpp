@@ -29,7 +29,7 @@ constexpr float SLEEP_EPS       = 0.40f;
 // changes.
 constexpr float SAND_STILL      = 0.25f;
 
-inline bool solidMat(uint8_t m) { return m != MAT_EMPTY && !matIsLiquid(m); }
+inline bool solidMat(uint8_t m) { return matIsSolid(m); }
 
 // Sphere-vs-small-voxel push-out for one fluid particle. The fluid's own
 // voxelized cells are skipped, otherwise a sand particle would collide with

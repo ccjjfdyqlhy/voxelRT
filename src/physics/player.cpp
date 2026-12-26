@@ -44,7 +44,7 @@ constexpr float WET_EPS = 0.02f;
 
 inline bool solidAt(World& w, int sx, int sy, int sz) {
     uint8_t m = w.voxelAtSmall(sx, sy, sz);
-    return m != MAT_EMPTY && !matIsLiquid(m); // liquids are passable
+    return matIsSolid(m); // liquids and clouds are passable
 }
 
 // Is this window-local point inside water? Water is a voxel material, so the
@@ -246,7 +246,7 @@ float groundFriction(World& w, const Player& p) {
     int sz = (int)floorf(p.pos.z * (float)SUB_SCALE);
     int sy = (int)floorf((p.pos.y - 0.06f) * (float)SUB_SCALE);
     uint8_t m = w.voxelAtSmall(sx, sy, sz);
-    if (m == MAT_EMPTY || matIsLiquid(m)) return 1.f;
+    if (!matIsSolid(m)) return 1.f;
     return matFriction(m);
 }
 

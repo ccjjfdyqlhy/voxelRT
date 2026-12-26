@@ -44,9 +44,21 @@ __device__ __forceinline__ bool dielectric(const Rt3MeshWorld& w, uint8_t m) {
     return m == MAT_GLASS || m == MAT_ACRYLIC || m == MAT_WATER;
 }
 
+__device__ __forceinline__ bool isCloudMat(const Rt3MeshWorld& w, uint8_t m) {
+    if (!m) return false;
+    if (w.mats) {
+        const MaterialGPU* mats = (const MaterialGPU*)w.mats;
+        return (int)mats[m].optical.z == MK_CLOUD;
+    }
+    return m == MAT_CLOUD;
+}
+
 // Same rule as the CPU mesher: a face is visible against empty space, and
-// between two different dielectrics only once.
+// between two different dielectrics only once. Cloud blocks are volumetric
+// media and are skipped by the solid mesh; the shader traverses them.
 __device__ __forceinline__ bool visibleFace(const Rt3MeshWorld& w, uint8_t m, uint8_t n) {
+    if (isCloudMat(w, m)) return false;
+    if (isCloudMat(w, n)) n = MAT_EMPTY;
     if (!m || m == MAT_SUBDIV) return false;
     if (!n) return true;
     const bool dm = dielectric(w, m), dn = dielectric(w, n);

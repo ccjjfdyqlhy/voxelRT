@@ -20,7 +20,7 @@ ALLOWED_KEYS = (
     "friction", "drag", "restitution", "density",
 )
 
-KIND_VALUES = ("diffuse", "metal", "dielectric", "emissive")
+KIND_VALUES = ("diffuse", "metal", "dielectric", "emissive", "cloud")
 VEC_KEYS = ("color", "icon_color", "tint")
 FLOAT_KEYS = ("ior", "frost", "emission", "friction", "drag",
               "restitution", "density")

@@ -36,9 +36,10 @@ MAT_GRASS = 11
 MAT_SAND = 12
 MAT_SNOW = 13
 MAT_WATER = 14
+MAT_CLOUD = 229               # built-in pass-through cloud block
 MAT_COUNT = 15
-MAT_TEX_BASE = 16             # texture materials: 16..229
-MAT_TEX_MAX = 229
+MAT_TEX_BASE = 16             # texture materials: 16..228
+MAT_TEX_MAX = 228
 MAT_TREE_BASE = 230           # tree series (materials.cfg): 230..238
 MAT_WOOD = 230
 MAT_LEAVES = 231
@@ -77,6 +78,7 @@ MATERIAL_NAMES = {
     MAT_SAND: "Sand",
     MAT_SNOW: "Snow",
     MAT_WATER: "Water",
+    MAT_CLOUD: "Cloud",
     MAT_GRAVEL: "Gravel",
     MAT_CLAY: "Clay",
     MAT_MUD: "Mud",

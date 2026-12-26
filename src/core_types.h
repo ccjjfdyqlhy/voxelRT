@@ -89,6 +89,7 @@ enum MatId : uint8_t {
     MAT_SAND    = 12, // light diffuse terrain surface
     MAT_SNOW    = 13, // white diffuse terrain surface
     MAT_WATER   = 14, // translucent blue dielectric (natural water)
+    MAT_CLOUD   = 229, // pass-through volumetric cloud block
     MAT_COUNT   = 15,
     // ---- tree series (ids 230..238, see materials.cpp / materials.cfg):
     // one trunk material plus per-species foliage, so every biome's trees
@@ -113,8 +114,8 @@ enum MatId : uint8_t {
 // foliage) and 246..255 the natural series of the extensible material table
 // (materials.h / materials.cfg).
 static constexpr uint8_t MAT_TEX_BASE = 16;
-static constexpr uint8_t MAT_TEX_MAX  = 229; // last usable texture material id
-static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 214
+static constexpr uint8_t MAT_TEX_MAX  = 228; // last usable texture material id
+static constexpr int     MAX_TEX      = MAT_TEX_MAX - MAT_TEX_BASE + 1; // 213
 static constexpr uint8_t MAT_TREE_BASE = 230; // first tree-series material
 static constexpr uint8_t MAT_NAT_BASE = 246;  // first natural-series material
 
@@ -149,6 +150,7 @@ enum MatKind : uint8_t {
     MK_METAL      = 1, // perfect mirror with a per-bounce tint (mirror, gold)
     MK_DIELECTRIC = 2, // refractive, sun-transmitting (glass, acrylic, water)
     MK_EMISSIVE   = 3, // light source (light)
+    MK_CLOUD      = 4, // pass-through volumetric cloud block (cloud)
 };
 enum MatFlags : uint8_t {
     MF_SOLID   = 1 << 0, // blocks movement / has AABB collision

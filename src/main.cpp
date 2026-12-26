@@ -1709,10 +1709,13 @@ void doPlace() {
         changed = g_world.addSphereAbs(s.x, s.y, s.z, s.r, s.mat);
         if (changed) save_journal_sphere_add(s);
     } else { // block: one item, size from Shift+wheel (large / medium / small)
+        // Cloud blocks are volumetric cells: they are always placed as full
+        // large blocks so the cloud layer can merge adjacent cells cleanly.
+        const int placeSize = (item->mat == MAT_CLOUD) ? BSIZE_LARGE : g_blockSize;
         PlaceTarget t;
-        blockPlaceTarget(pk, g_blockSize, t);
-        if (canPlaceBlock(t, g_blockSize)) {
-            if (g_blockSize == BSIZE_LARGE) {
+        blockPlaceTarget(pk, placeSize, t);
+        if (canPlaceBlock(t, placeSize)) {
+            if (placeSize == BSIZE_LARGE) {
                 changed = g_world.setLargeLocal(t.tx, t.ty, t.tz, item->mat);
                 if (changed) {
                     const int64_t ax = g_world.originBlockX() + t.tx;
@@ -1729,7 +1732,7 @@ void doPlace() {
                         g_fluid.invalidateSources();
                     }
                 }
-            } else if (g_blockSize == BSIZE_MEDIUM) {
+            } else if (placeSize == BSIZE_MEDIUM) {
                 for (int dz = 0; dz < 4; ++dz)
                     for (int dy = 0; dy < 4; ++dy)
                         for (int dx = 0; dx < 4; ++dx)

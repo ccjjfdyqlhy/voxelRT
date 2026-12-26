@@ -167,6 +167,8 @@ struct WorldGPU {
     int farBandCount = 0;
     float farDistance = 0.f;  // the far radius, in blocks
     int reference = 0;
+    int cloudActive = 0; // 1 when the window contains MAT_CLOUD blocks
+    const uint8_t* cloudCells = nullptr; // optional window cell mirror for cloud lookup
     float            traceDist;  // primary/specular budget, extended for far LOD
     float            nearTraceDist; // diffuse secondary-ray budget
     // ---- per-voxel textures (RGBA8, one file per texture material)
@@ -226,6 +228,7 @@ void rt_wait();
 void rt_set_window(int x, int y, int z, int rx, int ry, int rz,
                    float lodStart, float shiftX = 0, float shiftY = 0, float shiftZ = 0);
 void rt_upload_meta(const ChunkMeta* meta, int count);
+void rt_upload_meta_slots(const ChunkMeta* meta, const int* slots, int n);
 void rt_upload_updates(const int* chunks, int n, const uint8_t* large,
                        const int32_t* subdiv, const ChunkMeta* meta,
                        const int* slots, int ns, const uint8_t* pool,
@@ -234,6 +237,13 @@ void rt_upload_updates(const int* chunks, int n, const uint8_t* large,
 // distance is informational (the LOD grids trace without a radius).
 void rt_upload_far(const FarBandUpload* bands, int count, float distance);
 void rt_set_far_origin(int index, float3 origin); // slides one band with the window
+// Whether the currently uploaded window contains pass-through cloud blocks
+// (MAT_CLOUD / MK_CLOUD); the ray tracer skips the cloud volume traversal
+// entirely when false.
+void rt_set_cloud_active(bool on);
+// Upload the window's cell mirror used for cloud-volume lookup (only needed
+// when cloudActive is true; passed as nullptr to release the buffer).
+void rt_upload_cloud_cells(const uint8_t* cells, int chunksX, int chunksY, int chunksZ);
 // Streaming readiness of the fine window for traceFar's LOD fallback (see
 // WorldGPU::cellReady). bits=nullptr clears it (every cell built, the fast
 // whole-window skip). span is window chunks per mask cell edge; mod is the

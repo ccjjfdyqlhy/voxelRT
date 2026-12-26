@@ -20,6 +20,7 @@ uint8_t g_liquidFlags[256]{};
 uint8_t g_plantFlags[256]{};
 uint8_t g_dielectricFlags[256]{};
 uint8_t g_emissiveFlags[256]{};
+uint8_t g_cloudFlags[256]{};
 void rebuildFlagTable() {
     for (int i = 0; i < 256; ++i) {
         g_solidFlags[i] = g_fallback.solid;
@@ -27,6 +28,7 @@ void rebuildFlagTable() {
         g_plantFlags[i] = g_fallback.plant;
         g_dielectricFlags[i] = g_fallback.kind == MK_DIELECTRIC;
         g_emissiveFlags[i] = g_fallback.kind == MK_EMISSIVE;
+        g_cloudFlags[i] = g_fallback.kind == MK_CLOUD;
     }
     for (const MaterialDef& d : g_mats) {
         g_solidFlags[d.id] = d.solid;
@@ -34,7 +36,15 @@ void rebuildFlagTable() {
         g_plantFlags[d.id] = d.plant;
         g_dielectricFlags[d.id] = d.kind == MK_DIELECTRIC;
         g_emissiveFlags[d.id] = d.kind == MK_EMISSIVE;
+        g_cloudFlags[d.id] = d.kind == MK_CLOUD;
     }
+    // empty is never a solid/optical material
+    g_solidFlags[MAT_EMPTY] = 0;
+    g_liquidFlags[MAT_EMPTY] = 0;
+    g_plantFlags[MAT_EMPTY] = 0;
+    g_dielectricFlags[MAT_EMPTY] = 0;
+    g_emissiveFlags[MAT_EMPTY] = 0;
+    g_cloudFlags[MAT_EMPTY] = 0;
 }
 
 MaterialDef base(const char* name, int id, int kind, float r, float g, float b) {
@@ -113,6 +123,18 @@ void buildDefaults(std::vector<MaterialDef>& v) {
         m.solid = 0;
         m.liquid = 1;
         m.natural = 1;
+        addDefault(v, m);
+    }
+
+    {
+        // Cloud: a pass-through volumetric block. It has no collision and no
+        // opaque surface: the ray tracer integrates it as a participating
+        // medium wherever cloud blocks exist.
+        MaterialDef m = base("Cloud", MAT_CLOUD, MK_CLOUD, 0.92f, 0.95f, 1.00f);
+        m.solid = 0;
+        m.icon[0] = 0.90f; m.icon[1] = 0.95f; m.icon[2] = 1.00f;
+        m.friction = 0.0f; m.drag = 0.0f; m.restitution = 0.0f;
+        m.density = 0.001f;
         addDefault(v, m);
     }
 
@@ -282,6 +304,7 @@ bool matIsNatural(uint8_t id)    { ensureBuilt(); return matById(id).natural; }
 bool matIsMetal(uint8_t id)      { ensureBuilt(); return matById(id).kind == MK_METAL; }
 bool matIsDielectric(uint8_t id) { ensureBuilt(); return g_dielectricFlags[id] != 0; }
 bool matIsEmissive(uint8_t id)   { ensureBuilt(); return g_emissiveFlags[id] != 0; }
+bool matIsCloud(uint8_t id)      { ensureBuilt(); return g_cloudFlags[id] != 0; }
 
 // ---- physics ----------------------------------------------------------------
 // Friction 0..1 (0 = ice slick, 1 = full grip) and linear air drag per
@@ -360,6 +383,7 @@ void applySection(const Section& s) {
             else if (!strcmp(v, "metal"))      d.kind = MK_METAL;
             else if (!strcmp(v, "dielectric")) d.kind = MK_DIELECTRIC;
             else if (!strcmp(v, "emissive"))   d.kind = MK_EMISSIVE;
+            else if (!strcmp(v, "cloud"))      d.kind = MK_CLOUD;
             else fprintf(stderr, "materials: [%s] unknown kind '%s'\n",
                          s.name.c_str(), v);
         } else if (k == "color") {
@@ -432,13 +456,14 @@ void writeDefaultFile(const char* path) {
 "# picks the stored voxel id and is part of the SAVE FORMAT:\n"
 "#   1..14    built-ins (never move - existing saves reference them)\n"
 "#   10       SUBDIV marker, not a material\n"
-"#   16..229  reserved for texture materials (textures/*.ppm)\n"
+"#   16..228  reserved for texture materials (textures/*.ppm)\n"
+"#   229      built-in Cloud block (pass-through volumetric cloud)\n"
 "#   230..239 the tree series (trunks + per-species foliage)\n"
 "#   246..255 the natural series shipped with the game\n"
 "# Any other free id works for user materials.\n"
 "#\n"
 "# Optical keys:\n"
-"#   kind       diffuse | metal | dielectric | emissive\n"
+"#   kind       diffuse | metal | dielectric | emissive | cloud\n"
 "#   color      R G B   surface albedo in 0..1\n"
 "#   icon_color R G B   flat colour for the UI icon + break debris\n"
 "#                      (defaults to color)\n"
@@ -465,7 +490,8 @@ void writeDefaultFile(const char* path) {
                 d.name, d.id,
                 d.kind == MK_METAL ? "metal" :
                 d.kind == MK_DIELECTRIC ? "dielectric" :
-                d.kind == MK_EMISSIVE ? "emissive" : "diffuse",
+                d.kind == MK_EMISSIVE ? "emissive" :
+                d.kind == MK_CLOUD ? "cloud" : "diffuse",
                 d.color[0], d.color[1], d.color[2]);
         if (d.icon[0] != d.color[0] || d.icon[1] != d.color[1] ||
             d.icon[2] != d.color[2])

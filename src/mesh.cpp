@@ -11,13 +11,19 @@ namespace {
 // defined below; smallAt needs it for the coarse proxy of pool-less cells
 uint8_t lodMaterial(const World& w, int x, int y, int z);
 
+// Cloud blocks are volumetric media, not opaque geometry: the mesh
+// backends must see through them. They are handled by the shader's cloud
+// layer traversal.
+inline uint8_t cleanMat(uint8_t m) {
+    return matIsCloud(m) ? (uint8_t)MAT_EMPTY : m;
+}
 // window-local large-cell material (MAT_EMPTY outside the window)
 inline uint8_t largeAt(const World& w, int x, int y, int z) {
     if ((unsigned)x >= (unsigned)(w.winChunksX * CHUNK) ||
         (unsigned)y >= (unsigned)(w.winChunksY * CHUNK) ||
         (unsigned)z >= (unsigned)(w.winChunksZ * CHUNK))
         return MAT_EMPTY;
-    return w.winLarge[w.windowCellIndex(x,y,z)];
+    return cleanMat(w.winLarge[w.windowCellIndex(x,y,z)]);
 }
 
 // window-local small-block material (slot from the window pool), or MAT_EMPTY
@@ -36,7 +42,7 @@ inline uint8_t smallAt(const World& w, int x, int y, int z) {
         return lodMaterial(w, lx, ly, lz);
     }
     int sx = x & 7, sy = y & 7, sz = z & 7;
-    return w.winPool[(size_t)slot * SUB_CELLS + (sz * SUB_SCALE + sy) * SUB_SCALE + sx];
+    return cleanMat(w.winPool[(size_t)slot * SUB_CELLS + (sz * SUB_SCALE + sy) * SUB_SCALE + sx]);
 }
 
 // face directions: index f -> (axis = f>>1, sign = (f&1) ? +1 : -1)
@@ -108,7 +114,7 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
     auto materialAt = [&](int x, int y, int z) -> uint8_t {
         const int lx=x-bx0,ly=y-by0,lz=z-bz0;
         if ((unsigned)lx<CHUNK && (unsigned)ly<CHUNK && (unsigned)lz<CHUNK)
-            return chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
+            return cleanMat(chunkCells[(lz*CHUNK+ly)*CHUNK+lx]);
         return largeAt(w,x,y,z);
     };
 
@@ -116,7 +122,7 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
     for (int ly = 0; ly < CHUNK; ++ly)
     for (int lx = 0; lx < CHUNK; ++lx) {
         const int x = bx0 + lx, y = by0 + ly, z = bz0 + lz; // window-local
-        const uint8_t m = chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
+        const uint8_t m = cleanMat(chunkCells[(lz*CHUNK+ly)*CHUNK+lx]);
         if (m == MAT_SUBDIV) {
             const int ci = w.windowCellIndex(x,y,z);
             const int slot = w.winSubdiv[ci];
@@ -176,6 +182,8 @@ static void meshBuildChunkDetailed(const World& w, int wci, ChunkMesh& out) {
 namespace {
 bool dielectric(uint8_t m){return matIsDielectric(m);}
 bool visibleFace(uint8_t m,uint8_t neighbor) {
+    if(matIsCloud(m)) return false;
+    if(matIsCloud(neighbor)) neighbor = MAT_EMPTY;
     if(!m||m==MAT_SUBDIV)return false;
     if(!neighbor)return true;
     const bool dm=dielectric(m), dn=dielectric(neighbor);
@@ -202,9 +210,9 @@ void emitRectangle(ChunkMesh& out,int axis,int sign,float plane,float u,float v,
 uint8_t lodMaterial(const World& w,int x,int y,int z) {
     if((unsigned)x>=(unsigned)(w.winChunksX*CHUNK)||(unsigned)y>=(unsigned)(w.winChunksY*CHUNK)||(unsigned)z>=(unsigned)(w.winChunksZ*CHUNK))return 0;
     int slot=w.windowChunkIndex(x>>3,y>>3,z>>3),level=w.chunkLODLevel(slot);
-    if(level==2)return w.winMeta[slot].lod4[(((z&7)>>2)*2+((y&7)>>2))*2+((x&7)>>2)];
-    if(level==1)return w.winMeta[slot].lod2[(((z&7)>>1)*4+((y&7)>>1))*4+((x&7)>>1)];
-    uint8_t m=w.winLarge[w.windowCellIndex(x,y,z)];return m==MAT_SUBDIV?0:m;
+    if(level==2)return cleanMat(w.winMeta[slot].lod4[(((z&7)>>2)*2+((y&7)>>2))*2+((x&7)>>2)]);
+    if(level==1)return cleanMat(w.winMeta[slot].lod2[(((z&7)>>1)*4+((y&7)>>1))*4+((x&7)>>1)]);
+    uint8_t m=w.winLarge[w.windowCellIndex(x,y,z)];return m==MAT_SUBDIV?0:cleanMat(m);
 }
 void meshSmallGrid(const World& w,ChunkMesh& out,int bx,int by,int bz,int lx,int ly,int lz,const uint8_t* sub) {
     for(int axis=0;axis<3;++axis)for(int sign:{-1,1})for(int slice=0;slice<8;++slice) {
@@ -325,7 +333,7 @@ void meshBuildChunk(const World& w,int slot,ChunkMesh& out) {
         if(level)return lodMaterial(w,x,y,z);
         const int lx=x-bx,ly=y-by,lz=z-bz;
         if((unsigned)lx<CHUNK&&(unsigned)ly<CHUNK&&(unsigned)lz<CHUNK)
-            return chunkCells[(lz*CHUNK+ly)*CHUNK+lx];
+            return cleanMat(chunkCells[(lz*CHUNK+ly)*CHUNK+lx]);
         return largeAt(w,x,y,z);
     };
     if(!level) {

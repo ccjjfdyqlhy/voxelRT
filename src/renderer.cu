@@ -621,6 +621,8 @@ struct DevCtx {
     VolEntityGPU* volEntities = nullptr;
     int       numVolEntities = 0;
     size_t    volCap = 0;
+    uint8_t*  cloudCells = nullptr;   // cell mirror for cloud-volume lookup
+    size_t    cloudCap = 0;
     // per-voxel texture table (RGBA8, one file per texture material)
     uchar4*   texData = nullptr;
     int*      texOffset = nullptr;   // MAX_TEX + 1 entries
@@ -651,6 +653,7 @@ uint64_t g_frameSerial=0,g_hostSerial=~uint64_t(0);
 uint64_t g_worldEpoch=0;
 float     g_traceDist = 256.f;     // GPU ray budget (blocks)
 int       g_poolSlots = DEFAULT_SUBDIV; // sub-grid pool slots (subdiv_pool_slots)
+bool      g_cloudActive = false;       // current window has MAT_CLOUD blocks
 
 // ------------------------------------------------------------- pass timing
 // One record per rendered frame, averaged over a short window. The profiler
@@ -837,6 +840,7 @@ void devFreeWorld(DevCtx& d) {
     cudaFree(d.chunkUpdates);cudaFree(d.poolUpdates);cudaFree(d.probeClearSlots);d.chunkUpdates=nullptr;d.poolUpdates=nullptr;d.probeClearSlots=nullptr;d.chunkUpdateCap=d.poolUpdateCap=d.probeClearCap=0;
     cudaFree(d.spheres);cudaFree(d.sphereBvh);cudaFree(d.meta);
     cudaFree(d.volEntities);d.volEntities=nullptr;d.numVolEntities=0;d.volCap=0;
+    cudaFree(d.cloudCells);d.cloudCells=nullptr;d.cloudCap=0;
     for(int i=0;i<3;++i){cudaFree(d.farCells[i]);d.farCells[i]=nullptr;d.farCap[i]=0;d.farBands[i]=FarBandGPU{};}
     d.sphereBvh=nullptr;d.sphereNodeCount=0;d.meta=nullptr;d.metaCap=0;d.farBandCount=0;
     cudaFree(d.texData); cudaFree(d.texOffset); cudaFree(d.texSize);
@@ -1199,6 +1203,15 @@ void rt_upload_meta(const ChunkMeta* meta,int count) {
         cudaMemcpy(d.meta,meta,(size_t)count*sizeof(ChunkMeta),cudaMemcpyHostToDevice);
     }
 }
+void rt_upload_meta_slots(const ChunkMeta* meta,const int* slots,int n) {
+    if(!meta||!slots||n<=0)return;
+    for(int i=0;i<g_ndev;++i){auto& d=g_devs[i];if(!d.meta)continue;cudaSetDevice(d.id);
+        for(int k=0;k<n;++k){int slot=slots[k];
+            if(slot<0||(size_t)slot>=d.metaCap)continue;
+            cudaMemcpy(d.meta+slot,meta+slot,sizeof(ChunkMeta),cudaMemcpyHostToDevice);
+        }
+    }
+}
 void rt_upload_updates(const int* chunks,int n,const uint8_t* large,const int32_t* sub,const ChunkMeta* meta,const int* slots,int ns,const uint8_t* pool,const uint8_t* mask) {
     if(!n&&!ns)return;
     auto checked=[](cudaError_t e){if(e!=cudaSuccess){fprintf(stderr,"update staging: %s\n",cudaGetErrorString(e));std::abort();}};
@@ -1401,20 +1414,49 @@ void rt_set_cell_ready(const uint64_t* bits,int dimX,int dimY,int dimZ,int span,
 }
 
 void rt_set_trace_dist(float d) { g_traceDist = d; }
+void rt_set_cloud_active(bool on) { g_cloudActive = on; }
+void rt_upload_cloud_cells(const uint8_t* cells, int chunksX, int chunksY, int chunksZ) {
+    const size_t need = cells ? (size_t)chunksX * chunksY * chunksZ * CHUNK_CELLS : 0;
+    for (int i = 0; i < g_ndev; ++i) {
+        DevCtx& d = g_devs[i];
+        cudaSetDevice(d.id);
+        if (!cells) {
+            if (d.cloudCells) cudaFree(d.cloudCells);
+            d.cloudCells = nullptr; d.cloudCap = 0;
+            continue;
+        }
+        if (need > d.cloudCap) {
+            if (d.cloudCells) cudaFree(d.cloudCells);
+            d.cloudCells = nullptr; d.cloudCap = 0;
+            if (cudaMalloc(&d.cloudCells, need) != cudaSuccess) {
+                cudaGetLastError();
+                continue;
+            }
+            d.cloudCap = need;
+        }
+        if (d.cloudCells) cudaMemcpy(d.cloudCells, cells, need, cudaMemcpyHostToDevice);
+    }
+}
 
 void rt_apply_low_spec(CamParams& cam) {
     cam.lowSpec       = 1;
+    // Lens effects (depth of field / motion blur) integrate over the lens or
+    // the shutter, so a single fixed sample cannot represent them. Keep the
+    // low-spec lighting/bounce budget, but take a few stochastic samples and
+    // denoise them instead.
+    const bool lensEffects =
+        (cam.aperture > 1e-5f && cam.focusDist > 1e-4f) || cam.shutter > 1e-5f;
     // complete as drawn: one sample, no history, nothing to converge
-    cam.deterministic = 1;
-    cam.spp           = 1;
+    cam.deterministic = lensEffects ? 0 : 1;
+    cam.spp           = lensEffects ? (cam.spp > 4 ? cam.spp : 4) : 1;
     cam.blend         = 1.f;
     cam.reproject     = 0;
     cam.resetHistory  = 1;
     cam.frame         = 1;
     cam.cloudCache    = 1;
     // a deterministic frame has no noise, so the denoiser has nothing to do
-    cam.denoise       = 0;
-    cam.denoiseRadius = 0;
+    cam.denoise       = lensEffects ? 1 : 0;
+    cam.denoiseRadius = lensEffects ? 2 : 0;
     // no traced bounce: the shader's hemisphere ambient replaces it
     cam.gi            = 0;
     cam.bounces       = 1;
@@ -1587,6 +1629,8 @@ WorldGPU deviceWorld(const DevCtx& d,const CamParams& cam) {
                    floorf(cam.pos.y/CHUNK)*CHUNK+CHUNK*.5f,
                    floorf(cam.pos.z/CHUNK)*CHUNK+CHUNK*.5f);
     w.lodStart=d.lodStart;w.reference=cam.reference;
+    w.cloudActive=g_cloudActive?1:0;
+    w.cloudCells=d.cloudCells;
     for(int i=0;i<3;++i) w.farBands[i]=d.farBands[i];
     w.farBandCount=d.farBandCount;w.farDistance=d.farDistance;
     // streaming readiness (RT3 overrides these with its own mask later)

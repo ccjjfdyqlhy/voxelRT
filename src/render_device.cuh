@@ -197,6 +197,31 @@ __device__ inline int cellIndex(int x, int y, int z, const WorldGPU& w) {
     return chunk * CHUNK_CELLS + (((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7));
 }
 
+// Cloud blocks are a pass-through participating medium, not surfaces. The
+// solid DDA skips them; the cloud volume traversal below integrates them by
+// ray distance and the material table supplies their tint.
+__device__ inline bool matIsCloudGPU(const WorldGPU& w, uint8_t m) {
+    if (!m || m == MAT_SUBDIV) return false;
+    if (w.mats) return (int)w.mats[m].optical.z == (int)MK_CLOUD;
+    return m == MAT_CLOUD;
+}
+
+// window-local cloud cell lookup (large block resolution, ring-packed grid)
+__device__ inline uint8_t cloudMatAtLocal(const WorldGPU& w, int x, int y, int z) {
+    const uint8_t* cells = w.cloudCells ? w.cloudCells : w.large;
+    if (!cells) return MAT_EMPTY;
+    const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
+    if ((unsigned)x >= (unsigned)dimX || (unsigned)y >= (unsigned)dimY ||
+        (unsigned)z >= (unsigned)dimZ) return MAT_EMPTY;
+    int wx = (x >> 3) + w.ringX; if (wx >= w.cX) wx -= w.cX;
+    int wy = (y >> 3) + w.ringY; if (wy >= w.cY) wy -= w.cY;
+    int wz = (z >> 3) + w.ringZ; if (wz >= w.cZ) wz -= w.cZ;
+    const int chunk = (wz * w.cY + wy) * w.cX + wx;
+    uint8_t m = cells[(size_t)chunk * CHUNK_CELLS +
+                      (((z & 7) * CHUNK + (y & 7)) * CHUNK + (x & 7))];
+    return matIsCloudGPU(w, m) ? m : (uint8_t)MAT_EMPTY;
+}
+
 // ------------------------------------------------------------- voxel DDA
 // Template on kMedium (see traceSubCell): the air version compiles to the
 // original loop with no medium handling at all.
@@ -271,6 +296,10 @@ __device__ bool traceVoxelsT(const WorldGPU& w, const Ray& ray, Hit& hit,float m
             else if(cachedLodLevel == 2) {step=2;m=meta->lod2[i2];}
             else m=w.large[idx];
         } else m=w.large[idx];
+        // Cloud blocks are transparent participating media: the solid walk
+        // passes straight through them and tracePath integrates the cloud
+        // volume separately by distance.
+        if (m != MAT_EMPTY && matIsCloudGPU(w, m)) m = MAT_EMPTY;
         // ---- medium handling (compiled out for rays travelling in air)
         // Cells holding the SAME material as the medium the ray is travelling
         // through are the internal faces of one continuous body (water next to
@@ -425,6 +454,7 @@ __device__ bool traceFarBand(const WorldGPU& w,const FarBandGPU& band,
         // the layout is z-major, then the row, then x: a z slice is
         // rows*size bytes
         if((unsigned)yy<(unsigned)band.rows) m=cells[((size_t)z*band.rows+yy)*gsize+x];
+        if (m && matIsCloudGPU(w, m)) m = MAT_EMPTY;
         float3 base=band.origin+f3(x*cell,y*cell,z*cell);
         // Streaming fill: a coarse cell inside the fine window whose fine
         // cell has not been built yet is RENDERED instead of skipped, so the
@@ -2389,9 +2419,9 @@ __device__ void revCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
                                  float tMax, uint32_t& seed, float density,
                                  float towers, int quality,
                                  float3& Lout, float& Tout) {
-    (void)tMax;
     Lout = f3(0.f, 0.f, 0.f);
     Tout = 1.f;
+    if (tMax <= 0.f) return;
     const AtmoParams& a = s.atmo;
     float SdotV = dot3(s.sunDir, rd);
     float phase = 0.f;
@@ -2437,7 +2467,7 @@ __device__ void revCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
             if (!enabled) continue;
             float3 L; float T = 1.f;
             if (quality >= 2) {
-                revMarchCloudSlab(layer, s, ro, rd, 2600.f, seed, densityEff,
+                revMarchCloudSlab(layer, s, ro, rd, tMax, seed, densityEff,
                                   sunScat, skyScat, hazeCol, phase, L, T, towers);
             } else {
                 // Planar quality: one thin sheet at the layer's mid altitude.
@@ -2446,7 +2476,7 @@ __device__ void revCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
                 float mid = base + tall * 0.5f;
                 if (fabsf(rd.y) >= 0.008f) {
                     float t = (mid - (ro.y + s.originY)) / rd.y;
-                    if (t > 0.f && t < 2600.f) {
+                    if (t > 0.f && t < tMax) {
                         float3 p = f3(ro.x + rd.x * t + s.originX, mid,
                                       ro.z + rd.z * t + s.originZ);
                         float dens = revLayerDensity(layer, p, s, densityEff, 0, towers);
@@ -2462,14 +2492,14 @@ __device__ void revCloudsSegment(const SkyParams& s, float3 ro, float3 rd,
         } else if (layer == 2) {
             if (!a.cloudL2Enabled) continue;
             float3 L; float T = 1.f;
-            revPlanarCloudLayer(2, s, ro, rd, 2600.f, densityEff,
+            revPlanarCloudLayer(2, s, ro, rd, tMax, densityEff,
                                 sunScat, skyScat, phase, L, T);
             Lout += Tout * L;
             Tout *= T;
         } else if (layer == 3) {
             if (!a.cloudL3Enabled) continue;
             float3 L; float T = 1.f;
-            revPlanarCloudLayer(3, s, ro, rd, 2600.f, densityEff,
+            revPlanarCloudLayer(3, s, ro, rd, tMax, densityEff,
                                 sunScat, skyScat, phase, L, T);
             Lout += Tout * L;
             Tout *= T;
@@ -2659,6 +2689,9 @@ __device__ inline MaterialGPU legacyMaterial(uint8_t m) {
         case MAT_WATER:
             d.albedo = make_float4(0.80f, 0.90f, 1.00f, 1.f);
             d.optical = make_float4(WATER_IOR, 0.f, (float)MK_DIELECTRIC, 1.f); break;
+        case MAT_CLOUD:
+            d.albedo = make_float4(0.92f, 0.95f, 1.00f, 1.f);
+            d.optical = make_float4(0.f, 0.f, (float)MK_CLOUD, 0.f); break;
         default: d.albedo = make_float4(0.92f, 0.91f, 0.89f, 1.f); break; // quartz
     }
     return d;
@@ -3474,6 +3507,213 @@ __device__ inline void integrateVolEntities(const WorldGPU& w, const SkyParams& 
     transmittance = T;
 }
 
+// ------------------------------------------------------- cloud voxel medium
+// Cloud blocks are pass-through voxels marking a rough cloud region. The
+// visible shape is NOT the cube: the binary voxel occupancy is trilinearly
+// filtered into a smooth support field (a single block already rounds off
+// past its faces and corners while keeping about the same volume), and a
+// multi-octave world-space noise field thresholds that support into a
+// billowing, non-linear cloud silhouette like the sky cloud deck. Adjacent
+// cloud blocks share the same continuous field, so a group of blocks merges
+// into one larger cloud.
+constexpr float CLOUD_EXTINCTION = 1.65f;
+
+__device__ inline float cloudOccupancyAtLocal(const WorldGPU& w, float3 p) {
+    // lattice values live at block centres (cell + 0.5)
+    const float3 g = p - f3(0.5f, 0.5f, 0.5f);
+    const int ix = (int)floorf(g.x), iy = (int)floorf(g.y), iz = (int)floorf(g.z);
+    const float tx = g.x - (float)ix, ty = g.y - (float)iy, tz = g.z - (float)iz;
+    const float c000 = cloudMatAtLocal(w, ix,     iy,     iz    ) ? 1.f : 0.f;
+    const float c100 = cloudMatAtLocal(w, ix + 1, iy,     iz    ) ? 1.f : 0.f;
+    const float c010 = cloudMatAtLocal(w, ix,     iy + 1, iz    ) ? 1.f : 0.f;
+    const float c110 = cloudMatAtLocal(w, ix + 1, iy + 1, iz    ) ? 1.f : 0.f;
+    const float c001 = cloudMatAtLocal(w, ix,     iy,     iz + 1) ? 1.f : 0.f;
+    const float c101 = cloudMatAtLocal(w, ix + 1, iy,     iz + 1) ? 1.f : 0.f;
+    const float c011 = cloudMatAtLocal(w, ix,     iy + 1, iz + 1) ? 1.f : 0.f;
+    const float c111 = cloudMatAtLocal(w, ix + 1, iy + 1, iz + 1) ? 1.f : 0.f;
+    const float x00 = lerpf(c000, c100, tx), x10 = lerpf(c010, c110, tx);
+    const float x01 = lerpf(c001, c101, tx), x11 = lerpf(c011, c111, tx);
+    return lerpf(lerpf(x00, x10, ty), lerpf(x01, x11, ty), tz);
+}
+
+// A cell needs marching if it OR one of its 26 neighbours holds a cloud block:
+// the trilinear support field reaches up to half a block past every face.
+__device__ inline bool cloudNearCell(const WorldGPU& w, int cx, int cy, int cz) {
+    if (cloudMatAtLocal(w, cx, cy, cz)) return true;
+    if (w.meta && w.cX > 0 && w.cY > 0 && w.cZ > 0) {
+        const bool border = ((cx & 7) == 0 || (cx & 7) == 7 ||
+                             (cy & 7) == 0 || (cy & 7) == 7 ||
+                             (cz & 7) == 0 || (cz & 7) == 7);
+        if (!border) {
+            int wx = (cx >> 3) + w.ringX; if (wx >= w.cX) wx -= w.cX;
+            int wy = (cy >> 3) + w.ringY; if (wy >= w.cY) wy -= w.cY;
+            int wz = (cz >> 3) + w.ringZ; if (wz >= w.cZ) wz -= w.cZ;
+            const int chunk = (wz * w.cY + wy) * w.cX + wx;
+            if (chunk >= 0 && chunk < w.cX * w.cY * w.cZ &&
+                !w.meta[chunk].reserved[0])
+                return false;
+        }
+    }
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+                if ((dx || dy || dz) && cloudMatAtLocal(w, cx + dx, cy + dy, cz + dz))
+                    return true;
+    return false;
+}
+
+__device__ inline float cloudDensityAtLocal(const WorldGPU& w, const SkyParams& sky,
+                                            float3 pLocal) {
+    if (!(w.cloudCells || w.large)) return 0.f;
+    const float occ = cloudOccupancyAtLocal(w, pLocal);
+    if (occ <= 1e-4f) return 0.f;
+    const float3 pAbs = pLocal + f3(sky.originX, sky.originY, sky.originZ);
+    const float wt = sky.windTime * 0.02f;
+    const float3 q = f3(pAbs.x - wt * 0.8f, pAbs.y, pAbs.z - wt * 0.5f);
+    // Low-frequency billows + block-scale lumps + fine erosion. The first
+    // two feed the threshold that carves the silhouette, the detail erodes
+    // the density near the cloud edge.
+    const float n1 = fbm3(q * 0.23f + f3(3.7f, 1.9f, 8.3f), 4);
+    const float n2 = fbm3(q * 0.72f + f3(11.3f, 4.7f, 8.9f), 3);
+    const float detail = vnoise3(q * 2.1f + f3(7.1f, 3.3f, 1.9f));
+    const float billow = clampf(n1 * 0.75f + n2 * 0.54f, 0.f, 1.f);
+    // Threshold centred on the 0.5 level: the average boundary stays around
+    // the voxel face (about equal volume), while the noise makes it bulge
+    // and recede organically instead of following the cube.
+    const float th = clampf(0.50f + (billow - 0.50f) * 0.55f +
+                            (detail - 0.50f) * 0.16f, 0.22f, 0.78f);
+    const float shape = smoothstepf(th - 0.08f, th + 0.16f, occ);
+    if (shape <= 1e-4f) return 0.f;
+    const float body = 0.78f + 0.26f * billow + 0.12f * (detail - 0.50f);
+    return shape * clampf(body, 0.f, 1.15f);
+}
+
+// Integrate the cloud blocks crossed by [ray.o, maxDist] front-to-back.
+// Only cloud voxels are marched; every segment is clipped to maxDist so
+// clouds behind the first solid surface never composite in front of it.
+__device__ inline bool integrateCloudVoxels(const WorldGPU& w, const SkyParams& sky,
+                                            const Ray& ray, float maxDist,
+                                            const RenderOpts& opts, uint32_t& seed,
+                                            float3& outL, float& outT) {
+    outL = f3(0.f, 0.f, 0.f);
+    outT = 1.f;
+    if (!w.cloudActive || !(w.cloudCells || w.large) || opts.cloudQuality < 1 || maxDist <= 1e-4f)
+        return false;
+    Ray lr{ray.o - w.windowOrigin, ray.d};
+    const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
+    float t0, t1;
+    if (!rayBox(lr, f3(0.f, 0.f, 0.f), f3((float)dimX, (float)dimY, (float)dimZ), t0, t1))
+        return false;
+    t0 = fmaxf(t0, 0.f);
+    t1 = fminf(t1, maxDist);
+    if (t1 <= t0 + 1e-4f) return false;
+    float3 p = lr.o + lr.d * (t0 + 1e-4f);
+    int cx = (int)clampf(floorf(p.x), 0.f, (float)dimX - 1);
+    int cy = (int)clampf(floorf(p.y), 0.f, (float)dimY - 1);
+    int cz = (int)clampf(floorf(p.z), 0.f, (float)dimZ - 1);
+    const int stepx = lr.d.x > 0 ? 1 : -1;
+    const int stepy = lr.d.y > 0 ? 1 : -1;
+    const int stepz = lr.d.z > 0 ? 1 : -1;
+    const float tdx = fabsf(1.f / lr.d.x), tdy = fabsf(1.f / lr.d.y), tdz = fabsf(1.f / lr.d.z);
+    float tmx = ((float)(cx + (stepx > 0 ? 1 : 0)) - lr.o.x) / lr.d.x;
+    float tmy = ((float)(cy + (stepy > 0 ? 1 : 0)) - lr.o.y) / lr.d.y;
+    float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - lr.o.z) / lr.d.z;
+    float t = t0;
+    const int substeps = opts.cloudQuality >= 2 ? 4 : 2;
+    const float jitter = opts.deterministic ? 0.5f : rnd(seed);
+    const float3 lightDir = (sky.sunDir.y > -0.02f) ? sky.sunDir : sky.moonDir;
+    const float3 lightCol = (sky.sunDir.y > -0.02f)
+        ? sky.sunCol * sky.sunI : sky.moonCol * sky.moonI;
+    const float3 ambient = sky.ambientSky * (0.72f + 0.35f * sky.daylight);
+    const float phase = eclipseCloudPhase(dot3(lr.d, lightDir), sky.atmo.cloudPhase, 0.55f) * 2.0f + 0.35f;
+    const float3 cloudAlbedo = matAlbedoFlat(w, (uint8_t)MAT_CLOUD);
+    float3 L = f3(0.f, 0.f, 0.f);
+    float T = 1.f;
+    for (int i = 0; i < dimX + dimY + dimZ + 3 && T > 0.025f; ++i) {
+        const float tExit = fminf(fminf(tmx, fminf(tmy, tmz)), t1);
+        if (tExit > t && cloudNearCell(w, cx, cy, cz)) {
+            const float seg = tExit - t;
+            const float dt = seg / (float)substeps;
+            for (int k = 0; k < substeps; ++k) {
+                const float ts = t + ((float)k + jitter) * dt;
+                const float3 pl = lr.o + lr.d * ts;
+                const float dens = cloudDensityAtLocal(w, sky, pl);
+                if (dens <= 1e-5f) continue;
+                // self-shadow: two optical-depth taps along the sun/moon ray
+                float od = 0.f, ls = 0.35f;
+                float3 lp = pl;
+                for (int s = 0; s < 2; ++s) {
+                    lp += lightDir * ls;
+                    od += cloudDensityAtLocal(w, sky, lp) * ls;
+                    ls *= 1.9f;
+                }
+                const float sunVis = expf(-od * CLOUD_EXTINCTION * 1.45f);
+                const float ms = expf(-od * CLOUD_EXTINCTION * 0.40f) * 0.35f;
+                const float3 lighting = cloudAlbedo *
+                    (lightCol * (phase * (sunVis + ms * 0.55f) * 1.35f) + ambient);
+                const float sigma = dens * CLOUD_EXTINCTION;
+                const float stepT = expf(-sigma * dt);
+                L += T * lighting * (1.f - stepT);
+                T *= stepT;
+                if (T <= 0.025f) break;
+            }
+        }
+        if (tExit >= t1) break;
+        if (tmx <= tmy && tmx <= tmz) { t = tmx; tmx += tdx; cx += stepx; }
+        else if (tmy <= tmz)          { t = tmy; tmy += tdy; cy += stepy; }
+        else                          { t = tmz; tmz += tdz; cz += stepz; }
+        if ((unsigned)cx >= (unsigned)dimX || (unsigned)cy >= (unsigned)dimY ||
+            (unsigned)cz >= (unsigned)dimZ) break;
+    }
+    outL = L; outT = T;
+    return true;
+}
+
+// Transmittance of the same cloud volume along a shadow ray. Surfaces under
+// (or inside) a cloud receive the cloud's shadow; the optical depth comes
+// from the exact density field used for the visible cloud.
+__device__ inline float cloudVoxelShadow(const WorldGPU& w, const SkyParams& sky,
+                                         float3 origin, float3 dir, float maxDist) {
+    if (!w.cloudActive || !(w.cloudCells || w.large) || maxDist <= 1e-4f) return 1.f;
+    Ray lr{origin - w.windowOrigin, dir};
+    const int dimX = w.cX * CHUNK, dimY = w.cY * CHUNK, dimZ = w.cZ * CHUNK;
+    float t0, t1;
+    if (!rayBox(lr, f3(0.f, 0.f, 0.f), f3((float)dimX, (float)dimY, (float)dimZ), t0, t1))
+        return 1.f;
+    t0 = fmaxf(t0, 0.f);
+    t1 = fminf(t1, maxDist);
+    if (t1 <= t0 + 1e-4f) return 1.f;
+    float3 p = lr.o + lr.d * (t0 + 1e-4f);
+    int cx = (int)clampf(floorf(p.x), 0.f, (float)dimX - 1);
+    int cy = (int)clampf(floorf(p.y), 0.f, (float)dimY - 1);
+    int cz = (int)clampf(floorf(p.z), 0.f, (float)dimZ - 1);
+    const int stepx = lr.d.x > 0 ? 1 : -1;
+    const int stepy = lr.d.y > 0 ? 1 : -1;
+    const int stepz = lr.d.z > 0 ? 1 : -1;
+    const float tdx = fabsf(1.f / lr.d.x), tdy = fabsf(1.f / lr.d.y), tdz = fabsf(1.f / lr.d.z);
+    float tmx = ((float)(cx + (stepx > 0 ? 1 : 0)) - lr.o.x) / lr.d.x;
+    float tmy = ((float)(cy + (stepy > 0 ? 1 : 0)) - lr.o.y) / lr.d.y;
+    float tmz = ((float)(cz + (stepz > 0 ? 1 : 0)) - lr.o.z) / lr.d.z;
+    float t = t0, tau = 0.f;
+    for (int i = 0; i < dimX + dimY + dimZ + 3; ++i) {
+        const float tExit = fminf(fminf(tmx, fminf(tmy, tmz)), t1);
+        if (tExit > t && cloudNearCell(w, cx, cy, cz)) {
+            const float dt = (tExit - t) * 0.5f;
+            tau += (cloudDensityAtLocal(w, sky, lr.o + lr.d * (t + 0.5f * dt)) +
+                    cloudDensityAtLocal(w, sky, lr.o + lr.d * (t + 1.5f * dt))) *
+                   CLOUD_EXTINCTION * dt;
+            if (tau > 5.f) return 0.f;
+        }
+        if (tExit >= t1) break;
+        if (tmx <= tmy && tmx <= tmz) { t = tmx; tmx += tdx; cx += stepx; }
+        else if (tmy <= tmz)          { t = tmy; tmy += tdy; cy += stepy; }
+        else                          { t = tmz; tmz += tdz; cz += stepz; }
+        if ((unsigned)cx >= (unsigned)dimX || (unsigned)cy >= (unsigned)dimY ||
+            (unsigned)cz >= (unsigned)dimZ) break;
+    }
+    return expf(-tau);
+}
+
 __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                             const SkyParams& sky, const RenderOpts& opts,
                             const WaterParams& wp,
@@ -3530,6 +3770,7 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
     uint8_t medium = opts.underwater ? (uint8_t)MAT_WATER : (uint8_t)MAT_EMPTY;
     const int maxB = opts.bounces > 0 ? opts.bounces : 1;
     int dielBounces = 0;
+    const bool cloudVoxelsOn = w.cloudActive != 0 && opts.cloudQuality >= 1;
     for (int b = 0; b <= maxB; ++b) {
         // on the last bounce, fall back to sky radiance so rays trapped by
         // total internal reflection don't return black
@@ -3554,6 +3795,21 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
         // Indirect diffuse bounces retain the user's (near) trace budget.
         float pathLimit=bouncedDiffuse?fminf(w.traceDist,w.nearTraceDist):w.traceDist;
         if (!traceScene(w, ray, hit,pathLimit,medium)) {
+            // Pass-through cloud blocks in front of the escaped sky. They
+            // are clipped by the trace budget and composited front-to-back;
+            // the sky/env behind them is then attenuated by their T.
+            if (cloudVoxelsOn && b <= 2) {
+                float3 cL; float cT;
+                integrateCloudVoxels(w, sky, ray, fmaxf(pathLimit, 1.f), opts,
+                                     seed, cL, cT);
+                L += T * cL;
+                T = T * cT;
+                if (fmaxf(T.x, fmaxf(T.y, T.z)) <= 0.001f) {
+                    if (first) { first = false; oAlbedo = f3(0,0,0); oNormal = f3(0,0,0); }
+                    flushProbe();
+                    break;
+                }
+            }
             // volumetric clouds only for the first rays (cost control)
             int cq = opts.deterministic
                          ? ((b == 0 && w.cloudMap) ? 2 : 0)
@@ -3586,12 +3842,28 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
             flushProbe();
             break;
         }
+        if (cloudVoxelsOn && b <= 2) {
+            float3 cL; float cT;
+            integrateCloudVoxels(w, sky, ray, hit.t, opts, seed, cL, cT);
+            L += T * cL;
+            T = T * cT;
+        }
         if (b == 0 && !preCloudDone && opts.cloudQuality >= 1 && !opts.underwater &&
             hit.t > 1.f) {
             preCloudDone = true;
             cloudSegment(sky, ray.o, ray.d, hit.t, seed, opts.cloudDensity,
                          opts.cloudTowers, preCloud,
                          preCloudT, opts.cloudQuality);
+        }
+        // The sky cloud deck is above local cloud blocks for a camera below
+        // it: apply the sky cloud segment after the local cloud (and before
+        // the surface) so the two layers composite in distance order.
+        if (b == 0 && preCloudDone && cloudVoxelsOn && !opts.underwater &&
+            (ray.o.y + sky.originY) < sky.atmo.cloudL0Height - 0.5f) {
+            L += T * preCloud;
+            T = T * preCloudT;
+            preCloud = f3(0.f, 0.f, 0.f);
+            preCloudT = 1.f;
         }
         uint8_t m = hit.mat;
         MaterialGPU legacyMat;
@@ -3781,6 +4053,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                 ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
                                      opts.cloudDensity, opts.cloudTowers)
                 : 1.f;
+            if (cloudVoxelsOn)
+                cSh *= cloudVoxelShadow(w, sky, hit.pos, sky.sunDir, pathLimit);
             if (!opts.shadows) {
                 // no shadow rays: unoccluded sun light everywhere
                 direct = albedo * sky.sunCol * (ndl * sky.sunI * cSh);
@@ -3856,6 +4130,8 @@ __device__ float3 tracePath(const WorldGPU& w, Ray ray, uint32_t& seed,
                     ? eclipseCloudShadow(sky, hit.pos + f3(sky.originX, sky.originY, sky.originZ),
                                          opts.cloudDensity, opts.cloudTowers)
                     : 1.f;
+                if (cloudVoxelsOn)
+                    mcSh *= cloudVoxelShadow(w, sky, hit.pos, sky.moonDir, pathLimit);
                 bool moonLit = true;
                 if (opts.shadows) {
                     // Moonlight goes through the same glass/water test as

@@ -33,6 +33,7 @@ const CatEntry CATALOG_BUILTIN[] = {
     { MAT_SAND,    SHAPE_BLOCK,  "Sand",        "SAND BLOCK" },
     { MAT_SNOW,    SHAPE_BLOCK,  "Snow",        "SNOW BLOCK" },
     { MAT_WATER,   SHAPE_BLOCK,  "Water",       "WATER BLOCK" },
+    { MAT_CLOUD,   SHAPE_BLOCK,  "Cloud",       "CLOUD BLOCK" },
     { MAT_QUARTZ,  SHAPE_SPHERE, "Quartz Ball", "QUARTZ SPHERE" },
     { MAT_MIRROR,  SHAPE_SPHERE, "Mirror Ball", "MIRROR SPHERE" },
     { MAT_GOLD,    SHAPE_SPHERE, "Gold Ball",   "GOLD SPHERE" },

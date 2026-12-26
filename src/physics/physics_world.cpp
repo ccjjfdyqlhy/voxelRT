@@ -107,7 +107,7 @@ constexpr float SUB_STEP = 0.06f;
 
 inline bool solidAt(World& w, int sx, int sy, int sz) {
     uint8_t m = w.voxelAtSmall(sx, sy, sz);
-    return m != MAT_EMPTY && !matIsLiquid(m);
+    return matIsSolid(m);
 }
 
 // Push one sphere out of the solid voxels it overlaps. Returns the strongest
