@@ -154,12 +154,16 @@ double elapsedMs(std::chrono::steady_clock::time_point start) {
 // ------------------------------------------------------------------ helpers
 std::string findPtx() {
     std::vector<std::string> dirs;
+    if (const char* env = std::getenv("VOXELRT_PTX_DIR")) {
+        if (*env) dirs.push_back(env);
+    }
     const std::string exeDir = platExecutableDir();
     if (!exeDir.empty() && exeDir != ".") {
         dirs.push_back(exeDir);          // build/ (next to exe)
         dirs.push_back(exeDir + "/..");  // project root
     }
     dirs.push_back(".");
+    dirs.push_back("build");             // embedded host run from the repo root
     for (const auto& d : dirs) {
         std::string f = d + "/rt_optix_kernels.ptx";
         FILE* fp = fopen(f.c_str(), "rb");

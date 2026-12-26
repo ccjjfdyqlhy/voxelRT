@@ -1588,7 +1588,7 @@ bool World::slotVisible(int slot) const {
     return true;
 }
 bool World::slotShouldStrongLoad(int slot) const {
-    if(!m_highSpeed||!m_viewFrustumValid)return true;
+    if(!visibleStreamingActive()||!m_viewFrustumValid)return true;
     // Always keep the chunk under the eye: the collision queries and the
     // first visible voxels live there, and it is loaded exactly once.
     int wx,wy,wz;windowChunkCoords(slot,wx,wy,wz);
@@ -1920,8 +1920,17 @@ void World::setViewFrustum(float3 forward, float tanHalfFovY, float aspect) {
             m_deferredPromotePending=true;
         }
     }
-    m_viewTanHalfFovY=std::max(0.01f,std::min(4.f,tanHalfFovY));
-    m_viewAspect=std::max(0.05f,std::min(16.f,aspect));
+    const float nfov=std::max(0.01f,std::min(4.f,tanHalfFovY));
+    const float nasp=std::max(0.05f,std::min(16.f,aspect));
+    if(m_viewFrustumValid && (fabsf(nfov-m_viewTanHalfFovY)>1e-4f ||
+                              fabsf(nasp-m_viewAspect)>1e-4f)) {
+        // A wider field of view can expose parked chunks even when the view
+        // direction did not change.
+        m_streamSorted=false;
+        m_deferredPromotePending=true;
+    }
+    m_viewTanHalfFovY=nfov;
+    m_viewAspect=nasp;
     m_viewFrustumValid=true;
 }
 void World::setViewVelocity(float3 velocity) {
@@ -1931,6 +1940,21 @@ void World::setViewVelocity(float3 velocity) {
         if(speed>STREAM_HIGH_SPEED_ENTER){m_highSpeed=true;probeCache.clear();}
     } else if(speed<STREAM_HIGH_SPEED_EXIT) {
         m_highSpeed=false;
+        // Under the visible-only policy the parked chunks stay parked until
+        // the frustum turns towards them; releasing them here would load the
+        // whole invisible window whenever the camera pauses.
+        if(!m_visibleOnly) releaseDeferredLoads();
+    }
+}
+void World::setVisibleOnlyLoading(bool on) {
+    if(m_visibleOnly==on)return;
+    m_visibleOnly=on;
+    if(on) {
+        // Turning the mode on while already inside a window: reclassify the
+        // remaining stream queue on the next sync.
+        m_streamSorted=false;
+        m_deferredPromotePending=true;
+    } else {
         releaseDeferredLoads();
     }
 }

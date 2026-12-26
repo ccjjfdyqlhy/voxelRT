@@ -246,6 +246,59 @@ if(WIN32)
     target_link_libraries(voxel_game PUBLIC psapi)
 endif()
 
+# ---------------------------------------------------------- embedding engine
+# The renderer half of the game as a reusable library, independent of the
+# window/UI/physics/config executable. Both the game-only tools above and the
+# embeddable engine below compile these once into voxel_render.
+set_target_properties(voxel_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+add_library(voxel_render STATIC
+    src/renderer.cu
+    src/rt_optix.cpp
+    src/rt3/rt3_backend.cu
+    src/rt3/rt3_mesh.cu)
+target_include_directories(voxel_render PUBLIC src ${OPTIX_INCLUDE_DIR})
+target_link_libraries(voxel_render PUBLIC voxel_core CUDA::cudart ${CMAKE_DL_LIBS})
+if(NVOPTIX_LIBRARY)
+    target_link_libraries(voxel_render PUBLIC ${NVOPTIX_LIBRARY})
+endif()
+add_dependencies(voxel_render voxelrt_optix_ptx)
+target_compile_options(voxel_render PRIVATE ${VOXELRT_CXX_O3} ${VOXELRT_CUDA_OPT})
+set_target_properties(voxel_render PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Stable C ABI + C++ wrapper + async frame stream for embedding in a host
+# demo window (C++/Python/...): headless, no game loop, visible-set streaming.
+add_library(voxel_engine SHARED
+    src/engine/voxel_engine.cpp)
+target_include_directories(voxel_engine PUBLIC src)
+target_link_libraries(voxel_engine PRIVATE voxel_render)
+target_compile_definitions(voxel_engine PRIVATE VOXEL_ENGINE_BUILD=1)
+target_compile_options(voxel_engine PRIVATE
+    ${VOXELRT_CXX_O3}
+    -fvisibility=hidden)
+set_target_properties(voxel_engine PROPERTIES
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME voxel_engine
+    VERSION 1.0.0
+    SOVERSION 1)
+
+add_executable(voxel_engine_smoke src/engine/test_voxel_engine.cpp)
+target_link_libraries(voxel_engine_smoke PRIVATE voxel_engine)
+target_compile_options(voxel_engine_smoke PRIVATE ${VOXELRT_CXX_O2})
+add_test(NAME voxel_engine_smoke COMMAND voxel_engine_smoke)
+set_tests_properties(voxel_engine_smoke PROPERTIES
+    TIMEOUT 180 SKIP_RETURN_CODE 77
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# Minimal embeddable-window example: X11/GL host window presenting the live
+# RGBA frame stream (Linux/GLX; the engine library itself is window-agnostic).
+if(NOT WIN32)
+    add_executable(voxel_engine_demo examples/engine_demo.cpp ${VOXELRT_WINDOW_BACKEND})
+    target_include_directories(voxel_engine_demo PRIVATE src)
+    target_link_libraries(voxel_engine_demo PRIVATE
+        voxel_engine X11 GL ${CMAKE_DL_LIBS})
+    target_compile_options(voxel_engine_demo PRIVATE ${VOXELRT_CXX_O2})
+endif()
+
 # The game executable. The window layer is behind the platform interface
 # (src/platform/window.h), so the same sources build on Linux and Windows.
 add_executable(voxelrt src/main.cpp ${VOXELRT_WINDOW_BACKEND})
