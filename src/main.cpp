@@ -2001,6 +2001,104 @@ double nowSeconds() {
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+// ------------------------------------------------------------ PNG writer
+// Small self-contained PNG encoder (8-bit RGB, filter 0, zlib stored blocks):
+// no libpng/zlib dependency is needed, so screenshots and headless captures
+// work on every platform the game builds for.
+static unsigned pngCrc32(const unsigned char* data, size_t n, unsigned crc = 0xffffffffu) {
+    static unsigned table[256];
+    static bool init = false;
+    if (!init) {
+        for (unsigned i = 0; i < 256; ++i) {
+            unsigned c = i;
+            for (int k = 0; k < 8; ++k)
+                c = (c & 1u) ? (0xedb88320u ^ (c >> 1)) : (c >> 1);
+            table[i] = c;
+        }
+        init = true;
+    }
+    for (size_t i = 0; i < n; ++i) crc = table[(crc ^ data[i]) & 0xffu] ^ (crc >> 8);
+    return crc;
+}
+static unsigned pngAdler32(const unsigned char* data, size_t n) {
+    unsigned a = 1, b = 0;
+    for (size_t i = 0; i < n; ++i) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
+}
+static void pngWriteBE32(FILE* f, unsigned v) {
+    unsigned char b[4] = {(unsigned char)(v >> 24), (unsigned char)(v >> 16),
+                          (unsigned char)(v >> 8), (unsigned char)v};
+    fwrite(b, 1, 4, f);
+}
+static void pngWriteChunk(FILE* f, const char type[4], const unsigned char* data, size_t n) {
+    pngWriteBE32(f, (unsigned)n);
+    fwrite(type, 1, 4, f);
+    if (n) fwrite(data, 1, n, f);
+    unsigned crc = pngCrc32((const unsigned char*)type, 4);
+    if (n) crc = pngCrc32(data, n, crc);
+    pngWriteBE32(f, crc ^ 0xffffffffu);
+}
+// rgbBottomUp is row 0 = screen bottom (what glReadPixels returns).
+static bool writePngRGB(const char* path, int w, int h,
+                        const unsigned char* rgbBottomUp) {
+    if (w <= 0 || h <= 0 || !rgbBottomUp) return false;
+    FILE* f = fopen(path, "wb");
+    if (!f) return false;
+    static const unsigned char sig[8] = {137,80,78,71,13,10,26,10};
+    fwrite(sig, 1, 8, f);
+    unsigned char ihdr[13] = {
+        (unsigned char)(w >> 24), (unsigned char)(w >> 16), (unsigned char)(w >> 8), (unsigned char)w,
+        (unsigned char)(h >> 24), (unsigned char)(h >> 16), (unsigned char)(h >> 8), (unsigned char)h,
+        8, 2, 0, 0, 0};
+    pngWriteChunk(f, "IHDR", ihdr, 13);
+    const size_t rowBytes = (size_t)w * 3;
+    const size_t rawBytes = (rowBytes + 1) * (size_t)h;
+    std::vector<unsigned char> raw(rawBytes);
+    for (int y = 0; y < h; ++y) {
+        unsigned char* dst = &raw[(size_t)y * (rowBytes + 1)];
+        dst[0] = 0; // filter None
+        memcpy(dst + 1, rgbBottomUp + (size_t)(h - 1 - y) * rowBytes, rowBytes);
+    }
+    // zlib stream with stored deflate blocks (max 65535 bytes each)
+    std::vector<unsigned char> z;
+    z.reserve(rawBytes + rawBytes / 65535 * 5 + 16);
+    z.push_back(0x78); z.push_back(0x01);
+    size_t off = 0;
+    while (off < rawBytes) {
+        size_t n = rawBytes - off;
+        if (n > 65535) n = 65535;
+        bool last = (off + n >= rawBytes);
+        z.push_back(last ? 1 : 0);
+        z.push_back((unsigned char)(n & 0xff));
+        z.push_back((unsigned char)((n >> 8) & 0xff));
+        z.push_back((unsigned char)((~n) & 0xff));
+        z.push_back((unsigned char)(((~n) >> 8) & 0xff));
+        z.insert(z.end(), raw.begin() + off, raw.begin() + off + n);
+        off += n;
+    }
+    unsigned adler = pngAdler32(raw.data(), raw.size());
+    z.push_back((unsigned char)(adler >> 24));
+    z.push_back((unsigned char)(adler >> 16));
+    z.push_back((unsigned char)(adler >> 8));
+    z.push_back((unsigned char)adler);
+    pngWriteChunk(f, "IDAT", z.data(), z.size());
+    pngWriteChunk(f, "IEND", nullptr, 0);
+    fclose(f);
+    return true;
+}
+static bool hasPpmExt(const char* path) {
+    size_t n = strlen(path);
+    if (n < 4) return false;
+    const char* e = path + n - 4;
+    return e[0] == '.' &&
+           (e[1] == 'p' || e[1] == 'P') &&
+           (e[2] == 'p' || e[2] == 'P') &&
+           (e[3] == 'm' || e[3] == 'M');
+}
+
 // Save the current frame to screenshots/ (F2 and the `screenshot` command).
 void takeScreenshot() {
     std::vector<unsigned char> pixels((size_t)g_winW * g_winH * 3);
@@ -2014,14 +2112,10 @@ void takeScreenshot() {
     struct tm tmNow{};
     platLocalTime(now, tmNow);
     char path[128];
-    snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.ppm",
+    snprintf(path, sizeof(path), "screenshots/screenshot_%04d%02d%02d_%02d%02d%02d.png",
              tmNow.tm_year + 1900, tmNow.tm_mon + 1, tmNow.tm_mday,
              tmNow.tm_hour, tmNow.tm_min, tmNow.tm_sec);
-    if (FILE* f = fopen(path, "wb")) {
-        fprintf(f, "P6\n%d %d\n255\n", g_winW, g_winH);
-        for (int y = g_winH - 1; y >= 0; --y)
-            fwrite(pixels.data() + (size_t)y * g_winW * 3, 1, g_winW * 3, f);
-        fclose(f);
+    if (writePngRGB(path, g_winW, g_winH, pixels.data())) {
         fprintf(stderr, "screenshot saved: %s\n", path);
         consoleLogf(3, "screenshot saved: %s", path);
     } else {
@@ -2423,10 +2517,18 @@ void captureSmokeFrame() {
     const char* path=std::getenv("VOXELRT_SMOKE_OUTPUT");if(!path)return;
     std::vector<unsigned char> pixels((size_t)g_winW*g_winH*3);
     glPixelStorei(GL_PACK_ALIGNMENT,1);glReadPixels(0,0,g_winW,g_winH,GL_RGB,GL_UNSIGNED_BYTE,pixels.data());
-    FILE* file=fopen(path,"wb");if(!file){perror(path);return;}
-    fprintf(file,"P6\n%d %d\n255\n",g_winW,g_winH);
-    for(int y=g_winH-1;y>=0;--y)fwrite(pixels.data()+(size_t)y*g_winW*3,1,g_winW*3,file);
-    fclose(file);fprintf(stderr,"smoke: GL capture %s\n",path);
+    // Screenshots are always PNG now; a legacy .ppm path is converted
+    // automatically to the matching .png filename.
+    std::string outPath = path;
+    if (hasPpmExt(path)) {
+        outPath.resize(outPath.size() - 4);
+        outPath += ".png";
+    }
+    if (!writePngRGB(outPath.c_str(), g_winW, g_winH, pixels.data())) {
+        perror(outPath.c_str());
+        return;
+    }
+    fprintf(stderr, "smoke: GL capture (PNG) %s\n", outPath.c_str());
 }
 
 void blitFrame(const unsigned char* pixels) {
