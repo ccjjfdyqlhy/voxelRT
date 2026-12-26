@@ -1,6 +1,7 @@
 #include "world.h"
 #include "savegame.h"
 #include "terrain.h"
+#include "terrain_pool.h"
 #include "materials.h"        // matIsEmissive: cached-light ownership
 #include "rt3/rt3_backend.h"
 #include <cmath>
@@ -8,6 +9,7 @@
 #include <cstdio>
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 // ------------------------------------------------------------------ helpers
 namespace {
@@ -135,7 +137,50 @@ bool Chunk::setSubdivCell(int lx, int ly, int lz, const uint8_t* data) {
 // ------------------------------------------------------------------ world
 // Terrain generation now lives in terrain.cpp (realistic terrain system).
 
+World::~World() {
+    cancelPendingGeneration();
+}
+
+void World::cancelPendingGeneration() {
+    for (auto& pg : m_pendingGen) {
+        if (pg.job) pg.job->cancel.store(true, std::memory_order_relaxed);
+    }
+    m_pendingGen.clear();
+    std::fill(m_slotGenPending.begin(), m_slotGenPending.end(), 0);
+    ++m_genEpoch;
+}
+
+void World::cancelPendingForSlot(int slot) {
+    if (slot < 0 || slot >= (int)m_slotGenPending.size() || !m_slotGenPending[slot])
+        return;
+    for (size_t i = 0; i < m_pendingGen.size();) {
+        if (m_pendingGen[i].slot == slot) {
+            if (m_pendingGen[i].job)
+                m_pendingGen[i].job->cancel.store(true, std::memory_order_relaxed);
+            m_pendingGen[i] = std::move(m_pendingGen.back());
+            m_pendingGen.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    m_slotGenPending[slot] = 0;
+}
+
+void World::cacheGeneratedChunk(int64_t cx, int64_t cy, int64_t cz,
+                                std::unique_ptr<Chunk>&& ch) {
+    if (!ch || findChunk(cx, cy, cz)) return;
+    ch->procedural = true;
+    Chunk* p = ch.get();
+    m_cache.emplace(I64Key{cx, cy, cz}, std::move(ch));
+    if (!p->isEmpty()) {
+        touchedSets.insert(I64Key{floorDiv(cx, SET_CHUNKS),
+                                  floorDiv(cy, SET_CHUNKS),
+                                  floorDiv(cz, SET_CHUNKS)});
+    }
+}
+
 void World::init() {
+    cancelPendingGeneration();
     if (m_farFuture.valid()) m_farFuture.wait();
     m_farFuture = {}; m_far = {}; m_farDirty = true; m_farRefreshOnSlide = false;
     m_sceneDirectory=save_scene_directory();m_viewPosition=f3(winChunksX*CHUNK*.5f,winChunksY*CHUNK*.5f,winChunksZ*CHUNK*.5f);m_viewChanged=false;m_viewSpecified=false;
@@ -150,8 +195,11 @@ void World::init() {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_windowCloudChunks = 0;
+    m_cloudMirrorDirty = true;
     m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
     m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
+    m_slotGenPending.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     m_streamQueue.clear(); m_deferredQueue.clear();
     m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
@@ -215,8 +263,9 @@ void World::init() {
     m_prefetchDone.store(0,std::memory_order_relaxed);
     m_slotNeedsLoad.assign(winMeta.size(),0);
     m_slotDeferred.assign(winMeta.size(),0);
+    m_slotGenPending.assign(winMeta.size(),0);
     m_deferredQueue.clear();
-    m_highSpeed=false;m_catchUp=false;m_viewFrustumValid=false;m_deferredPromotePending=false;
+    m_highSpeed=false;m_visibleOnly=false;m_catchUp=false;m_viewFrustumValid=false;m_deferredPromotePending=false;
     m_cellReadyDirty=true;
     m_viewVelocity=f3(0,0,0);m_viewEye=m_viewPosition;
     m_viewForward=f3(0,0,-1);m_viewRight=f3(1,0,0);m_viewUp=f3(0,1,0);
@@ -228,6 +277,7 @@ void World::init() {
 // a menu backdrop that is not on screen must not hold a second copy of
 // them next to the game world's.
 void World::unload() {
+    cancelPendingGeneration();
     if (m_farFuture.valid()) m_farFuture.wait();
     m_farFuture = {};
     m_far = FarLODData{};
@@ -270,24 +320,65 @@ void World::unload() {
     m_poolLodStart=-1;m_poolLodEnabled=false;
     m_prefetchTotal.store(0,std::memory_order_relaxed);
     m_prefetchDone.store(0,std::memory_order_relaxed);
-    m_slotNeedsLoad.clear();m_slotDeferred.clear();m_probeInvalid.clear();m_deferredQueue.clear();
-    m_highSpeed=false;m_catchUp=false;m_viewFrustumValid=false;
+    m_slotNeedsLoad.clear();m_slotDeferred.clear();m_slotGenPending.clear();m_probeInvalid.clear();m_deferredQueue.clear();
+    m_windowCloudChunks = 0;
+    m_cloudMirrorDirty = true;
+    m_highSpeed=false;m_visibleOnly=false;m_catchUp=false;m_viewFrustumValid=false;
     m_viewVelocity=f3(0,0,0);m_viewForward=f3(0,0,-1);
     m_viewRight=f3(1,0,0);m_viewUp=f3(0,1,0);
+}
+
+static bool clampWindowDimsBudget(int& cx, int& cy, int& cz,
+                                  int* oxOut = nullptr, int* oyOut = nullptr,
+                                  int* ozOut = nullptr,
+                                  uint64_t* productOut = nullptr) {
+    const uint64_t product = (uint64_t)cx * (uint64_t)cy * (uint64_t)cz;
+    if (product <= MAX_WINDOW_CHUNKS) return false;
+    if (oxOut) *oxOut = cx;
+    if (oyOut) *oyOut = cy;
+    if (ozOut) *ozOut = cz;
+    if (productOut) *productOut = product;
+    // Scale all axes by the cube root of the budget, then trim the largest
+    // axis until the rounded product fits. Keeping the aspect ratio lets a
+    // wide scene window stay wide while bounding total memory.
+    double scale = cbrt((double)MAX_WINDOW_CHUNKS / (double)product);
+    cx = std::max(1, (int)floor((double)cx * scale));
+    cy = std::max(1, (int)floor((double)cy * scale));
+    cz = std::max(1, (int)floor((double)cz * scale));
+    auto prod = [&]() -> uint64_t {
+        return (uint64_t)cx * (uint64_t)cy * (uint64_t)cz;
+    };
+    while (prod() > MAX_WINDOW_CHUNKS) {
+        if (cx >= cy && cx >= cz && cx > 1) --cx;
+        else if (cy >= cx && cy >= cz && cy > 1) --cy;
+        else if (cz > 1) --cz;
+        else break;
+    }
+    return true;
 }
 
 void World::setWindowChunks(int c) {
     if (c < 8) c = 8;
     if (c > MAX_CHUNKS_XZ) c = MAX_CHUNKS_XZ;
+    const int requested = c;
+    while (c > 1 && (uint64_t)c * (uint64_t)c * (uint64_t)c > MAX_WINDOW_CHUNKS) --c;
+    if (c < 8) c = 8;
     if (c == winChunksX && c == winChunksY && c == winChunksZ) return;
+    if (requested != c)
+        fprintf(stderr, "world: %d-chunk cubic window exceeds budget %llu chunks; clamped to %d\n",
+                requested, (unsigned long long)MAX_WINDOW_CHUNKS, c);
+    cancelPendingGeneration();
     if(!m_viewSpecified)m_viewPosition=f3(c*CHUNK*.5f,c*CHUNK*.5f,c*CHUNK*.5f);
     winChunksX = winChunksY = winChunksZ = c; // cubic: Y follows X/Z
     size_t cells = (size_t)c * c * c * CHUNK_CELLS;
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_windowCloudChunks = 0;
+    m_cloudMirrorDirty = true;
     m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
     m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
+    m_slotGenPending.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     m_streamQueue.clear(); m_deferredQueue.clear();
     m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
@@ -337,7 +428,18 @@ void World::setWindowChunks3(int cx, int cy, int cz) {
     if (cx > MAX_CHUNKS_XZ) cx = MAX_CHUNKS_XZ;
     if (cy > MAX_CHUNKS_XZ) cy = MAX_CHUNKS_XZ;
     if (cz > MAX_CHUNKS_XZ) cz = MAX_CHUNKS_XZ;
+    int ox = 0, oy = 0, oz = 0;
+    uint64_t originalChunks = 0;
+    const bool clamped = clampWindowDimsBudget(cx, cy, cz, &ox, &oy, &oz, &originalChunks);
     if (cx == winChunksX && cy == winChunksY && cz == winChunksZ) return;
+    if (clamped)
+        fprintf(stderr, "world: window %dx%dx%d (%llu chunks) exceeds budget %llu; "
+                        "clamped to %dx%dx%d (%llu chunks)\n",
+                ox, oy, oz, (unsigned long long)originalChunks,
+                (unsigned long long)MAX_WINDOW_CHUNKS,
+                cx, cy, cz,
+                (unsigned long long)((uint64_t)cx * cy * cz));
+    cancelPendingGeneration();
     if (!m_viewSpecified)
         m_viewPosition = f3(cx * CHUNK * .5f, cy * CHUNK * .5f, cz * CHUNK * .5f);
     winChunksX = cx; winChunksY = cy; winChunksZ = cz;
@@ -345,8 +447,11 @@ void World::setWindowChunks3(int cx, int cy, int cz) {
     winMeta.assign(cells / CHUNK_CELLS, ChunkMeta{});
     m_slotPool.assign(cells / CHUNK_CELLS, 1);
     m_slotHasSub.assign(cells / CHUNK_CELLS, 0);
+    m_windowCloudChunks = 0;
+    m_cloudMirrorDirty = true;
     m_slotNeedsLoad.assign(cells / CHUNK_CELLS, 0);
     m_slotDeferred.assign(cells / CHUNK_CELLS, 0);
+    m_slotGenPending.assign(cells / CHUNK_CELLS, 0);
     m_probeInvalid.assign(cells / CHUNK_CELLS, 0);
     m_streamQueue.clear(); m_deferredQueue.clear();
     m_streamSorted=false; m_highSpeed=false; m_catchUp=false; m_cellReadyDirty=true;
@@ -442,6 +547,7 @@ Chunk* World::ensureChunk(int64_t cx, int64_t cy, int64_t cz) {
     }
     auto ch = std::make_unique<Chunk>();
     if (m_terrainEnabled) {
+        ch->procedural = true;
         // Entirely empty vertical bands are free: do not spend a generator
         // call on them and do not mark them as explored (saving empty air
         // chunks is what inflated both loads and save files).
@@ -1052,7 +1158,18 @@ void World::refreshLODPools() {
     m_poolLodStart=m_lodStart;m_poolLodEnabled=m_lodEnabled;
 }
 bool World::chunkIsKnownEmpty(int64_t cx,int64_t cy,int64_t cz) {
-    if(Chunk* c=findChunk(cx,cy,cz)) return c->isEmpty();
+    if(Chunk* c=findChunk(cx,cy,cz)) {
+        if(!c->isEmpty()) return false;
+        // A procedurally generated chunk that turned out completely empty
+        // must not stay in the cache: wide windows can touch hundreds of
+        // thousands of them. Saved empty snapshots (snapshot or dirty) are
+        // real world state and stay cached.
+        if(c->procedural && !c->dirty && !c->snapshot) {
+            if(m_lastChunk==c) m_lastChunk=nullptr;
+            m_cache.erase(I64Key{cx,cy,cz});
+        }
+        return true;
+    }
     const int64_t sx=floorDiv(cx,SET_CHUNKS),sy=floorDiv(cy,SET_CHUNKS),
                   sz=floorDiv(cz,SET_CHUNKS);
     I64Key set{sx,sy,sz};
@@ -1148,6 +1265,48 @@ void World::rebuildWindowChunk(int slot) {
         if(slot>=0&&slot<(int)m_probeInvalid.size())m_probeInvalid[slot]=0;
     }
 }
+void World::parallelEnsureWindowChunks() {
+    const int totalChunks = winChunksX * winChunksY * winChunksZ;
+    constexpr size_t kGenBatch = 2048;
+    auto& pool = TerrainPool::instance();
+    std::vector<std::shared_ptr<GenChunkJob>> batch;
+    batch.reserve(kGenBatch);
+    double generateMs = 0.0;
+    size_t generated = 0;
+    auto flushBatch = [&]() {
+        if (batch.empty()) return;
+        auto start = std::chrono::steady_clock::now();
+        pool.submitBatch(batch);
+        pool.waitJobs(batch);
+        generateMs += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        generated += batch.size();
+        for (auto& job : batch) {
+            if (job->cancel.load(std::memory_order_relaxed)) continue;
+            if (job->epoch != m_genEpoch) continue;
+            cacheGeneratedChunk(job->cx, job->cy, job->cz, std::move(job->chunk));
+        }
+        batch.clear();
+    };
+    for (int i = 0; i < totalChunks; ++i) {
+        int wx, wy, wz;
+        windowChunkCoords(i, wx, wy, wz);
+        const int64_t ax = winCX + wx, ay = winCY + wy, az = winCZ + wz;
+        if (findChunk(ax, ay, az)) continue;
+        if (chunkIsKnownEmpty(ax, ay, az)) continue;
+        auto job = std::make_shared<GenChunkJob>();
+        job->cx = ax; job->cy = ay; job->cz = az;
+        job->slot = i; job->epoch = m_genEpoch;
+        batch.push_back(std::move(job));
+        if (batch.size() >= kGenBatch) flushBatch();
+    }
+    flushBatch();
+    if (g_prepareBreakdown.enabled && generated > 0) {
+        g_prepareBreakdown.generated += generated;
+        g_prepareBreakdown.generateMs += generateMs;
+    }
+}
+
 void World::rebuildWindow() {
     m_preparedChunks.store(0,std::memory_order_relaxed);
     const int64_t dx=winCX-m_packedCX,dy=winCY-m_packedCY,dz=winCZ-m_packedCZ;
@@ -1158,7 +1317,7 @@ void World::rebuildWindow() {
         m_viewPosition=m_viewPosition-f3((float)(dx*CHUNK),(float)(dy*CHUNK),(float)(dz*CHUNK));
     const bool slide=m_packed && (dx||dy||dz) && std::abs(dx)<winChunksX && std::abs(dy)<winChunksY && std::abs(dz)<winChunksZ;
     if(slide) {
-        if(m_highSpeed&&!m_deferredQueue.empty())compactDeferredQueue();
+        if(visibleStreamingActive()&&!m_deferredQueue.empty())compactDeferredQueue();
         if(m_farRefreshOnSlide)m_farDirty=true; // deferred near edits just left
         auto mod=[](int64_t v,int n){return (int)((v%n+n)%n);};
         ringX=mod(ringX+dx,winChunksX);ringY=mod(ringY+dy,winChunksY);ringZ=mod(ringZ+dz,winChunksZ);
@@ -1167,7 +1326,7 @@ void World::rebuildWindow() {
         // chunks' probes into the persistence cache. During a fast slide
         // that full-window D2H is a huge stall; the chunks being left are
         // unlikely to be revisited soon, so drop the cache entries instead.
-        const bool persistProbes=!m_highSpeed;
+        const bool persistProbes=!visibleStreamingActive();
         if(persistProbes && m_probesUploaded && m_probesEnabled){
             rt_read_probes(winProbes.data(),(int)(winProbes.size()/PROBES_PER_CHUNK));
             m_probeInvalid.assign(m_probeInvalid.size(),0);
@@ -1218,7 +1377,7 @@ void World::rebuildWindow() {
                     if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
                         m_slotNeedsLoad[slot]=0;m_slotDeferred[slot]=0;
                     }
-                } else if(m_highSpeed&&m_viewFrustumValid&&!slotShouldStrongLoad(slot)) {
+                } else if(visibleStreamingActive()&&m_viewFrustumValid&&!slotShouldStrongLoad(slot)) {
                     // Park non-visible chunks immediately instead of sorting
                     // a multi-thousand-slot queue every slide. They are
                     // released as soon as the camera slows down or turns.
@@ -1234,6 +1393,7 @@ void World::rebuildWindow() {
             if((x&31)==31)m_preparedChunks.store((z*H+y)*W+x+1,std::memory_order_relaxed);
         }
     } else {
+        cancelPendingGeneration();
         ringX=ringY=ringZ=0; winPoolNum=0;winPoolFree.clear();
         std::fill(winSubdiv.begin(),winSubdiv.end(),-1);
         m_slotHasSub.assign(m_slotHasSub.size(),0);
@@ -1242,6 +1402,10 @@ void World::rebuildWindow() {
         m_deferredQueue.clear();
         m_slotNeedsLoad.assign(winMeta.size(),0);
         m_slotDeferred.assign(winMeta.size(),0);
+        m_slotGenPending.assign(winMeta.size(),0);
+        std::fill(winMeta.begin(), winMeta.end(), ChunkMeta{});
+        m_windowCloudChunks = 0;
+    m_cloudMirrorDirty = true;
         m_highSpeed=false;m_catchUp=false;m_cellReadyDirty=true;
         if(m_probesEnabled&&m_probesUploaded){
             // full reassignment: make the host mirror authoritative again
@@ -1251,9 +1415,50 @@ void World::rebuildWindow() {
             m_pendingProbeSlots.clear();m_pendingProbeClear.clear();
             m_probesUploaded=false;
         }
-        for(int i=0;i<winChunksX*winChunksY*winChunksZ;++i) {
-            rebuildWindowChunk(i);m_pendingMesh.push_back(i);
-            if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
+        const int totalChunks=winChunksX*winChunksY*winChunksZ;
+        const bool streamFull=(m_visibleOnly&&m_viewFrustumValid)||m_streamFullBuild;
+        if(streamFull) {
+            // Streaming full rebuild: clear the whole mirror at once, then
+            // queue the chunks to be filled over the next frames. In the
+            // embedding (visible-only) mode only the chunks the camera can
+            // see are queued; for a game teleport / window-size change all
+            // chunks are queued and the per-frame stream budget handles the
+            // filtering and generation (so a huge window never freezes the
+            // main thread in one synchronous rebuild).
+            for(int i=0;i<totalChunks;++i) clearWindowSlot(i);
+            if(m_visibleOnly&&m_viewFrustumValid) {
+                for(int i=0;i<totalChunks;++i) {
+                    int wx,wy,wz;windowChunkCoords(i,wx,wy,wz);
+                    const int64_t ax=winCX+wx,ay=winCY+wy,az=winCZ+wz;
+                    if(chunkIsKnownEmpty(ax,ay,az)) continue;
+                    m_slotNeedsLoad[i]=1;
+                    if(!slotShouldStrongLoad(i)) {
+                        m_slotDeferred[i]=1;
+                        m_deferredQueue.push_back(i);
+                    } else {
+                        m_streamQueue.push_back(i);
+                    }
+                    if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
+                }
+            } else {
+                for(int i=0;i<totalChunks;++i) {
+                    m_slotNeedsLoad[i]=1;
+                    if(!slotShouldStrongLoad(i)) {
+                        m_slotDeferred[i]=1;
+                        m_deferredQueue.push_back(i);
+                    } else {
+                        m_streamQueue.push_back(i);
+                    }
+                    if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
+                }
+            }
+            m_streamSorted=false;m_catchUp=true;
+        } else {
+            parallelEnsureWindowChunks();
+            for(int i=0;i<totalChunks;++i) {
+                rebuildWindowChunk(i);m_pendingMesh.push_back(i);
+                if((i&255)==255)m_preparedChunks.store(i+1,std::memory_order_relaxed);
+            }
         }
         m_fullUpload=true;
         if(m_farRefreshOnSlide)m_farDirty=true;
@@ -1265,7 +1470,9 @@ void World::rebuildWindow() {
                          slide?(float)(dz*CHUNK):0.f);
     m_packedCX=winCX;m_packedCY=winCY;m_packedCZ=winCZ;m_packed=true;
     rebuildWindowSpheres();m_spheresDirty=true;
+    m_cloudMirrorDirty = true;
     windowDirty=false;
+    m_streamFullBuild=false;
     m_preparedChunks.store(winChunksX*winChunksY*winChunksZ,std::memory_order_relaxed);
 }
 void World::prepareWindow() {
@@ -1280,6 +1487,7 @@ void World::prepareWindow() {
 // ---- streaming window fill (slides): the entering chunks rebuild a slice
 // at a time while the far LOD covers the gap (see traceFar's cellReady path)
 void World::clearWindowSlot(int slot) {
+    cancelPendingForSlot(slot);
     if(slot>=0&&slot<(int)m_slotNeedsLoad.size()){
         m_slotNeedsLoad[slot]=1;m_slotDeferred[slot]=0;
     }
@@ -1408,15 +1616,86 @@ void World::promoteVisibleDeferred() {
     m_deferredQueue.resize(w);
     if(any){m_streamSorted=false;m_cellReadyDirty=true;}
 }
+void World::pollCompletedGeneration(double budgetMs,
+                                    std::chrono::steady_clock::time_point t0,
+                                    bool forceAll) {
+    size_t i = 0;
+    while (i < m_pendingGen.size()) {
+        PendingChunkGen& pg = m_pendingGen[i];
+        if (!pg.job->done.load(std::memory_order_acquire)) { ++i; continue; }
+        PendingChunkGen cur = std::move(pg);
+        m_pendingGen[i] = std::move(m_pendingGen.back());
+        m_pendingGen.pop_back();
+        const bool stale = cur.job->cancel.load(std::memory_order_relaxed) ||
+                           cur.epoch != m_genEpoch;
+        if (cur.slot >= 0 && cur.slot < (int)m_slotGenPending.size())
+            m_slotGenPending[cur.slot] = 0;
+        if (stale) continue;
+        if (g_prepareBreakdown.enabled) ++g_prepareBreakdown.generated;
+        if (cur.slot < 0 || cur.slot >= (int)m_slotNeedsLoad.size()) continue;
+        int wx, wy, wz;
+        windowChunkCoords(cur.slot, wx, wy, wz);
+        if (winCX + wx != cur.job->cx || winCY + wy != cur.job->cy ||
+            winCZ + wz != cur.job->cz)
+            continue;
+        std::unique_ptr<Chunk> out = std::move(cur.job->chunk);
+        cacheGeneratedChunk(cur.job->cx, cur.job->cy, cur.job->cz, std::move(out));
+        if (!m_slotNeedsLoad[cur.slot]) continue;
+        rebuildWindowChunk(cur.slot);
+        if (!forceAll && budgetMs < 1e8f &&
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count() >= budgetMs)
+            break;
+    }
+}
+
+void World::submitStreamGeneration(size_t maxInFlight, double budgetMs,
+                                   std::chrono::steady_clock::time_point t0,
+                                   bool forceAll,
+                                   std::vector<std::shared_ptr<GenChunkJob>>* waitList) {
+    while (!m_streamQueue.empty()) {
+        if (maxInFlight && m_pendingGen.size() >= maxInFlight) break;
+        int slot = m_streamQueue.back();
+        m_streamQueue.pop_back();
+        if (slot < 0 || slot >= (int)m_slotNeedsLoad.size()) continue;
+        if (!m_slotNeedsLoad[slot] || m_slotDeferred[slot]) continue;
+        if (!forceAll && visibleStreamingActive() && !slotShouldStrongLoad(slot)) {
+            m_slotDeferred[slot] = 1;
+            m_deferredQueue.push_back(slot);
+            m_cellReadyDirty = true;
+            continue;
+        }
+        if (slot < (int)m_slotGenPending.size() && m_slotGenPending[slot]) continue;
+        int wx, wy, wz;
+        windowChunkCoords(slot, wx, wy, wz);
+        const int64_t ax = winCX + wx, ay = winCY + wy, az = winCZ + wz;
+        if (chunkIsKnownEmpty(ax, ay, az) || findChunk(ax, ay, az)) {
+            rebuildWindowChunk(slot);
+        } else {
+            auto job = std::make_shared<GenChunkJob>();
+            job->cx = ax; job->cy = ay; job->cz = az;
+            job->slot = slot; job->epoch = m_genEpoch;
+            if (slot < (int)m_slotGenPending.size()) m_slotGenPending[slot] = 1;
+            m_pendingGen.push_back(PendingChunkGen{job, slot, m_genEpoch});
+            if (waitList) waitList->push_back(job);
+            TerrainPool::instance().submit(std::move(job));
+        }
+        if (!forceAll && budgetMs < 1e8f &&
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count() >= budgetMs)
+            break;
+    }
+}
+
 void World::streamWindow(float budgetMs, bool forceAll) {
     // A non-streaming sync (tests, offline renderers, load screen upload)
     // always drains everything, regardless of the current velocity.
     if(!m_deferredQueue.empty()) {
-        if(forceAll||!m_highSpeed) releaseDeferredLoads();
+        if(forceAll||!visibleStreamingActive()) releaseDeferredLoads();
         else if(m_deferredPromotePending) promoteVisibleDeferred();
     }
     m_deferredPromotePending=false;
-    if(m_streamQueue.empty()) {
+    if(m_streamQueue.empty() && m_pendingGen.empty()) {
         if(m_deferredQueue.empty())m_catchUp=false;
         return;
     }
@@ -1438,21 +1717,32 @@ void World::streamWindow(float budgetMs, bool forceAll) {
         m_streamSorted=true;
     }
     auto t0=std::chrono::steady_clock::now();
-    while(!m_streamQueue.empty()) {
-        int slot=m_streamQueue.back();m_streamQueue.pop_back();
-        if(slot<0||slot>=(int)m_slotNeedsLoad.size())continue;
-        if(!m_slotNeedsLoad[slot]||m_slotDeferred[slot])continue;
-        if(!forceAll&&m_highSpeed&&!slotShouldStrongLoad(slot)) {
-            m_slotDeferred[slot]=1;
-            m_deferredQueue.push_back(slot);
-            m_cellReadyDirty=true;
-            continue;
+    if(forceAll) {
+        constexpr size_t kForceBatch = 2048;
+        for(;;) {
+            submitStreamGeneration(kForceBatch, 1e9f, t0, true, nullptr);
+            if(m_streamQueue.empty() && m_pendingGen.empty()) break;
+            std::vector<std::shared_ptr<GenChunkJob>> pending;
+            pending.reserve(m_pendingGen.size());
+            for(const auto& pg:m_pendingGen) pending.push_back(pg.job);
+            if(!pending.empty()) {
+                auto tw=std::chrono::steady_clock::now();
+                TerrainPool::instance().waitJobs(pending);
+                if(g_prepareBreakdown.enabled)
+                    g_prepareBreakdown.generateMs += std::chrono::duration<double,std::milli>(
+                        std::chrono::steady_clock::now()-tw).count();
+            }
+            pollCompletedGeneration(1e9f, t0, true);
+            if(m_streamQueue.empty() && m_pendingGen.empty()) break;
         }
-        rebuildWindowChunk(slot);
-        if(std::chrono::duration<double,std::milli>(
-               std::chrono::steady_clock::now()-t0).count()>=budgetMs)break;
+        if(m_streamQueue.empty()&&m_deferredQueue.empty()&&m_pendingGen.empty())m_catchUp=false;
+        return;
     }
-    if(m_streamQueue.empty()&&m_deferredQueue.empty())m_catchUp=false;
+    pollCompletedGeneration(budgetMs, t0, false);
+    const size_t maxInFlight =
+        (size_t)std::max(64, TerrainPool::instance().threadCount() * 32);
+    submitStreamGeneration(maxInFlight, budgetMs, t0, false, nullptr);
+    if(m_streamQueue.empty()&&m_pendingGen.empty()&&m_deferredQueue.empty())m_catchUp=false;
 }
 // The chunks just outside the render window, generated into the cache
 // before the player needs them.
@@ -1530,7 +1820,7 @@ void World::prefetchBeyondWindow(int radiusChunks, double budgetMs) {
 // Matches traceFar's addressing: (windowChunk + originMod) / span.
 void World::updateCellReady(bool forceReplace) {
     if(!forceReplace&&!m_cellReadyDirty)return;
-    if(m_streamQueue.empty()&&m_deferredQueue.empty()) {
+    if(m_streamQueue.empty()&&m_deferredQueue.empty()&&m_pendingGen.empty()) {
         if(m_cellReadyOn||forceReplace){rt_set_cell_ready(nullptr,0,0,0,0,nullptr);m_cellReadyOn=false;}
         m_cellReadyDirty=false;
         return;
@@ -1555,6 +1845,7 @@ void World::updateCellReady(bool forceReplace) {
         mask[bit>>6]&=~(1ull<<(bit&63));
     };
     for(int slot:m_streamQueue) markMissing(slot);
+    for(const auto& pg:m_pendingGen) markMissing(pg.slot);
     for(int slot:m_deferredQueue) {
         if(slot>=0&&slot<(int)m_slotDeferred.size()&&m_slotDeferred[slot])
             markMissing(slot);
@@ -1909,10 +2200,13 @@ void World::syncGPU(bool stream) {
     bool switched=active!=this;
     if(switched){m_fullUpload=true;m_spheresDirty=true;active=this;}
     if(windowDirty || !m_dirtyChunks.empty() || !m_pendingMesh.empty() ||
-       !m_streamQueue.empty() || m_spheresDirty || m_fullUpload || switched ||
+       !m_streamQueue.empty() || !m_pendingGen.empty() || m_spheresDirty || m_fullUpload || switched ||
        (m_viewChanged&&rt_backend()==RT_BACKEND_OPTIX))rt_wait();
     auto phaseStart=std::chrono::steady_clock::now();
+    const bool streamFullRebuild = stream && windowDirty;
+    if(streamFullRebuild) m_streamFullBuild = true;
     prepareWindow();
+    m_streamFullBuild = false;
     if(reportSyncStats)prepareMs=markPhase(phaseStart);
     phaseStart=std::chrono::steady_clock::now();
     refreshLODPools(); // after the (re)pack: ring layout matches m_viewPosition

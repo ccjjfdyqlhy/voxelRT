@@ -775,6 +775,16 @@ bool devAllocWorld(DevCtx& d) {
 bool devGrowWorld(DevCtx& d, size_t cells) {
     if (cells <= d.worldCap) return true;
     cudaSetDevice(d.id);
+    const size_t needBytes = cells + cells * sizeof(int32_t);
+    size_t freeBytes = 0, totalBytes = 0;
+    if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess &&
+        needBytes > freeBytes) {
+        fprintf(stderr, "rt: not enough VRAM for a %zu-cell window "
+                        "(need %.1f MiB, free %.1f MiB)\n",
+                cells, (double)needBytes / (1024.0 * 1024.0),
+                (double)freeBytes / (1024.0 * 1024.0));
+        return false;
+    }
     uint8_t* nl = nullptr;
     int32_t* ns = nullptr;
     if (cudaMalloc(&nl, cells) != cudaSuccess ||
@@ -789,13 +799,20 @@ bool devGrowWorld(DevCtx& d, size_t cells) {
     cudaFree(d.large); cudaFree(d.subdiv);
     d.large = nl; d.subdiv = ns;
     d.worldCap = cells;
-    // the probe grid grows with the window (the mirror is zeroed: fresh
-    // probes start empty and accumulate online)
+    // The device probe grid follows the same 256 MiB budget as the host
+    // mirror: a larger window has probes disabled on the host, so there is
+    // no point trying to allocate a multi-gigabyte device buffer (a 1.5M
+    // chunk window asked for ~11.75 GiB here).
+    constexpr size_t PROBE_DEVICE_BUDGET = (size_t)256 << 20;
     size_t probeChunks = cells / CHUNK_CELLS;
-    if (probeChunks > d.probeCap) {
+    const size_t probeBytes = probeChunks * PROBES_PER_CHUNK * sizeof(float4);
+    if (probeBytes > PROBE_DEVICE_BUDGET) {
+        if (d.probes) cudaFree(d.probes);
+        d.probes = nullptr;
+        d.probeCap = 0;
+    } else if (probeChunks > d.probeCap) {
         float4* np = nullptr;
-        if (cudaMalloc(&np, probeChunks * PROBES_PER_CHUNK * sizeof(float4))
-                != cudaSuccess) {
+        if (cudaMalloc(&np, probeBytes) != cudaSuccess) {
             // a buffer this big does not fit: disable the probe cache
             // outright instead of leaving the window partially covered
             // (a hole in the probe grid would read as a lighting seam)
@@ -804,7 +821,7 @@ bool devGrowWorld(DevCtx& d, size_t cells) {
             d.probes = nullptr;
             d.probeCap = 0;
         } else {
-            cudaMemset(np, 0, probeChunks * PROBES_PER_CHUNK * sizeof(float4));
+            cudaMemset(np, 0, probeBytes);
             cudaFree(d.probes);
             d.probes = np;
             d.probeCap = probeChunks;

@@ -244,10 +244,36 @@ Shape blendedShape(int64_t bx, int64_t bz) {
 // drive the surface materials and the tree species of each biome.
 
 Climate climateAt(int64_t bx, int64_t bz, float h) {
-    double x = (double)bx, z = (double)bz;
+    // Temperature and humidity depend only on the column; a window has many
+    // vertical chunks over the same X/Z footprint and the biome/tree calls
+    // ask for the same columns repeatedly. The temperature/humidity memo is
+    // a small thread-local set-associative cache; exact-coordinate tags make
+    // hash collisions correctness-neutral just like blendedShape().
+    struct Entry { int64_t x = 0, z = 0; float temp = 0.f, hum = 0.f; bool valid = false; };
+    constexpr size_t kWays = 4, kBuckets = 1u << 16;
+    thread_local std::unique_ptr<Entry[]> cache;
+    if (!cache) cache = std::make_unique<Entry[]>(kWays * kBuckets);
+    const uint64_t ch = ihash2(bx, bz);
+    Entry* bucket = &cache[(size_t)(ch & (kBuckets - 1)) * kWays];
+    float temp = 0.f, hum = 0.f;
+    bool hit = false;
+    for (size_t way = 0; way < kWays; ++way) {
+        const Entry& e = bucket[way];
+        if (e.valid && e.x == bx && e.z == bz) {
+            temp = e.temp; hum = e.hum; hit = true; break;
+        }
+    }
+    if (!hit) {
+        double x = (double)bx, z = (double)bz;
+        temp = fbm2(x * 0.0012 + 91.7, z * 0.0012 + 44.3, 3);
+        hum  = fbm2(x * 0.0015 + 17.1, z * 0.0015 + 88.2, 3);
+        Entry& victim = bucket[(ch >> 32) & (kWays - 1)];
+        victim.x = bx; victim.z = bz; victim.temp = temp; victim.hum = hum;
+        victim.valid = true;
+    }
     Climate c;
-    c.temp = fbm2(x * 0.0012 + 91.7, z * 0.0012 + 44.3, 3);
-    c.hum  = fbm2(x * 0.0015 + 17.1, z * 0.0015 + 88.2, 3);
+    c.temp = temp;
+    c.hum = hum;
 
     if (h >= 80.f)      c.biome = BIOME_PEAK;
     else if (h >= 55.f) c.biome = BIOME_MOUNTAIN;
@@ -945,9 +971,53 @@ uint8_t skyBlock(const SkyCol& /*sc*/, int band, float slabTop, int depth,
     return MAT_STONE;
 }
 
+// Conservative vertical span of all sky material that can be written into
+// the chunks of one XZ chunk column: includes the TREE_MARGIN anchor columns
+// around the chunk and the tallest sky tree/plant reach above each band top.
+// Used to skip whole empty sky chunks instead of generating them only to
+// discover they are empty (critical for wide windows at high altitude).
+static bool skyChunkColumnRange(int64_t cx, int64_t cz, int& minBot, int& maxTopExcl) {
+    struct Entry { int64_t x = 0, z = 0; int minBot = 0, maxTop = 0; bool valid = false; };
+    constexpr size_t kWays = 4, kBuckets = 1u << 14;
+    thread_local std::unique_ptr<Entry[]> cache;
+    if (!cache) cache = std::make_unique<Entry[]>(kWays * kBuckets);
+    const uint64_t h = ihash2(cx, cz);
+    Entry* bucket = &cache[(size_t)(h & (kBuckets - 1)) * kWays];
+    for (size_t way = 0; way < kWays; ++way) {
+        Entry& e = bucket[way];
+        if (e.valid && e.x == cx && e.z == cz) {
+            minBot = e.minBot; maxTopExcl = e.maxTop;
+            return e.minBot <= e.maxTop;
+        }
+    }
+    constexpr int TREE_MARGIN = 3;
+    constexpr int TREE_TOP_PAD = 9; // tallest sky tree (6) + canopy/envelope
+    const int64_t c0x = cx * CHUNK, c0z = cz * CHUNK;
+    int mn = INT_MAX, mx = INT_MIN;
+    for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
+        for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz) {
+            const SkyCol sc = skyProfile(c0x + lx, c0z + lz);
+            const SkySpan spans[3] = { sc.a, sc.b, sc.c };
+            for (int band = 0; band < 3; ++band) {
+                const SkySpan& sp = spans[band];
+                if (sp.top <= sp.bot + 1) continue; // empty band
+                const int y0 = (int)ceilf(sp.bot);
+                const int y1 = (int)ceilf(sp.top);
+                if (y1 <= y0) continue;
+                if (y0 < mn) mn = y0;
+                if (y1 + TREE_TOP_PAD > mx) mx = y1 + TREE_TOP_PAD;
+            }
+        }
+    Entry& victim = bucket[(h >> 32) & (kWays - 1)];
+    victim.x = cx; victim.z = cz; victim.minBot = mn; victim.maxTop = mx; victim.valid = true;
+    minBot = mn; maxTopExcl = mx;
+    return mn <= mx;
+}
+
 void generateSkyChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
     const int64_t c0x = cx * CHUNK, c0y = cy * CHUNK, c0z = cz * CHUNK;
     if (c0y >= SKY_TOP_Y) return; // nothing above the highest sky band
+    if (terrainChunkGuaranteedEmpty(cx, cy, cz)) return;
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
             int64_t ax = c0x + lx, az = c0z + lz;
@@ -1083,18 +1153,9 @@ void generateChunk(int64_t cx, int64_t cy, int64_t cz, Chunk& ch) {
         return treeShapeCache[ix][iz];
     };
 
-    // Air layers above the water line are the common case while falling or
-    // flying: a conservative height/tree bound can prove the whole chunk
-    // empty before evaluating the 3D noise and biome stack. The margin
-    // matches the tree-anchor loop below (canopies can reach across chunk
-    // borders), and the +16 covers the tallest tree plus leaves.
-    if (c0y > SEA_LEVEL - 1) {
-        int maxTop = c0y - 1;
-        for (int lx = -TREE_MARGIN; lx < CHUNK + TREE_MARGIN; ++lx)
-            for (int lz = -TREE_MARGIN; lz < CHUNK + TREE_MARGIN; ++lz)
-                maxTop = std::max(maxTop, (int)floorf(treeShapeAt(lx, lz).h) - 1);
-        if (c0y > maxTop + 16) return;
-    }
+    // Air chunks above the height/tree bound were already rejected by
+    // terrainChunkGuaranteedEmpty() at the top of this function using the
+    // cached column bound; no second shape ring is needed here.
 
     for (int lx = 0; lx < CHUNK; ++lx)
         for (int lz = 0; lz < CHUNK; ++lz) {
@@ -1319,6 +1380,14 @@ bool terrainChunkGuaranteedEmpty(int64_t cx, int64_t cy, int64_t cz) {
     // Sky: the highest band ends below SKY_TOP_Y (1712), so every chunk
     // starting at or above it is empty.
     if (cy * CHUNK >= SKY_TOP_Y) return true;
+    if (cy >= SKY_CHUNK) {
+        int minBot = 0, maxTopExcl = 0;
+        if (!skyChunkColumnRange(cx, cz, minBot, maxTopExcl)) return true;
+        const int64_t yLo = (int64_t)cy * CHUNK;
+        const int64_t yHi = yLo + CHUNK;
+        if ((int64_t)maxTopExcl <= yLo || (int64_t)minBot >= yHi) return true;
+        return false;
+    }
     // Above the water line an overworld chunk can only receive solid
     // terrain, trees, boulders or plants up to its local height/tree bound.
     // Once that bound (including the tree margin and the tallest canopy)

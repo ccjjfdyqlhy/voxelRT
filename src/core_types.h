@@ -40,6 +40,12 @@ static constexpr int   SUB_SCALE  = 8;    // small blocks per large-block edge
 static constexpr int   CHUNK      = 8;    // large blocks per chunk edge (cubic)
 static constexpr int   MAX_CHUNKS_XZ = 384; // max window chunks along X/Z
 static constexpr int   MAX_CHUNKS_Y  = MAX_CHUNKS_XZ; // max window chunks Y
+// Safety budget for the total chunk count of a (possibly rectangular) render
+// window. Host mirrors cost ~2.6 KB/chunk and the GPU mirrors ~2.6 KB/chunk,
+// so an unchecked 332x29x160 = 1.54M-chunk rectangle exhausts host RAM and
+// VRAM on a teleport. 512K chunks allows an 80^3 cube (512000) and keeps a
+// rectangular scene window bounded.
+static constexpr uint64_t MAX_WINDOW_CHUNKS = 512ull * 1024ull;
 static constexpr int   CHUNK_CELLS= CHUNK * CHUNK * CHUNK; // 512
 static constexpr int   SET_CHUNKS = 8;    // chunks per set edge
 static constexpr int   SET_LARGE  = CHUNK * SET_CHUNKS;    // 64 large blocks

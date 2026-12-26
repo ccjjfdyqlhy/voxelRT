@@ -69,6 +69,7 @@ if(NOT CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
+find_package(Threads REQUIRED)
 
 # PNG decoding for the main-menu slideshow. libpng is a system dependency
 # (zlib comes with it). On Windows it is optional: without it the slideshow
@@ -178,6 +179,7 @@ add_custom_target(voxelrt_optix_ptx ALL DEPENDS ${OPTIX_PTX})
 add_library(voxel_core STATIC
     src/materials.cpp
     src/world.cpp
+    src/terrain_pool.cpp
     src/vol_entities.cpp
     src/terrain.cpp
     src/savegame.cpp
@@ -185,7 +187,7 @@ add_library(voxel_core STATIC
     src/mesh.cpp
     src/physics/solver.cpp)
 target_include_directories(voxel_core PUBLIC src ${OPTIX_INCLUDE_DIR})
-target_link_libraries(voxel_core PUBLIC CUDA::cudart)
+target_link_libraries(voxel_core PUBLIC CUDA::cudart Threads::Threads)
 target_compile_options(voxel_core PRIVATE ${VOXELRT_CXX_O3})
 
 # The window / OpenGL / input backend of the platform layer: the X11 one on
@@ -466,6 +468,13 @@ file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
 set_tests_properties(render_regression render_dual_regression render_optix_regression
     PROPERTIES RUN_SERIAL TRUE TIMEOUT 180 SKIP_RETURN_CODE 77
                WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/regression-scratch")
+
+# Pure CPU terrain generation throughput/hash probe (see tools/bench_terrain.cpp).
+add_executable(bench_terrain tools/bench_terrain.cpp)
+# The World/Chunk symbols live in voxel_core, which needs the rt_* archive
+# members from voxel_game; put voxel_core first so the linker sees them.
+target_link_libraries(bench_terrain PRIVATE voxel_core voxel_game)
+target_compile_options(bench_terrain PRIVATE ${VOXELRT_CXX_O3})
 
 add_executable(voxelbench src/bench_render.cpp src/rt_optix.cpp src/renderer.cu
     src/rt3/rt3_backend.cu src/rt3/rt3_mesh.cu)
