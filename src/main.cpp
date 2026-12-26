@@ -139,6 +139,12 @@ double   g_playSeconds = 0.0; // total time this world has been open
 float    g_sphereRadius = 0.5f; // sphere placement radius (Shift+wheel)
 int      g_blockSize = BSIZE_LARGE; // block placement size (Shift+wheel)
 float3   g_prevEye { 0, 0, 0 }, g_prevFwd { 0, 0, 0 };
+// Previous rendered camera pose for motion blur (window-local, shifted on
+// recenter like g_prevEye).
+float3   g_lensPrevEye { 0, 0, 0 }, g_lensPrevFwd { 0, 0, -1 };
+float3   g_lensPrevRight { 1, 0, 0 }, g_lensPrevUp { 0, 1, 0 };
+float    g_lensPrevTanHalf = 0.f;
+bool     g_lensPrevValid = false;
 float    g_prevExposure = -1.f; // frozen-frame invalidation
 float    g_prevContrast = -1.f;
 bool     g_prevTimeFlowing = true;
@@ -744,6 +750,7 @@ bool stepLoading() {
             // game camera: keep it instead of restarting the accumulation
             g_frozen = false;
             g_zoom = 1.f;
+            g_lensPrevValid = false;
             g_prevExposure = -1.f; // force invalidation-state refresh
             g_lastSpaceTap = -1.0;
             g_prevEye = g_player.pos; g_prevFwd = playerForward(g_player);
@@ -1318,6 +1325,9 @@ void maybeRecenter(bool syncGPU) {
     g_prevEye.x -= sx;
     g_prevEye.y -= sy;
     g_prevEye.z -= sz; // no accumulation reset: the scene is identical
+    g_lensPrevEye.x -= sx;
+    g_lensPrevEye.y -= sy;
+    g_lensPrevEye.z -= sz;
     g_particles.translate(-sx, -sy, -sz); // debris stays in world space
     // The define-tool selection is window-local like everything else in
     // the edit layer. Without this shift it stayed at the old screen spot
@@ -1336,6 +1346,53 @@ void maybeRecenter(bool syncGPU) {
     g_world.setViewPosition(g_player.pos + f3(0, Player::EYE, 0));
     g_world.windowDirty = true;
     if(syncGPU)g_world.syncGPU(true); // a recenter slides: stream it in
+}
+
+// Fill the shared lens-effect fields of CamParams (depth of field, motion
+// blur) from the config. Focus distance 0 = auto-focus on the center ray.
+// Call before rt_apply_low_spec()/cleanMode so they can see the lens flags.
+static void applyLensEffects(CamParams& cam, World& world,
+                             const float3& eye, const float3& fwd,
+                             const float3& right, const float3& up,
+                             float tanHalfFov, bool allowPrev, bool updatePrev) {
+    if (g_cfg.dofEnabled && g_cfg.dofAperture > 0.001f) {
+        float focus = g_cfg.dofFocus;
+        if (focus <= 0.f) {
+            Pick pk;
+            const float maxDist = fmaxf(8.f, g_cfg.traceDist);
+            if (worldRaycast(world, eye, fwd, maxDist, pk) && pk.hit)
+                focus = pk.t;
+            else
+                focus = 128.f;
+            focus = fmaxf(0.5f, focus);
+        }
+        cam.focusDist = focus;
+        cam.aperture = g_cfg.dofAperture;
+    } else {
+        cam.focusDist = 0.f;
+        cam.aperture = 0.f;
+    }
+    const float shutter = g_cfg.motionBlurEnabled
+        ? clampf(g_cfg.motionBlurShutter, 0.f, 1.f) : 0.f;
+    cam.shutter = shutter;
+    if (shutter > 0.f && allowPrev && g_lensPrevValid) {
+        cam.prevPos = g_lensPrevEye;
+        cam.prevFwd = g_lensPrevFwd;
+        cam.prevRight = g_lensPrevRight;
+        cam.prevUp = g_lensPrevUp;
+        cam.prevTanHalfFov = g_lensPrevTanHalf;
+        cam.prevValid = 1;
+    } else {
+        cam.prevValid = 0;
+    }
+    if (updatePrev) {
+        g_lensPrevEye = eye;
+        g_lensPrevFwd = fwd;
+        g_lensPrevRight = right;
+        g_lensPrevUp = up;
+        g_lensPrevTanHalf = tanHalfFov;
+        g_lensPrevValid = true;
+    }
 }
 
 // ------------------------------------------------------------------ HUD
@@ -3038,7 +3095,7 @@ void renderMenuFrame() {
     cam.fwd = mf;
     cam.right = mr;
     cam.up = norm3(cross3(mr, mf));
-    cam.tanHalfFov = tanf(g_cfg.fov * 0.5f * 3.14159265f / 180.f);
+    cam.tanHalfFov = tanf(clampf(g_cfg.fov / clampf(g_cfg.lensZoom, 0.25f, 16.f), 1.f, 170.f) * 0.5f * 3.14159265f / 180.f);
     cam.aspect = (float)rt_width() / (float)rt_height();
     cam.exposure = 1.15f * g_cfg.brightness;
     cam.contrast = g_cfg.contrast;
@@ -4740,6 +4797,7 @@ bool gameTeleportAbs(int64_t bx, int64_t by, int64_t bz,
     g_player.pos.z = (float)(bz - nbz * CHUNK) + (float)fz;
     g_player.vel = f3(0, 0, 0);
     g_prevEye = g_player.pos + f3(0, Player::EYE, 0); // no debris between
+    g_lensPrevValid = false;
     g_particles.clear();
     g_world.winCX = nbx;
     g_world.winCY = nby;
@@ -5389,7 +5447,8 @@ int main() {
         float zoomTarget = zoomHeld ? g_zoomLevel : 1.f;
         g_zoom += (zoomTarget - g_zoom) * fminf(dt * 12.f, 1.f);
         if (fabsf(g_zoom - zoomTarget) < 0.002f) g_zoom = zoomTarget;
-        float effFov = g_cfg.fov * g_zoom;
+        const float lensZoom = clampf(g_cfg.lensZoom, 0.25f, 16.f);
+        float effFov = clampf(g_cfg.fov * g_zoom / lensZoom, 1.f, 170.f);
         if (fabsf(effFov - g_prevEffFov) > 1e-4f) {
             g_prevEffFov = effFov;
             g_needReset = true;
@@ -5404,7 +5463,7 @@ int main() {
         if (!suspended && !uiAnyOverlayOpen()) pollMouse(mdx, mdy);
         // the travel of the pointer, for the hand tool's tap test
         g_mouseTravel += fabsf(mdx) + fabsf(mdy);
-        const float sens = 0.0023f * g_zoom;
+        const float sens = 0.0023f * g_zoom / lensZoom;
         g_player.yaw   += mdx * sens;
         g_player.pitch -= mdy * sens;
         g_player.pitch = clampf(g_player.pitch, -1.55f, 1.55f);
@@ -5519,8 +5578,10 @@ int main() {
             float3 streamVel = g_player.vel;
             if (smokeWalk) streamVel = playerForward(g_player) * smokeWalkSpeed;
             g_world.setViewVelocity(streamVel);
+            const float streamFov = g_prevEffFov > 1.f ? g_prevEffFov
+                : clampf(g_cfg.fov / clampf(g_cfg.lensZoom, 0.25f, 16.f), 1.f, 170.f);
             g_world.setViewFrustum(playerForward(g_player),
-                tanf(g_cfg.fov * 0.5f * 3.14159265f / 180.f),
+                tanf(streamFov * 0.5f * 3.14159265f / 180.f),
                 (float)rt_width() / (float)std::max(1, rt_height()));
         }
         // stream the render window along with the player (all three axes)
@@ -5638,6 +5699,24 @@ int main() {
         g_prevDenoiseS = g_cfg.denoiseStrength;
         g_prevDenoiseR = g_cfg.denoiseRadius;
         g_prevMaxAccum = g_cfg.maxAccumFrames;
+        {
+            static int prevDof = -1, prevMotion = -1;
+            static float prevAp = -1.f, prevFocus = -1.f, prevShutter = -1.f;
+            if (prevDof >= 0 &&
+                (prevDof != g_cfg.dofEnabled || prevMotion != g_cfg.motionBlurEnabled ||
+                 fabsf(prevAp - g_cfg.dofAperture) > 1e-4f ||
+                 fabsf(prevFocus - g_cfg.dofFocus) > 1e-4f ||
+                 fabsf(prevShutter - g_cfg.motionBlurShutter) > 1e-4f)) {
+                g_accumSamples = 0;
+                g_frozen = false;
+                g_needReset = true;
+            }
+            prevDof = g_cfg.dofEnabled;
+            prevMotion = g_cfg.motionBlurEnabled;
+            prevAp = g_cfg.dofAperture;
+            prevFocus = g_cfg.dofFocus;
+            prevShutter = g_cfg.motionBlurShutter;
+        }
         const bool resetHistory=g_needReset;
         bool moved = g_needReset || len3(eye - g_prevEye) > 1e-5f ||
                      len3(cfwd - g_prevFwd) > 1e-5f;
@@ -5739,6 +5818,12 @@ int main() {
         cam.rngSeed = g_cfg.rngSeed;
         cam.frame = g_accumFrame;
         cam.reproject=g_cfg.historyReprojection;cam.resetHistory=resetHistory;cam.cloudCache=g_cfg.cloudCache;
+        // Lens effects: thin-lens DOF (manual or auto focus on the center
+        // ray) and camera motion blur from the previous rendered pose.
+        applyLensEffects(cam, g_world, eye, cfwd, cam.right, cam.up,
+                         cam.tanHalfFov, !resetHistory, true);
+        const bool lensEffects =
+            (cam.aperture > 1e-5f && cam.focusDist > 1e-4f) || cam.shutter > 1e-5f;
         if (g_cfg.cleanMode) {
             // Plan B: one deterministic sample, no history. Probes are read
             // authoritatively (the loading screen warms them), refraction and
@@ -5751,6 +5836,13 @@ int main() {
             cam.frame = 1;
             cam.cloudCache = 1;
             if (cam.denoiseRadius > 2) cam.denoiseRadius = 2;
+            if (lensEffects) {
+                // Integrate the lens/shutter stochastically.
+                cam.deterministic = 0;
+                if (cam.spp < 4) cam.spp = 4;
+                cam.denoise = 1;
+                if (cam.denoiseRadius < 2) cam.denoiseRadius = 2;
+            }
             // The far LOD covers beyond this, so the shorter fine budget does
             // not show as a cutoff; it keeps the frame inside 70 fps.
             rt_set_trace_dist(fminf(g_cfg.traceDist, 160.f));

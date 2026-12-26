@@ -1127,8 +1127,13 @@ bool rt3_launch(const CamParams& cam, const WorldGPU& world, float3* accum,
     // the camera moves from window local to world coordinates, and from
     // there relative to the floating origin
     CamParams c = cam;
-    c.pos = cam.pos + f3(cam.originX, cam.originY, cam.originZ) -
-            f3((float)g_rebaseX, (float)g_rebaseY, (float)g_rebaseZ);
+    const float3 rebaseShift = f3(cam.originX - (float)g_rebaseX,
+                                  cam.originY - (float)g_rebaseY,
+                                  cam.originZ - (float)g_rebaseZ);
+    c.pos = cam.pos + rebaseShift;
+    // Motion-blur history pose lives in the same window-local frame; shift it
+    // into the RT3 rebase frame along with the current camera.
+    c.prevPos = cam.prevPos + rebaseShift;
     // The cloud noise is sampled in ABSOLUTE world coordinates: the shader
     // adds cam.origin to the ray position, so cam.origin has to be the
     // offset that turns the (rebase relative) ray position back into the

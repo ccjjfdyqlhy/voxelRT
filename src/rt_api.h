@@ -83,6 +83,21 @@ struct CamParams {
     // the eye is below the water surface: the primary ray then starts inside
     // the water body, so the whole path is attenuated and tinted by it
     int    underwater = 0;
+    // ---- lens & camera effects (shared by the game and the embedded engine)
+    // Thin-lens depth of field: focusDist is the distance in world blocks to
+    // the focal plane (perpendicular to fwd); aperture is the lens radius in
+    // world blocks. aperture <= 0 or focusDist <= 0 = pinhole (disabled).
+    float  focusDist = 0.f;
+    float  aperture = 0.f;
+    // Camera motion blur: shutter is the fraction of the previous frame
+    // interval the virtual shutter stays open (0 = off, 1 = whole interval).
+    // prev* is the camera pose at the previous rendered frame, in the same
+    // window-local coordinates as pos/fwd/right/up. prevValid = 0 disables
+    // the blur for this frame (first frame, teleport, scene reset).
+    float  shutter = 0.f;
+    float3 prevPos{}, prevFwd{}, prevRight{}, prevUp{};
+    float  prevTanHalfFov = 0.f;
+    int    prevValid = 0;
     // ---- Eclipse atmosphere & climate settings
     AtmoParams atmo{};
 };

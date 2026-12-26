@@ -21,6 +21,10 @@
 // ---- Graphics: display and appearance
 #define CONFIG_FLOATS(X)                                                       \
     X(fov,                  "fov",                   70.f,   CFG_NO_F, CFG_NO_F, "%.2f") \
+    X(lensZoom,             "lens_zoom",              1.f,   0.25f,    16.f,    "%.2f") \
+    X(dofAperture,          "dof_aperture",           0.15f, 0.005f,   1.f,     "%.3f") \
+    X(dofFocus,             "dof_focus",              0.f,   0.f,      500.f,   "%.2f") \
+    X(motionBlurShutter,    "motion_blur_shutter",    0.5f,  0.f,      1.f,     "%.3f") \
     X(brightness,           "brightness",             1.f,   CFG_NO_F, CFG_NO_F, "%.3f") \
     X(contrast,             "contrast",               1.f,   CFG_NO_F, CFG_NO_F, "%.3f") \
     X(renderScale,          "render_scale",           1.f,   0.35f,    1.5f,    "%.3f") \
@@ -116,6 +120,8 @@
 
 // ---- Integer keys. All of these are 0/1 toggles or small enum indices.
 #define CONFIG_INTS(X)                                                         \
+    X(dofEnabled,           "dof_enabled",            0,    0,        1,       "%d") \
+    X(motionBlurEnabled,    "motion_blur_enabled",    0,    0,        1,       "%d") \
     X(lodEnabled,           "lod_enabled",            1,    0,        1,       "%d") \
     X(historyReprojection,  "history_reprojection",   1,    CFG_NO_I, CFG_NO_I, "%d") \
     X(cloudCache,           "cloud_cache",            0,    CFG_NO_I, CFG_NO_I, "%d") \

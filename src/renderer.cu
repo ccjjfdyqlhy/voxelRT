@@ -1465,8 +1465,9 @@ void rt_apply_low_spec(CamParams& cam) {
     // volumetric slab measures the same as the planar one (1.20 vs 1.21 ms at
     // 480x270 with a fast-moving camera) - there is nothing to buy here and
     // the cumulus sky is worth keeping.
-    // the bloom pyramid gives the glow the bounce used to provide
-    if (cam.bloom <= 0.f) cam.bloom = 0.085f;
+    // The bloom pyramid gives the glow the bounce used to provide. With lens
+    // effects the denoiser output is needed, so stay on the denoise path.
+    if (!lensEffects && cam.bloom <= 0.f) cam.bloom = 0.085f;
 }
 
 // ---- stable-light cache switch --------------------------------------------
@@ -1706,7 +1707,9 @@ void updateSkyCache(DevCtx& d, CamParams c) {
     }
 }
 void updateHistory(DevCtx& d,CamParams c) {
-    if(!c.reproject){d.historyValid=false;return;}
+    // A motion-blurred frame integrates a range of camera poses, so the
+    // single-pose reprojection history no longer describes it.
+    if(!c.reproject||c.shutter>1e-5f){d.historyValid=false;return;}
     size_t pixels=(size_t)c.width*c.tileH;
     if(!d.history){gpuCheck(cudaMalloc(&d.history,pixels*sizeof(HistoryPixel)),"history allocation");gpuCheck(cudaMemsetAsync(d.history,0,pixels*sizeof(HistoryPixel),d.stream),"history clear");}
     bool motion=d.historyValid&&!c.resetHistory&&c.blend>=.999f&&

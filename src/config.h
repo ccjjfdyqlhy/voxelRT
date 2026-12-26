@@ -64,6 +64,12 @@ enum TonemapCurve {
 struct Config {
     // ---- Graphics (display & appearance)
     float fov;              // camera field of view (degrees)
+    float lensZoom;         // optical zoom multiplier (FOV / lensZoom; >1 zooms in)
+    int   dofEnabled;       // 0/1 thin-lens depth of field
+    float dofAperture;      // lens radius in blocks (larger = stronger bokeh)
+    float dofFocus;         // focus distance in blocks (0 = auto focus at center)
+    int   motionBlurEnabled; // 0/1 camera motion blur
+    float motionBlurShutter; // shutter fraction of the previous frame [0..1]
     float brightness;       // tonemap exposure multiplier
     float contrast;         // tonemap contrast (1 = neutral)
     float renderScale;      // internal render resolution scale (the ceiling of

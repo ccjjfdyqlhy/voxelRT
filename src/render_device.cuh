@@ -4370,6 +4370,11 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
     opts.camPos       = cam.pos;
     opts.pixAngle     = 2.f * cam.tanHalfFov / (float)max(cam.height, 1);
 
+    const bool lensOn = cam.aperture > 1e-5f && cam.focusDist > 1e-4f;
+    const bool blurOn = cam.shutter > 1e-5f && cam.prevValid != 0;
+    const float shutter = clampf(cam.shutter, 0.f, 1.f);
+    const float f360 = 6.2831853071795864769f;
+
     uint32_t base;
     if (cam.rngSeed) {
         // fixed seed: deterministic for a given (seed, frame, pixel)
@@ -4390,10 +4395,51 @@ __device__ inline void renderPixel(CamParams cam,WorldGPU w,int px,int ly,
         uint32_t seed = base + s * 2246822519u;
         float jx = rnd(seed) - 0.5f, jy = rnd(seed) - 0.5f;
         if (cam.deterministic) { jx = 0.f; jy = 0.f; } // fixed sample grid
+
+        // ---- camera motion blur: sample the shutter interval ending at the
+        // current frame. Interpolating pose + FOV between the previous and
+        // current camera gives the primary ray the velocity of the real
+        // camera during the exposure; secondary rays inherit the same pose.
+        float3 cpos = cam.pos, cfwd = cam.fwd, cright = cam.right, cup = cam.up;
+        float ctan = cam.tanHalfFov;
+        if (blurOn) {
+            const float ts = 1.f - shutter * rnd(seed);
+            cpos = lerp3(cam.prevPos, cam.pos, ts);
+            cfwd = lerp3(cam.prevFwd, cam.fwd, ts);
+            if (len3(cfwd) < 1e-5f) cfwd = cam.fwd;
+            cfwd = norm3(cfwd);
+            cright = lerp3(cam.prevRight, cam.right, ts);
+            cright = cright - cfwd * dot3(cright, cfwd);
+            if (len3(cright) < 1e-4f) cright = cross3(cfwd, f3(0.f, 1.f, 0.f));
+            if (len3(cright) < 1e-4f) cright = f3(1.f, 0.f, 0.f);
+            cright = norm3(cright);
+            cup = cross3(cright, cfwd);
+            ctan = (cam.prevTanHalfFov > 0.f) ? lerpf(cam.prevTanHalfFov, cam.tanHalfFov, ts)
+                                              : cam.tanHalfFov;
+        }
+
         float u = ((px + 0.5f + jx) / (float)cam.width  * 2.f - 1.f) *
-                  cam.tanHalfFov * cam.aspect;
-        float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * cam.tanHalfFov;
-        Ray ray{ cam.pos, norm3(cam.fwd + cam.right * u + cam.up * v) };
+                  ctan * cam.aspect;
+        float v = (1.f - (py + 0.5f + jy) / (float)cam.height * 2.f) * ctan;
+        float3 pdir = norm3(cfwd + cright * u + cup * v);
+        float3 rpos = cpos;
+        float3 rdir = pdir;
+        if (lensOn) {
+            // Thin lens: sample a disk on the aperture and aim through the
+            // focal plane at focusDist along the optical axis.
+            const float rr = sqrtf(rnd(seed));
+            const float phi = f360 * rnd(seed);
+            const float3 lensOff = cright * (rr * cosf(phi) * cam.aperture) +
+                                   cup * (rr * sinf(phi) * cam.aperture);
+            const float cosfwd = fmaxf(dot3(pdir, cfwd), 0.05f);
+            const float tf = cam.focusDist / cosfwd;
+            const float3 fpt = cpos + pdir * tf;
+            rpos = cpos + lensOff;
+            float3 fd = fpt - rpos;
+            rdir = len3(fd) > 1e-6f ? norm3(fd) : pdir;
+        }
+        opts.camPos = rpos;
+        Ray ray{ rpos, rdir };
         float3 alb = f3(0, 0, 0), nrm = f3(0, 0, 0), pHit = f3(0, 0, 0);
         float pT = -1.f;
         float3 L = tracePath(w, ray, seed, sky, opts, cam.water, alb, nrm, pT, pHit);
