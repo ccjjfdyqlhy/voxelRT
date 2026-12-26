@@ -1,6 +1,8 @@
 // Deterministic GPU regressions and bounded performance tests. No X11/saves.
 #include "renderer.h"
 #include "world.h"
+#include "materials.h"
+#include "terrain.h"
 #include "mesh.h"
 #include "savegame.h"
 #include "platform.h"   // platMakeTempDir, platSetEnv
@@ -320,6 +322,135 @@ static void farPrefetchCentringRegression() {
     w.beginFarLOD();pump();
     require(centre()==before,"the recentring must not move the far grid");
 }
+// The sky layer's empty chunks must be skipped without generating them, and
+// a streamed full rebuild must queue work instead of freezing in one
+// synchronous pass.
+static void skyEmptyFastPathRegression() {
+    int skipped = 0, checked = 0;
+    for (int64_t cx = -3; cx <= 3; ++cx)
+        for (int64_t cz = -3; cz <= 3; ++cz)
+            for (int64_t cy = 126; cy < 150; ++cy) {
+                bool ge = terrainChunkGuaranteedEmpty(cx, cy, cz);
+                if (ge) {
+                    Chunk ch;
+                    terrainGenerateChunk(cx, cy, cz, ch);
+                    require(ch.isEmpty(), "sky guaranteed-empty skip must not drop terrain");
+                    ++skipped;
+                }
+                ++checked;
+            }
+    require(skipped > 0 && checked > 0, "sky fast path must cover some chunks");
+}
+
+static void streamedFullRebuildRegression() {
+    World w;
+    w.init(); w.setWindowChunks(8); w.setTerrainEnabled(true);
+    w.setViewPosition(f3(32, 20, 32));
+    w.syncGPU(); rt_wait();
+    w.winCX = 200 - 4; w.winCY = -4; w.winCZ = 200 - 4;
+    w.setViewPosition(f3(32, 20, 32));
+    w.windowDirty = true;
+    w.syncGPU(true); rt_wait();
+    require(w.streamChunkLoads() > 0 || w.deferredChunkLoads() > 0,
+            "a full rebuild in stream mode must queue work, not rebuild synchronously");
+    for (int i = 0; i < 5000 && (w.streamChunkLoads() > 0 || w.deferredChunkLoads() > 0); ++i)
+        w.syncGPU(true);
+    require(w.streamChunkLoads() == 0 && w.deferredChunkLoads() == 0,
+            "streamed full rebuild must settle");
+    for (int i = 0; i < (int)w.winMeta.size(); ++i)
+        require(w.windowSlotLoaded(i), "every slot must load after the streamed full rebuild");
+}
+
+// Cloud blocks (MAT_CLOUD / MK_CLOUD) are pass-through volumetric cells:
+// one block renders a visible cloud volume, a solid wall in front hides it,
+// and the material has no collision (not solid).
+static void cloudBlockRegression() {
+    require(matIsCloud(MAT_CLOUD), "Cloud material must have the cloud kind");
+    require(!matIsSolid(MAT_CLOUD), "Cloud blocks must not collide");
+    World w; w.init(); w.setWindowChunks(8); w.setTerrainEnabled(false);
+    w.winCX = 0; w.winCY = 0; w.winCZ = 0;
+    w.setViewPosition(f3(16, 24, 16));
+    w.windowDirty = true;
+    w.syncGPU(); rt_wait();
+    require(w.windowCloudChunks() == 0, "empty world has no cloud chunks");
+    CamParams c{};
+    c.width = 160; c.height = 90; c.aspect = 160.f / 90.f; c.tanHalfFov = .30f;
+    c.pos = f3(16.f, 24.f, 16.f);
+    float3 target = f3(32.5f, 24.5f, 32.5f);
+    c.fwd = norm3(target - c.pos); c.right = norm3(cross3(c.fwd, f3(0,1,0)));
+    c.up = norm3(cross3(c.right, c.fwd));
+    c.exposure = .7f; c.contrast = 1.2f; c.dayTime = 210.f; c.blend = 1.f; c.frame = 1; c.rngSeed = 123;
+    c.spp = 1; c.bounces = 2; c.gi = 0; c.shadows = 0; c.denoise = 0; c.reproject = 0;
+    c.deterministic = 1; c.cloudQuality = 2;
+    c.originX = (float)w.originX(); c.originY = (float)w.originY(); c.originZ = (float)w.originZ();
+    c.atmo.cloudShadowAmount = 0.f; c.atmo.vlFogEnabled = 0.f;
+    c.resetHistory = 1; rt_render(c); rt_wait();
+    std::vector<unsigned char> off(rt_pixels(), rt_pixels() + 160 * 90 * 4);
+    // place one cloud block directly on the view ray
+    w.setLargeAbs(32, 24, 32, MAT_CLOUD);
+    w.syncGPU(); rt_wait();
+    require(w.windowCloudChunks() > 0, "placing a cloud voxel must activate the cloud layer");
+    c.resetHistory = 1; rt_render(c); rt_wait();
+    int cloudChanged = 0;
+    for (size_t i = 0; i < off.size(); i += 4) {
+        int d = abs((int)off[i] - (int)rt_pixels()[i]) +
+                abs((int)off[i+1] - (int)rt_pixels()[i+1]) +
+                abs((int)off[i+2] - (int)rt_pixels()[i+2]);
+        if (d > 3) ++cloudChanged;
+    }
+    printf("cloud block render delta pixels=%d\n", cloudChanged);
+    require(cloudChanged > 5, "a cloud block must render as a visible cloud volume");
+    // Now a solid emissive wall in front of the cloud: the cloud must not
+    // composite in front of the wall (no cloud pixels may change).
+    w.setLargeAbs(32, 24, 32, MAT_EMPTY);
+    w.setLargeAbs(24, 24, 24, MAT_LIGHT);
+    w.syncGPU(); rt_wait();
+    c.resetHistory = 1; rt_render(c); rt_wait();
+    std::vector<unsigned char> wallOff(rt_pixels(), rt_pixels() + 160 * 90 * 4);
+    w.setLargeAbs(32, 24, 32, MAT_CLOUD);
+    w.syncGPU(); rt_wait();
+    c.resetHistory = 1; rt_render(c); rt_wait();
+    int wallChanged = 0;
+    for (size_t i = 0; i < wallOff.size(); ++i)
+        if (wallOff[i] != rt_pixels()[i]) ++wallChanged;
+    printf("cloud behind wall changed_bytes=%d\n", wallChanged);
+    require(wallChanged == 0, "cloud voxels behind the first solid hit must not draw in front");
+}
+
+// Revelation clouds must not be composited over geometry that occludes
+// them: the cloud slabs are clipped to the first hit distance. An emissive
+// roof at y=50 with the cloud deck at 140+ must render identically with
+// clouds off and on once cloud shadows/fog are disabled (the emissive hit
+// stops the path before any lighting term, so only the cloud segment order
+// can differ).
+static void cloudDepthRegression() {
+    World w;w.init();w.setWindowChunks(8);w.setTerrainEnabled(false);
+    w.winCX=-16;w.winCY=0;w.winCZ=46; // covers abs x[-128..-64] z[368..432]
+    for(int x=-120;x<-72;++x)for(int z=372;z<420;++z)w.setLargeAbs(x,50,z,MAT_LIGHT);
+    w.windowDirty=true;w.syncGPU();rt_wait();
+    CamParams c{};
+    c.width=160;c.height=90;c.aspect=160.f/90.f;c.tanHalfFov=.25f;
+    c.pos=f3(-96.f-w.originX(),8.f-w.originY(),396.f-w.originZ());
+    float3 target=f3(-100.f-w.originX(),50.f-w.originY(),400.f-w.originZ());
+    c.fwd=norm3(target-c.pos);c.right=norm3(cross3(c.fwd,f3(0,1,0)));
+    c.up=norm3(cross3(c.right,c.fwd));
+    c.exposure=.05f;c.contrast=1.2f;c.dayTime=210.f;c.blend=1;c.frame=1;c.rngSeed=123;
+    c.spp=1;c.bounces=2;c.gi=0;c.shadows=0;c.denoise=0;c.reproject=0;c.deterministic=1;
+    c.originX=(float)w.originX();c.originY=(float)w.originY();c.originZ=(float)w.originZ();
+    c.atmo.cloudShadowAmount=0.f;c.atmo.vlFogEnabled=0;
+    c.cloudQuality=0;c.resetHistory=1;rt_render(c);rt_wait();
+    std::vector<unsigned char> off(rt_pixels(),rt_pixels()+160*90*4);
+    c.cloudQuality=2;c.resetHistory=1;rt_render(c);rt_wait();
+    int changed=0,maxDiff=0;
+    for(size_t i=0;i<off.size();++i){
+        int d=abs((int)off[i]-(int)rt_pixels()[i]);
+        if(d>0)++changed;
+        if(d>maxDiff)maxDiff=d;
+    }
+    printf("cloud depth probe: changed_bytes=%d max_diff=%d\n",changed,maxDiff);
+    require(changed==0,"clouds behind the first voxel hit must not composite in front");
+}
+
 int main(int argc,char** argv) {
     // the image comparisons require a stateless integrator: the online
     // stable-light probe cache makes renders depend on their history
@@ -531,6 +662,10 @@ int main(int argc,char** argv) {
         rt_render(camera(192,108));
         double cost=benchmark(camera(192,108),21);printf("backend=%s gpu_mode=%d median_ms=%.4f\n",optix?"optix":"dda",rt_gpu_mode(),cost);
         require(rt_resize(160,90),"save fixture frame resize");savedFarRegression();
+        skyEmptyFastPathRegression();
+        streamedFullRebuildRegression();
+        cloudBlockRegression();
+        cloudDepthRegression();
         rt_shutdown();puts("PASS optimization regressions");return 0;
     } catch(const std::exception& e){fprintf(stderr,"FAIL: %s\n",e.what());rt_shutdown();return 1;}
 }
